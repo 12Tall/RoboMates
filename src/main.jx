@@ -9,6 +9,9 @@ import { toolCommand, step, skillResult } from "./tools"
 import { createSpace, space, listSpaces } from "./workspace"
 import { member } from "./roles"
 import { board } from "./board"
+import { doctor } from "./doctor"
+import { blank, excerpt, quotient } from "./text"
+import { monotonicNanos } from "std.time"
 
 fn optional(n) {
     if n >= argCount() { return "" }
@@ -32,11 +35,23 @@ fn input() {
 
 fn output(t) { print(JSON.stringify(t)) }
 
+// 全文留在 runs 目录，事件只记摘录。读不出文本时仍保留文件供人工核对。
+fn collectResult(root, artifact) {
+    const text, err = readText(root + "/" + artifact, 1048576)
+    if err == "NotFound" { return "" }
+    if err != null { return "成果未能读入（" + err + "），请查看 " + artifact }
+    if blank(text) { return "" }
+    return excerpt(text, 4000)
+}
+
 fn execute(root, db, id) {
     const t = getTask(db, id)
     const a = db.agents[t.agent]
     let status = 1
     let note = ""
+    let artifact = ""
+    let empty = false
+    const began = monotonicNanos()
     try {
         if a.provider == "skill" {
             let content = t.text
@@ -45,12 +60,21 @@ fn execute(root, db, id) {
             }
             note = skillResult(root, a.model, content)
             status = 0
+            empty = blank(note)
         } else if a.provider == "offline" {
-            note = "离线任务单，未调用模型：" + workerPrompt(a, t)
+            note = "离线任务单，未调用模型：" + workerPrompt(db, a, t, 200000)
             status = 0
         } else {
-            status = invoke(argumentsFor(a.provider, a.model, workerPrompt(a, t)), db.cwd)
-            note = "CLI exit " + String(status)
+            const args = argumentsFor(a.provider, a.model, workerPrompt(db, a, t, db.config.context))
+            const _, dirError = makeDir(root + "/runs")
+            if dirError != null && dirError != "AlreadyExists" { throw dirError }
+            artifact = "runs/" + id + "-" + t.version + ".txt"
+            status = invoke(db, args, root + "/" + artifact)
+            note = collectResult(root, artifact)
+            empty = note == ""
+            if status == 124 { note = "超过 " + String(db.config.timeout) + " 秒，已停止。" + note }
+            else if status != 0 { note = "CLI exit " + String(status) + "。" + note }
+            else if empty { note = "CLI exit 0，没有返回内容" }
         }
     } catch (err) { note = String(err) }
     if JSON.stringify(note).length > 230000 {
@@ -63,9 +87,20 @@ fn execute(root, db, id) {
     end.token = t.version
     end.success = status == 0
     end.note = note
+    end.empty = empty
+    end.run = { provider: a.provider, model: a.model, exit: status, ms: String(quotient(monotonicNanos() - began, 1000000)), artifact }
     const after = commit(root, end)
     output(getTask(after, id))
     return status
+}
+
+// 领取前检查长度。超限时任务仍是 approved，可调整后再执行。
+fn preflight(root, id) {
+    const db = snapshot(root)
+    refresh(db)
+    const t = getTask(db, id)
+    const a = db.agents[t.agent]
+    if t.state == "approved" && a.provider != "skill" && a.provider != "offline" { workerPrompt(db, a, t, db.config.context) }
 }
 
 fn main() {
@@ -78,7 +113,8 @@ fn main() {
     if op == "" || op == "help" {
         print("🥕 RoboMates · 群英荟萃 · 宫廷胡萝卜   [--home DIR] COMMAND")
         print("workspace create ID TITLE | workspace list | --workspace ID COMMAND | workspace show")
-        print("board FILE.html")
+        print("board FILE.html [team|tasks] [light] [share]")
+        print("config [KEY VALUE] | doctor | cancel ID REASON | unafter ID PREREQUISITE | waive ID REASON")
         print("expert NAME SPECIALTY [PROVIDER] [MODEL] | bind ROLE PROVIDER [MODEL] | after ID PREREQUISITE")
         print("init | add TEXT|- [TOPIC] | list | show ID | focus ID | agents")
         print("ask ID QUESTION | answer ID TEXT | merge ID TARGET | priority ID P0..P3")
@@ -102,7 +138,12 @@ fn main() {
         return 0
     }
     root = ws.root
-    if op == "board" { board(ws, need(n + 1)); return 0 }
+    if op == "board" { 
+        const flags: string[] = []
+        for i in (n + 2)..argCount() { flags.push(need(i)) }
+        board(ws, need(n + 1), flags)
+        return 0
+    }
     if op == "init" { print("🥕 已就绪", root); return 0 }
     const id = optional(n + 1)
     const value = optional(n + 2)
@@ -117,9 +158,11 @@ fn main() {
         toolCommand(root, op, id, value)
         return 0
     }
-    if op == "agents" || op == "list" || op == "show" || op == "prompt" || op == "preview" || op == "advise" {
+    if op == "doctor" || (op == "config" && id == "") || op == "agents" || op == "list" || op == "show" || op == "prompt" || op == "preview" || op == "advise" {
         const db = snapshot(root)
         refresh(db)
+        if op == "doctor" { return doctor(root, db) }
+        if op == "config" { output(db.config); return 0 }
         if op == "agents" {
             output({ workspace: ws.title, collector: member("intake"), workers: db.agents })
             return 0
@@ -146,7 +189,7 @@ fn main() {
         if value == "claude" && model == "" { model = "opus" }
         const args = argumentsFor(value, model, message)
         if op == "preview" { output(args); return 0 }
-        return invoke(args, db.cwd)
+        return invoke(db, args, "")
     }
     const e = JSON.parse("{}")
     e.kind = op
@@ -162,14 +205,14 @@ fn main() {
     } else if op == "bind" {
         e.provider = need(n + 2)
         e.model = optional(n + 3)
-    } else if op == "after" {
+    } else if op == "after" || op == "unafter" {
         e.source = need(n + 2)
     } else if op == "agent" {
         e.provider = need(n + 2)
         e.role = need(n + 3)
         e.model = optional(n + 4)
         if e.provider == "skill" { skillResult(root, e.model, "") }
-    } else if op == "ask" || op == "answer" || op == "priority" { e.text = need(n + 2) }
+    } else if op == "ask" || op == "answer" || op == "priority" || op == "config" { e.text = need(n + 2) }
     else if op == "merge" { e.target = need(n + 2) }
     else if op == "suggest" {
         if value == "" { e.advice = parseAdvice(input()) }
@@ -180,10 +223,12 @@ fn main() {
         }
     } else if op == "approve" { e.agent = value }
     else if op == "reopen" { e.token = need(n + 2); e.note = need(n + 3) }
-    else if op == "done" { e.note = need(n + 2) }
+    else if op == "done" || op == "cancel" || op == "waive" { e.note = need(n + 2) }
     else if op != "focus" && op != "run" && op != "rethink" { throw "未知命令" }
+    if op == "run" { preflight(root, id) }
     const result = commit(root, e)
     if op == "run" { return execute(root, result, id) }
+    if op == "config" { output(result.config); return 0 }
     if op == "agent" || op == "expert" || op == "bind" { output(result.agents[id]) }
     else { output(getTask(result, e.id)) }
     return 0

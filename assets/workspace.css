@@ -110,7 +110,9 @@ footer{text-align:center;color:var(--muted);padding:24px 0;font-size:12px;letter
   header div{min-height:62px;gap:10px}
   header b{font-size:21px}
   .stamp{width:28px;line-height:28px;font-size:18px}
-  .tagline,nav span{display:none}
+  .tagline{display:none}
+  nav{flex-wrap:wrap}
+  nav span{flex-basis:100%;margin:0 0 8px;font-size:12px}
   .location{font-size:12px;max-width:50%}
   .crew{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
   .intake{margin-top:14px}

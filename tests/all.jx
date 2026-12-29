@@ -1,0 +1,22 @@
+// 在项目根目录执行 jx run tests/all.jx -- /absolute/path/to/jx
+// 依次做严格检查和全部离线回归，不调用在线模型。
+import { runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+
+fn run(args: string[]) {
+    const status, err = runProcess(jx, args)
+    if err != null { throw err }
+    if status != 0 { throw "未通过 " + JSON.stringify(args) }
+}
+
+const files: string[] = ["src/main.jx", "tests/provider.jx", "tests/cli.jx", "tests/workspace.jx", "tests/board.jx", "tests/ops.jx", "tests/all.jx"]
+for i in 0..files.length { run(["check", files[i], "--strict"]) }
+const suites: string[] = ["cli", "workspace", "board", "ops"]
+for i in 0..suites.length { run(["run", "tests/" + suites[i] + ".jx", "--", jx]) }
+print("全部通过")

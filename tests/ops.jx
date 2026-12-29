@@ -1,0 +1,268 @@
+// 在项目根目录执行 jx run tests/ops.jx -- /absolute/path/to/jx
+// 覆盖工作区设置、上下文预算、执行证据、澄清、取消、诊断和看板选项。模型均为离线替身。
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { currentDir, processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const here, cwdError = currentDir()
+if cwdError != null { throw cwdError }
+const repo = here
+const temp = "/tmp/robomates-ops-" + String(processId()) + "-" + String(monotonicNanos())
+let home = temp + "/none"
+let checks = 0
+
+fn must(program: string, args: string[]) {
+    const status, err = runProcess(program, args)
+    if err != null { throw err }
+    if status != 0 { throw "准备失败 " + program + " " + JSON.stringify(args) }
+}
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw path + " " + err }
+}
+
+// 标准输出写入 out，便于核对。PATH 只含替身，确保不会调用真实模型。
+fn capture(args: string[], success: bool): string {
+    checks += 1
+    const out = temp + "/out-" + String(checks)
+    const argv: string[] = ["-C", temp, "PATH=" + temp + "/bin", "HOME=" + temp, "ROBO_SEEN=a b*$HOME", "ROBO_HIDDEN=1",
+        "/bin/sh", "-c", "out=$1; shift; exec \"$@\" >\"$out\" </dev/null", "test", out, jx, "run", temp + "/src/main.jx", "--", "--home", home]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/usr/bin/env", argv)
+    if err != null { throw err }
+    if (status == 0) != success { throw "退出码不符 " + JSON.stringify(args) + " → " + String(status) }
+    const body, failure = readText(out, 16777216)
+    if failure != null { throw failure }
+    return body
+}
+
+fn ok(args: string[]): string { return capture(args, true) }
+fn no(args: string[]) { capture(args, false) }
+fn show(id: string) { return JSON.parse(ok(["show", id])) }
+
+fn expect(id: string, state: string) {
+    const t = show(id)
+    if t.state != state { throw "#" + id + " 应为 " + state + "，实际 " + t.state }
+    return t
+}
+
+fn has(text: string, part: string) {
+    if text.indexOf(part) < 0 { throw "缺少 " + part }
+}
+
+fn lacks(text: string, part: string) {
+    if text.indexOf(part) >= 0 { throw "不应包含 " + part }
+}
+
+fn fresh(name: string) { home = temp + "/" + name; ok(["init"]) }
+
+fn repeat(part: string, count: i32): string {
+    let text = ""
+    for i in 0..count { text += part }
+    return text
+}
+
+mkdir(temp)
+mkdir(temp + "/bin")
+print("测试记录", temp)
+must("/usr/bin/ln", ["-s", repo + "/src", temp + "/src"])
+must("/usr/bin/ln", ["-s", repo + "/assets", temp + "/assets"])
+must(jx, ["build", "tests/provider.jx", "-o", temp + "/bin/provider"])
+const providers: string[] = ["pi", "agy", "claude", "codex"]
+for i in 0..providers.length { must("/usr/bin/ln", ["-s", "provider", temp + "/bin/" + providers[i]]) }
+
+// 1. 四种执行端都不写模型名，也能执行并保存成果。
+fresh("run")
+for i in 0..providers.length {
+    const id = JSON.parse(ok(["add", "开发 " + providers[i]])).id
+    ok(["bind", "dev", providers[i]])
+    ok(["approve", id, "dev"])
+    ok(["run", id])
+    const t = expect(id, "reported")
+    has(t.result, "离线模拟任务已完成")
+    if t.run.provider != providers[i] || t.run.exit != 0 { throw "执行证据不完整" }
+    const file, err = readText(home + "/" + t.run.artifact, 4096)
+    if err != null { throw err }
+    has(file, "离线模拟任务已完成")
+    ok(["done", id, "已核对"])
+}
+
+// 2. 空输出不能验收。失败与超时会留下原因。
+const blank = JSON.parse(ok(["add", "测试空输出"])).id
+ok(["approve", blank, "dev"])
+ok(["run", blank])
+const held = expect(blank, "unverified")
+no(["done", blank, "跳过"])
+has(ok(["doctor"]), "没有返回成果")
+ok(["reopen", blank, held.version, "重新执行"])
+const slow = JSON.parse(ok(["add", "测试慢任务"])).id
+no(["config", "timeout", "0"])
+no(["config", "timeout", "abc"])
+no(["config", "nope", "1"])
+ok(["config", "timeout", "1"])
+ok(["approve", slow, "dev"])
+no(["run", slow])
+has(expect(slow, "failed").result, "超过 1 秒")
+ok(["config", "timeout", "300"])
+
+// 3. 只有登记过名称的环境变量会传给执行端，事件里不保存值。
+no(["config", "env", "KEY=value"])
+ok(["config", "env", "ROBO_SEEN"])
+const envTask = JSON.parse(ok(["add", "测试环境"])).id
+ok(["approve", envTask, "dev"])
+ok(["run", envTask])
+has(show(envTask).result, "SEEN=a b*$HOME HIDDEN=无")
+lacks(ok(["config"]), "a b*")
+has(ok(["doctor"]), "已设置")
+
+// 4. 下游收到前置任务的成果与验收结论。
+fresh("handoff")
+ok(["bind", "dev", "pi"])
+ok(["bind", "plan", "pi"])
+ok(["add", "开发甲"])
+ok(["add", "测试交接"])
+ok(["after", "4", "3"])
+ok(["approve", "3", "dev"])
+ok(["approve", "4", "plan"])
+ok(["run", "3"])
+no(["run", "4"])
+ok(["done", "3", "核对了边界样例"])
+ok(["run", "4"])
+has(show("4").result, "核对了边界样例")
+has(show("4").result, "离线模拟任务已完成")
+
+// 5. 两条长输入不妨碍第三条。超长任务在领取前被拒绝，状态不变。
+fresh("budget")
+const sizes: string[] = ["a", "b"]
+for i in 0..sizes.length {
+    const file = temp + "/long-" + sizes[i]
+    const _, err = writeTextNew(file, repeat(sizes[i], 36000))
+    if err != null { throw err }
+    must("/bin/sh", ["-c", "exec \"$1\" run src/main.jx -- --home \"$2\" add - <\"$3\" >/dev/null", "test", jx, home, file])
+}
+ok(["add", "短任务"])
+const prompt = ok(["prompt", "3"])
+if prompt.length > 8000 { throw "其他任务未压缩为摘录" }
+has(prompt, "已截取")
+ok(["collect", "pi"])
+if show("3").question == "" { throw "短任务未完成分析" }
+if show("1").text.length != 36000 { throw "原文被改动" }
+ok(["bind", "dev", "pi"])
+ok(["config", "context", "8192"])
+ok(["answer", "1", "只支持新版"])
+ok(["approve", "1", "dev"])
+no(["run", "1"])
+expect("1", "approved")
+
+// 6. 否定、延期与英文整词。
+fresh("triage")
+fn advice(text: string) { return JSON.parse(ok(["add", text])) }
+if advice("不紧急，以后再做").priority != "P3" { throw "否定被当成紧急" }
+if advice("紧急修复登录").priority != "P0" { throw "紧急未识别" }
+const stop = advice("暂时不要发布")
+if stop.agent == "release" || stop.state != "waiting" { throw "禁止发布被当成发布任务" }
+if advice("fix latest crash").agent != "dev" { throw "latest 误命中 test" }
+if advice("add test cases").agent != "test" { throw "整词 test 未识别" }
+
+// 7. 没想好时保留问题。例外须写明原因。围栏 JSON 可以解析。
+fresh("clarify")
+ok(["add", "开发登录"])
+ok(["ask", "1", "支持短信吗？"])
+ok(["answer", "1", "还没想好"])
+expect("1", "waiting")
+no(["approve", "1", "dev"])
+no(["waive", "1"])
+ok(["waive", "1", "先按不支持处理"])
+ok(["approve", "1", "dev"])
+ok(["add", "开发注册，测试围栏"])
+ok(["collect", "claude"])
+if show("6").question != "需要兼容旧版吗？" { throw "围栏 JSON 未解析" }
+
+// 8. 建议不能指向已结束的任务。取消和解除依赖。
+fresh("cancel")
+ok(["add", "甲"])
+ok(["add", "乙"])
+ok(["after", "2", "1"])
+no(["cancel", "1", "录错"])
+no(["unafter", "1", "2"])
+ok(["unafter", "2", "1"])
+ok(["focus", "1"])
+no(["cancel", "1"])
+ok(["cancel", "1", "录错"])
+expect("1", "cancelled")
+no(["approve", "1", "dev"])
+no(["after", "2", "1"])
+no(["focus", "1"])
+lacks(ok(["prompt", "2"]), "\"甲\"")
+const stale = temp + "/stale.json"
+const _, saveError = writeTextNew(stale, JSON.stringify({ id: "2", version: show("2").version, summary: "合并", agent: "dev", priority: "P2", question: "", target: "1" }))
+if saveError != null { throw saveError }
+no(["suggest", "2", stale])
+ok(["reopen", "1", show("1").version, "恢复"])
+expect("1", "proposed")
+
+// 9. 并行上限。用只含领取记录的副本模拟执行中的任务。
+fresh("parallel")
+ok(["config", "parallel", "1"])
+ok(["add", "甲"])
+ok(["add", "乙"])
+ok(["approve", "2", "dev"])
+ok(["approve", "3", "plan"])
+const _, seedError = writeTextNew(home + "/6.json", JSON.stringify({ kind: "run", id: "2", seq: 6, format: 3 }))
+if seedError != null { throw seedError }
+no(["run", "3"])
+has(ok(["doctor"]), "执行中")
+
+// 10. 旧格式事件按原规则重放。
+fresh("legacy")
+ok(["add", "甲"])
+const events: string[] = [
+    JSON.stringify({ kind: "ask", id: "1", text: "支持吗？", seq: 2, format: 2 }),
+    JSON.stringify({ kind: "answer", id: "1", text: "没想好", seq: 3, format: 2 }),
+    JSON.stringify({ kind: "approve", id: "1", agent: "dev", seq: 4, format: 2 }),
+    JSON.stringify({ kind: "run", id: "1", seq: 5, format: 2 }),
+    JSON.stringify({ kind: "finish", id: "1", token: "5", success: true, note: "CLI exit 0", seq: 6, format: 2 })
+]
+for i in 0..events.length {
+    const _, err = writeTextNew(home + "/" + String(i + 2) + ".json", events[i])
+    if err != null { throw err }
+}
+expect("1", "reported")
+ok(["done", "1", "旧记录验收"])
+
+// 11. 十步长链第二次调用能够封装。
+const chain = repeat("compact,", 9) + "compact"
+ok(["call", chain, "a  b"])
+has(ok(["call", chain, "a  b"]), "a b")
+has(ok(["call", chain, "c  d"]), "c d")
+
+// 12. 看板默认显示任务。轻量版不含图片，分享版不含原话和模型信息。
+ok(["agent", "scribe", "pi", "记录 <员>", "secret-model"])
+ok(["board", "full.html"])
+ok(["board", "light.html", "team", "light"])
+ok(["board", "share.html", "share"])
+no(["board", "bad.html", "nope"])
+fn page(name: string): string {
+    const body, err = readText(temp + "/" + name, 16777216)
+    if err != null { throw err }
+    return body
+}
+has(page("full.html"), "id='tasks' name='view' checked")
+has(page("full.html"), "记录 &lt;员&gt;")
+const light = page("light.html")
+has(light, "id='team' name='view' checked")
+lacks(light, "data:image")
+if light.length > 60000 { throw "轻量看板过大" }
+const share = page("share.html")
+has(share, "已验收")
+lacks(share, "甲")
+lacks(share, "secret-model")
+lacks(share, "旧记录验收")
+print("设置、预算、证据、澄清、取消、诊断和看板选项通过，命令数", checks)

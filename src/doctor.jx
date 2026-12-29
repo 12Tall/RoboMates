@@ -1,0 +1,63 @@
+import { makeDir, removeDir, readText } from "std.fs"
+import { getEnv, processId, runProcess } from "std.os"
+import { split } from "std.string"
+import { marker } from "./collector"
+
+fn locate(name, path) {
+    const dirs = split(path, ":")
+    for i in 0..dirs.length {
+        if dirs[i] == "" { continue }
+        const file = dirs[i] + "/" + name
+        const status, err = runProcess("/usr/bin/test", ["-f", file, "-a", "-x", file])
+        if err != null { throw err }
+        if status == 0 { return file }
+    }
+    return ""
+}
+
+// 只做本地检查，不启动模型，也不显示环境变量的值。
+export fn doctor(root, db) {
+    let ok = true
+    const probe = root + "/.probe-" + String(processId())
+    const _, err = makeDir(probe)
+    if err == null {
+        const _, _ = removeDir(probe)
+        print("数据目录  可写", root)
+    } else { ok = false; print("数据目录  不可写", root, err) }
+    const path, missing = getEnv("PATH")
+    if missing != null { throw missing }
+    const providers: string[] = ["claude", "agy", "pi", "codex"]
+    for i in 0..providers.length {
+        const file = locate(providers[i], path)
+        let users = ""
+        for j in 0..db.names.length {
+            if db.agents[db.names[j]].provider == providers[i] { users += " " + db.names[j] }
+        }
+        if file == "" && users != "" { ok = false }
+        print("执行端  ", providers[i], file == "" ? "未找到" : file, users == "" ? "" : "· 已绑定" + users)
+    }
+    if db.config.env != "" {
+        const names = split(db.config.env, ",")
+        for i in 0..names.length {
+            const _, absent = getEnv(names[i])
+            if absent != null { ok = false }
+            print("环境变量 ", names[i], absent == null ? "已设置" : "未设置")
+        }
+    }
+    let count = 0
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "failed" { print("#" + t.id, "失败", JSON.stringify(t.result), "→ reopen", t.id, t.version, "原因") }
+        else if t.state == "unverified" { print("#" + t.id, "没有返回成果 → reopen", t.id, t.version, "原因") }
+        else if t.state == "running" { print("#" + t.id, "执行中。若进程已退出 → reopen", t.id, t.version, "原因") }
+        else if t.state == "waiting" { print("#" + t.id, "待答复 → answer", t.id, "回答") }
+        else if t.state == "proposed" && t.pending {
+            const _, fresh = readText(marker(root, db, t), 4096)
+            if fresh != null { continue }
+            print("#" + t.id, "分析未完成 → rethink", t.id)
+        } else { continue }
+        count += 1
+    }
+    print(count == 0 ? "任务      没有需要处理的项" : "任务      需要关注 " + String(count) + " 项")
+    return ok ? 0 : 1
+}

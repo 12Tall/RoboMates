@@ -1,0 +1,41 @@
+import { split } from "std.string"
+
+// 设置随事件重放。只保存环境变量的名称，不保存值。
+export fn defaults() {
+    return { timeout: 300, context: 49152, parallel: 0, env: "", view: "tasks" }
+}
+
+fn whole(text, low, high) {
+    if text == "" || text.length > 6 { throw "请输入 " + String(low) + " 到 " + String(high) + " 的整数" }
+    for i in 0..text.length {
+        if "0123456789".indexOf(text[i]) < 0 { throw "请输入 " + String(low) + " 到 " + String(high) + " 的整数" }
+    }
+    let n = 0
+    for i in 0..text.length { n = n * 10 + "0123456789".indexOf(text[i]) }
+    if n < low || n > high { throw "请输入 " + String(low) + " 到 " + String(high) + " 的整数" }
+    return n
+}
+
+fn envNames(text) {
+    if text == "none" { return "" }
+    const names = split(text, ",")
+    for i in 0..names.length {
+        const name = names[i]
+        if name == "" || "0123456789".indexOf(name[0]) >= 0 { throw "环境变量名无效" }
+        for j in 0..name.length {
+            if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".indexOf(name[j]) < 0 { throw "只填写环境变量名，用逗号分隔，不要填写值" }
+        }
+    }
+    return text
+}
+
+export fn configure(config, key, value) {
+    if key == "timeout" { config.timeout = whole(value, 1, 3600) }
+    else if key == "context" { config.context = whole(value, 4096, 57344) }
+    else if key == "parallel" { config.parallel = whole(value, 0, 64) }
+    else if key == "env" { config.env = envNames(value) }
+    else if key == "view" {
+        if value != "team" && value != "tasks" { throw "view 可用 team 或 tasks" }
+        config.view = value
+    } else { throw "未知设置，可用 timeout、context、parallel、env、view" }
+}

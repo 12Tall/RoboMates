@@ -107,9 +107,18 @@ fn generated(dir, name, chain, args) {
     if status != 0 { throw "生成函数执行失败" }
 }
 
+// 长链的拼接名会超过 80 字符，改用步数和校验值。短链名称保持不变。
+fn autoName(chain) {
+    const name = "auto-" + replaceAll(chain, ",", "-")
+    if name.length <= 80 { return name }
+    let hash = 7
+    for i in 0..chain.length { hash = (hash * 31 + "abcdefghijklmnopqrstuvwxyz,".indexOf(chain[i]) + 1) % 1000003 }
+    return "auto-" + String(split(chain, ",").length) + "-" + String(hash)
+}
+
 // 只记步骤，不记录用户数据。第二次出现同一流程时生成并交叉验证。
 fn observe(dir, chain) {
-    const name = "auto-" + replaceAll(chain, ",", "-")
+    const name = autoName(chain)
     const _, e = writeTextNew(dir + "/." + name, chain)
     if e == null { return }
     if e != "AlreadyExists" { throw e }
@@ -194,7 +203,7 @@ export fn toolCommand(root, op, id, value) {
         return
     }
     const steps = split(chain, ",")
-    let name = "auto-" + replaceAll(chain, ",", "-")
+    let name = autoName(chain)
     if id.indexOf(",") < 0 && !builtin(id) { name = id }
     else if steps.length > 1 {
         observe(dir, chain)

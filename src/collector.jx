@@ -8,7 +8,15 @@ import { prompt } from "./carrot"
 struct Advice { id: string, version: string, summary: string, agent: string, priority: string, question: string, target: string }
 
 export fn parseAdvice(text) {
-    const data: Advice = JSON.parse(text)
+    // 部分模型会加代码围栏。只剥离围栏，内容仍按严格 JSON 解析。
+    let body = text
+    if text.indexOf("```") >= 0 {
+        const start = text.indexOf("{")
+        let end = text.length
+        while end > 0 && text[end - 1] != "}" { end -= 1 }
+        if start >= 0 && end > start { body = text.slice(start, end) }
+    }
+    const data: Advice = JSON.parse(body)
     return data
 }
 
@@ -23,13 +31,15 @@ fn stream() {
     return text
 }
 
+export fn marker(root, db, t) { return root + "/review-" + t.id + "-" + t.version + "-f" + db.focusVersion }
+
 fn review(root, db, t, provider, model) {
     const args = argumentsFor(provider, model, prompt(db, t))
     const before = stream().length
-    const _, err = writeTextNew(root + "/review-" + t.id + "-" + t.version + "-f" + db.focusVersion, provider)
+    const _, err = writeTextNew(marker(root, db, t), provider)
     if err == "AlreadyExists" { return }
     if err != null { throw err }
-    const status = invoke(args, db.cwd)
+    const status = invoke(db, args, "")
     if status != 0 { throw "评审进程退出 " + String(status) }
     const after = stream()
     const data = parseAdvice(after.slice(before, after.length))

@@ -2,6 +2,8 @@ import { readText, writeTextNew } from "std.fs"
 import { replaceAll } from "std.string"
 import { member, portraits } from "./roles"
 import { snapshot, refresh } from "./store"
+import { excerpt, quotient } from "./text"
+import { unixMillis } from "std.time"
 
 fn esc(text) {
     return replaceAll(replaceAll(replaceAll(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
@@ -41,8 +43,29 @@ fn card(db, key, n) {
     return head + quote + "<dl><dt>原型</dt><dd>" + a.plant + "</dd><dt>随身</dt><dd>" + a.prop + "</dd><dt>分工</dt><dd>" + a.style + "</dd><dt>建议</dt><dd>" + a.level + "</dd><dt>执行</dt><dd>" + state + "</dd></dl></details>\n"
 }
 
+fn stateNames() {
+    return JSON.parse('{"waiting":"待答复","proposed":"待分派","approved":"已批准","running":"执行中","reported":"待验收","failed":"失败","merged":"已合并","done":"已验收","unverified":"待核实","cancelled":"已取消"}')
+}
+
+fn two(n) { return n < 10 ? "0" + String(n) : String(n) }
+
+// 标准库没有日期格式化。按公历换算为 UTC。
+fn stamp() {
+    const minutes = quotient(unixMillis(), 60000)
+    const z = quotient(minutes, 1440) + 719468
+    const era = quotient(z, 146097)
+    const doe = z % 146097
+    const yoe = quotient(doe - quotient(doe, 1460) + quotient(doe, 36524) - quotient(doe, 146096), 365)
+    const doy = doe - (365 * yoe + quotient(yoe, 4) - quotient(yoe, 100))
+    const mp = quotient(5 * doy + 2, 153)
+    const month = mp < 10 ? mp + 3 : mp - 9
+    const year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+    const rest = minutes % 1440
+    return String(year) + "-" + two(month) + "-" + two(doy - quotient(153 * mp + 2, 5) + 1) + " " + two(quotient(rest, 60)) + ":" + two(rest % 60) + " UTC"
+}
+
 fn tasks(db) {
-    const states = JSON.parse('{"waiting":"待答复","proposed":"待分派","approved":"已批准","running":"执行中","reported":"待验收","failed":"失败","merged":"已合并","done":"已验收"}')
+    const states = stateNames()
     let rows = ""
     const levels: string[] = ["P0", "P1", "P2", "P3"]
     for p in 0..levels.length {
@@ -58,9 +81,15 @@ fn tasks(db) {
             if t.summary != "" { rows += "<p>建议　" + esc(t.summary) + "</p>" }
             if t.requires.length > 0 {
                 rows += "<p>依赖"
-                for j in 0..t.requires.length { rows += "　#" + esc(t.requires[j]) }
+                for j in 0..t.requires.length { rows += "　#" + esc(t.requires[j]) + " " + states[db.tasks[t.requires[j]].state] }
                 rows += "</p>"
             }
+            if t.run != null {
+                const offline = t.run.provider == "offline"
+                rows += "<p>执行　" + (offline ? "离线演练，没有实际成果" : esc(t.run.provider + " " + t.run.model) + "　·　退出码 " + String(t.run.exit) + "　·　" + t.run.ms + " 毫秒") + "</p>"
+                if !offline { rows += "<p>成果　" + esc(excerpt(t.result, 400)) + (t.run.artifact == "" ? "" : "　·　" + esc(t.run.artifact)) + "</p>" }
+            }
+            if t.accepted != "" { rows += "<p>验收　" + esc(t.accepted) + "</p>" }
             rows += "<p>角色　" + esc(t.agent) + "　·　版本 " + t.version + "</p></details>\n"
         }
     }
@@ -89,28 +118,71 @@ fn stylesheet(name, limit) {
     return css
 }
 
-export fn board(ws, path) {
+// 通过 agent 登记的常设成员没有立绘，单独列出。
+fn members(db) {
+    let list = ""
+    for i in 0..db.names.length {
+        const key = db.names[i]
+        const a = db.agents[key]
+        if a.icon != "custom" { continue }
+        list += "<details class='member'><summary><b>" + esc(a.name) + "</b><span class='job'>" + esc(a.role) + "</span></summary><dl><dt>执行</dt><dd>" + esc(a.provider + " " + a.model) + "</dd></dl></details>\n"
+    }
+    return list
+}
+
+// 分享版只含数量，不写入原话、名称、模型和路径。
+fn shared(db) {
+    const states = stateNames()
+    const keys: string[] = ["waiting", "proposed", "approved", "running", "reported", "unverified", "failed", "done", "merged", "cancelled"]
+    let rows = ""
+    for i in 0..keys.length {
+        let count = 0
+        for j in 0..db.ids.length {
+            if db.tasks[db.ids[j]].state == keys[i] { count += 1 }
+        }
+        if count > 0 { rows += "<p>" + states[keys[i]] + "　<strong>" + String(count) + "</strong></p>\n" }
+    }
+    if rows == "" { rows = "<p>还没有任务。</p>" }
+    return "</style>\n</head><body>\n<header><div><span class='stamp'>萝</span><b>RoboMates</b><span class='tagline'>进度摘要</span></div></header>\n<main><section class='queue' aria-label='进度摘要'>" + rows + "</section><footer>共 " + String(db.ids.length) + " 项　·　截至 " + stamp() + "，不会自动更新</footer></main></body></html>\n"
+}
+
+export fn board(ws, path, flags) {
     if path.indexOf("/") >= 0 || path.length < 6 || path.slice(path.length - 5, path.length) != ".html" { throw "请指定项目根目录下新的 .html 文件名" }
     const db = snapshot(ws.root)
     refresh(db)
+    let view = db.config.view
+    let light = false
+    let share = false
+    for i in 0..flags.length {
+        if flags[i] == "team" || flags[i] == "tasks" { view = flags[i] }
+        else if flags[i] == "light" { light = true }
+        else if flags[i] == "share" { share = true }
+        else { throw "看板选项可用 team、tasks、light、share" }
+    }
     let waiting = 0
     for i in 0..db.ids.length {
         if db.tasks[db.ids[i]].state == "waiting" { waiting += 1 }
     }
     const focus = db.focus == "" ? "尚未指定" : "#" + db.focus + "　" + esc(db.tasks[db.focus].text)
     const title = esc(ws.title)
-    const head = "<!DOCTYPE html>\n<html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>" + title + " · RoboMates · 群英荟萃</title>\n<style>\n" + stylesheet("workspace", 131072)
+    const head = "<!DOCTYPE html>\n<html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>" + (share ? "进度摘要" : title) + " · RoboMates · 群英荟萃</title>\n<style>\n" + stylesheet("workspace", 131072)
+    if share {
+        const _, failed = writeTextNew(path, head + shared(db))
+        if failed != null { throw failed }
+        print(path)
+        return
+    }
     let html = "</style>\n</head><body>\n"
     html += "<header><div><span class='stamp'>萝</span><b>RoboMates</b><span class='tagline'>群英荟萃</span><span class='location'>工作区　/　<strong>" + title + "</strong></span></div></header>\n<main>\n"
     html += card(db, "intake", 0)
     html += "<aside><b>当前主线</b><span>" + focus + "</span><strong>" + String(waiting) + " 项待答复</strong></aside>"
-    html += "<input type='radio' id='team' name='view' checked><input type='radio' id='tasks' name='view'><nav aria-label='工作区视图'><label for='team'>团队图鉴</label><label for='tasks'>任务看板 <small>" + String(db.ids.length) + "</small></label><span>本地快照　·　事件 #" + String(db.seq - 1) + "</span></nav>\n"
+    html += "<input type='radio' id='team' name='view'" + (view == "team" ? " checked" : "") + "><input type='radio' id='tasks' name='view'" + (view == "tasks" ? " checked" : "") + "><nav aria-label='工作区视图'><label for='team'>团队图鉴</label><label for='tasks'>任务看板 <small>" + String(db.ids.length) + "</small></label><span>截至 " + stamp() + "　·　事件 #" + String(db.seq - 1) + "　·　不会自动更新</span></nav>\n"
     html += "<section class='crew' aria-label='团队图鉴'>\n"
     const keys = portraits()
     for i in 1..keys.length { html += card(db, keys[i], i) }
-    html += "</section>\n<section class='queue' aria-label='任务看板'>" + tasks(db) + invitations(db) + "</section><footer>十位常设成员　·　宫廷人参按需受邀</footer></main></body></html>\n"
+    html += members(db) + "</section>\n<section class='queue' aria-label='任务看板'>" + tasks(db) + invitations(db) + "</section><footer>十位常设成员　·　宫廷人参按需受邀</footer></main></body></html>\n"
     // 图片只嵌入一次，在最后拼接，避免逐张卡片复制整个图片包。
-    const _, err = writeTextNew(path, head + stylesheet("portraits", 8388608) + html)
+    const _, err = writeTextNew(path, head + (light ? ".portrait{display:none}" : stylesheet("portraits", 8388608)) + html)
     if err != null { throw err }
     print(path)
 }
