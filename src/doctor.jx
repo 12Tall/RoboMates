@@ -2,6 +2,7 @@ import { makeDir, removeDir, readText } from "std.fs"
 import { getEnv, processId, runProcess } from "std.os"
 import { split } from "std.string"
 import { marker } from "./collector"
+import { rejected } from "./agents"
 
 fn locate(name, path) {
     const dirs = split(path, ":")
@@ -49,6 +50,7 @@ export fn doctor(root, db) {
         const t = db.tasks[db.ids[i]]
         if t.state == "failed" { print("#" + t.id, "失败", JSON.stringify(t.result), "→ reopen", t.id, t.version, "原因") }
         else if t.state == "unverified" { print("#" + t.id, "没有返回成果 → reopen", t.id, t.version, "原因") }
+        else if t.state == "reported" && rejected(t) { print("#" + t.id, t.verdict == "fail" ? "审核不通过" : "审核结论不明", "→ rework", t.id, "或 override", t.id, "原因") }
         else if t.state == "running" { print("#" + t.id, "执行中。若进程已退出 → reopen", t.id, t.version, "原因") }
         else if t.state == "waiting" { print("#" + t.id, "待答复 → answer", t.id, "回答") }
         else if t.state == "proposed" && t.pending {

@@ -2,7 +2,7 @@ import { argCount, arg, setExitCode } from "std.process"
 import { makeDir, readText } from "std.fs"
 import { readStdin, writeStderr } from "std.io"
 import { getTask, snapshot, refresh, commit } from "./store"
-import { argumentsFor, invoke, workerPrompt } from "./agents"
+import { argumentsFor, invoke, rejected, reviewing, verdictOf, workerPrompt } from "./agents"
 import { prompt } from "./carrot"
 import { collect, parseAdvice } from "./collector"
 import { toolCommand, step, skillResult } from "./tools"
@@ -51,6 +51,7 @@ fn execute(root, db, id) {
     let note = ""
     let artifact = ""
     let empty = false
+    let verdict = ""
     const began = monotonicNanos()
     try {
         if a.provider == "skill" {
@@ -72,6 +73,10 @@ fn execute(root, db, id) {
             status = invoke(db, args, root + "/" + artifact)
             note = collectResult(root, artifact)
             empty = note == ""
+            if status == 0 && !empty && reviewing(t) {
+                const full, unread = readText(root + "/" + artifact, 1048576)
+                verdict = unread == null ? verdictOf(full) : "unknown"
+            }
             if status == 124 { note = "超过 " + String(db.config.timeout) + " 秒，已停止。" + note }
             else if status != 0 { note = "CLI exit " + String(status) + "。" + note }
             else if empty { note = "CLI exit 0，没有返回内容" }
@@ -88,6 +93,7 @@ fn execute(root, db, id) {
     end.success = status == 0
     end.note = note
     end.empty = empty
+    end.verdict = verdict
     end.run = { provider: a.provider, model: a.model, exit: status, ms: String(quotient(monotonicNanos() - began, 1000000)), artifact }
     const after = commit(root, end)
     output(getTask(after, id))
@@ -115,6 +121,7 @@ fn main() {
         print("workspace create ID TITLE | workspace list | --workspace ID COMMAND | workspace show")
         print("board FILE.html [team|tasks] [light] [share]")
         print("config [KEY VALUE] | doctor | cancel ID REASON | unafter ID PREREQUISITE | waive ID REASON")
+        print("rework REVIEW_ID [SOURCE_ID] | override REVIEW_ID REASON")
         print("expert NAME SPECIALTY [PROVIDER] [MODEL] | bind ROLE PROVIDER [MODEL] | after ID PREREQUISITE")
         print("init | add TEXT|- [TOPIC] | list | show ID | focus ID | agents")
         print("ask ID QUESTION | answer ID TEXT | merge ID TARGET | priority ID P0..P3")
@@ -175,6 +182,7 @@ fn main() {
                     const t = getTask(db, db.ids[i])
                     if t.priority == levels[p] {
                         print("#" + t.id, t.priority, t.state, t.agent, JSON.stringify(t.text))
+                        if t.state == "reported" && rejected(t) { print("   ↳", t.verdict == "fail" ? "审核不通过" : "审核结论不明", "· 可用 rework 或 override") }
                         if t.question != "" { print("   ↳", JSON.stringify(t.question)) }
                     }
                 }
@@ -221,9 +229,10 @@ fn main() {
             if failure != null { throw failure }
             e.advice = parseAdvice(text)
         }
-    } else if op == "approve" { e.agent = value }
+    } else if op == "rework" { e.target = value }
+    else if op == "approve" { e.agent = value }
     else if op == "reopen" { e.token = need(n + 2); e.note = need(n + 3) }
-    else if op == "done" || op == "cancel" || op == "waive" { e.note = need(n + 2) }
+    else if op == "done" || op == "cancel" || op == "waive" || op == "override" { e.note = need(n + 2) }
     else if op != "focus" && op != "run" && op != "rethink" { throw "未知命令" }
     if op == "run" { preflight(root, id) }
     const result = commit(root, e)

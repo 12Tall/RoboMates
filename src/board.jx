@@ -2,6 +2,7 @@ import { readText, writeTextNew } from "std.fs"
 import { replaceAll } from "std.string"
 import { member, portraits } from "./roles"
 import { snapshot, refresh } from "./store"
+import { rejected } from "./agents"
 import { excerpt, quotient } from "./text"
 import { unixMillis } from "std.time"
 
@@ -76,7 +77,9 @@ fn tasks(db) {
             let name = agent.name
             if agent.temporary { name += " · " + agent.role }
             const expanded = t.state == "waiting" ? " open" : ""
-            rows += "<details class='" + t.state + "'" + expanded + "><summary><small>#" + t.id + "　" + t.priority + "</small><strong>" + esc(t.text) + "</strong><span>" + esc(name) + "</span><em>" + states[t.state] + "</em></summary>"
+            const blocked = t.state == "reported" && rejected(t)
+            const label = blocked ? (t.verdict == "fail" ? "审核不通过" : "结论不明") : states[t.state]
+            rows += "<details class='" + (blocked ? "failed" : t.state) + "'" + expanded + "><summary><small>#" + t.id + "　" + t.priority + "</small><strong>" + esc(t.text) + "</strong><span>" + esc(name) + "</span><em>" + label + "</em></summary>"
             if t.question != "" { rows += "<p>待确认　" + esc(t.question) + "</p>" }
             if t.summary != "" { rows += "<p>建议　" + esc(t.summary) + "</p>" }
             if t.requires.length > 0 {

@@ -78,6 +78,18 @@ fn main(): i32 {
         print("SEEN=" + (absent == null ? seen : "无") + " HIDDEN=" + (hidden == null ? "泄漏" : "无"))
         return 0
     }
+    if message.indexOf("测试判定") >= 0 {
+        if message.indexOf("第二版成果") >= 0 { print("符合要求\n\n**VERDICT: PASS**") }
+        else if message.indexOf("测试无结论") >= 0 { print("看起来不错") }
+        else { print("缺少去空白。规则写着 VERDICT: PASS 才能放行\nVERDICT: FAIL") }
+        return 0
+    }
+    if message.indexOf("这是返工") >= 0 {
+        if message.indexOf("缺少去空白") < 0 || message.indexOf("第一版成果") < 0 { return 9 }
+        print("第二版成果")
+        return 0
+    }
+    if message.indexOf("测试初版") >= 0 { print("第一版成果"); return 0 }
     if message.indexOf("测试交接") >= 0 { print(message); return 0 }
     if message.indexOf("测试长成果") >= 0 {
         for i in 0..2500 { print("第", i, "行内容") }

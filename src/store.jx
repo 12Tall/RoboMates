@@ -3,11 +3,11 @@ import { split } from "std.string"
 import { fromCode } from "std.ascii"
 import { unixMillis } from "std.time"
 import { triage, validateSuggestion } from "./carrot"
-import { validProvider } from "./agents"
+import { ancestors, rejected, reviewing, validProvider } from "./agents"
 import { member } from "./roles"
 import { validKey, workspaceId } from "./workspace"
 import { defaults, configure } from "./config"
-import { hasAny } from "./text"
+import { excerpt, hasAny } from "./text"
 
 // 旧事件按写入时的规则重放。新增限制只作用于格式 3 之后的事件。
 fn format(e) { return JSON.has(e, "format") ? e.format : 1 }
@@ -104,7 +104,7 @@ fn applyEvent(db, e) {
         const requires: string[] = []
         db.ids.push(id)
         db.tasks[id] = { id, version, text: e.text, topic: e.topic, dialog, attachments, requires, hasDependents: false, agent: a.agent,
-            priority: a.priority, pinned: false, question: a.question, target: a.target, summary: "", result: "", accepted: "", run: null, pending: true,
+            priority: a.priority, pinned: false, question: a.question, target: a.target, summary: "", result: "", accepted: "", run: null, verdict: "", rework: false, pending: true,
             state: a.question == "" ? "proposed" : "waiting" }
         return
     }
@@ -122,6 +122,19 @@ fn applyEvent(db, e) {
             const before = getTask(db, t.requires[i])
             if before.state != "done" { throw "等待前置任务验收 #" + before.id }
         }
+        // 审核未通过的成果不能绕过审核交给下游。复审不受此限制。
+        if !reviewing(t) {
+            const chain = ancestors(db, t)
+            for i in 0..db.ids.length {
+                const check = db.tasks[db.ids[i]]
+                if check.state != "reported" || !rejected(check) { continue }
+                for j in 0..check.requires.length {
+                    for n in 0..chain.length {
+                        if chain[n] == check.requires[j] { throw "前置任务 #" + chain[n] + " 未通过审核 #" + check.id }
+                    }
+                }
+            }
+        }
         let active = 0
         for i in 0..db.ids.length {
             const other = db.tasks[db.ids[i]]
@@ -138,19 +151,59 @@ fn applyEvent(db, e) {
         t.state = e.success ? "reported" : "failed"
         if format(e) >= 3 {
             t.run = e.run
+            t.verdict = JSON.has(e, "verdict") ? e.verdict : ""
+            t.rework = false
             if e.success && e.empty { t.state = "unverified" }
         }
         t.result = e.note
     } else if k == "done" {
         if t.state == "unverified" { throw "执行端没有返回成果，请核对后 reopen" }
         if t.state != "reported" { throw "需要先核对执行结果" }
+        if rejected(t) { throw (t.verdict == "fail" ? "审核结论为不通过" : "审核没有给出可识别的结论") + "。用 rework 退回修改，或核对后用 override 写明放行原因" }
         t.state = "done"
         t.accepted = e.note
         t.dialog.push("用户验收：" + e.note)
+    } else if k == "override" {
+        if t.state != "reported" || !rejected(t) { throw "只用于未通过的审核" }
+        t.state = "done"
+        t.accepted = "用户例外放行，审核未通过：" + e.note
+        t.dialog.push(t.accepted)
+    } else if k == "rework" {
+        if t.state != "reported" || !rejected(t) { throw "只用于未通过的审核" }
+        let target = e.target
+        if target == "" {
+            if t.requires.length != 1 { throw "请指定要返工的前置任务编号" }
+            target = t.requires[0]
+        }
+        let direct = false
+        for i in 0..t.requires.length {
+            if t.requires[i] == target { direct = true }
+        }
+        if !direct { throw "#" + target + " 不是该审核的直接前置任务" }
+        const source = getTask(db, target)
+        // 其他下游可能已用过旧成果。执行中的先等结束，其余留下复核提示。
+        for i in 0..db.ids.length {
+            const other = db.tasks[db.ids[i]]
+            if other.id == id { continue }
+            for j in 0..other.requires.length {
+                if other.requires[j] != target { continue }
+                if other.state == "running" { throw "#" + other.id + " 正在使用该成果，请等待结束" }
+                if other.state == "reported" || other.state == "done" { other.dialog.push("前置 #" + target + " 已退回返工，请复核本任务") }
+            }
+        }
+        source.dialog.push("审核 #" + id + " 未通过，请返工：" + excerpt(t.result, 4000))
+        source.state = "proposed"
+        source.accepted = ""
+        source.rework = true
+        source.version = version
+        t.dialog.push("上次审核未通过，已退回 #" + target + " 修改。请重新审核新版本")
+        t.verdict = ""
+        t.state = "proposed"
     } else if k == "reopen" {
         if t.state != "running" && t.state != "failed" && t.state != "approved" && t.state != "reported" && t.state != "unverified" && t.state != "cancelled" { throw "无法重新打开" }
         if t.version != e.token { throw "请核对 show 中的版本" }
         t.dialog.push("用户核对后重新打开：" + e.note)
+        t.verdict = ""
         t.state = "proposed"
     } else if k == "cancel" {
         if t.state != "proposed" && t.state != "waiting" && t.state != "approved" && t.state != "failed" && t.state != "unverified" { throw "当前状态不能取消" }

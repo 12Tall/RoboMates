@@ -36,8 +36,8 @@ BOX 先行。CARROT 负责需求决策，CLI 提供模型和执行端。FUSE 可
 | 状态 | 任务 |
 | --- | --- |
 | 已实现并通过离线回归 | BUDGET、TRIAGE、CLARIFY、EVIDENCE、RECOVERY、DASHBOARD |
-| 部分完成 | RUNTIME 已有超时、环境变量和耗时，缺成本与备用端。FLOW 已有成果交接，缺复合任务拆分。SCHEDULE 已有并行上限，缺文件互斥 |
-| 待开发 | GUARD、MEMORY、SKILLS |
+| 部分完成 | RUNTIME 已有超时、环境变量和耗时，缺成本与备用端。FLOW 已有成果交接，缺复合任务拆分。SCHEDULE 已有并行上限，缺文件互斥。GUARD 已有审核拦截、返工和例外放行，缺独立任务目录、发布前强制审核和清理授权 |
+| 待开发 | MEMORY、SKILLS |
 
 表中前置项用于确定验收顺序，同一优先级内可并行推进无依赖的工作。
 

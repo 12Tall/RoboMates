@@ -69,6 +69,8 @@ umask 077
 | `cancel ID 原因` | 取消录错或不再需要的任务。有下游依赖时先用 `unafter ID 前置编号` 解除。可用 reopen 恢复 |
 | `waive ID 原因` | 问题暂无答案但允许继续时，记录例外。回答“没想好”“待定”等会保留原问题 |
 | `config [设置 值]`、`doctor` | 查看或修改工作区设置，检查执行端、目录、环境变量和待处理任务 |
+| `rework 审核ID [前置ID]` | 审核不通过时退回前置任务，附上审核意见和上一版成果。双方重新批准并执行后再审。有多个前置时须指定编号 |
+| `override 审核ID 原因` | 核对后例外放行未通过的审核，原因会随任务单告知下游 |
 | `reopen ID 版本 原因` | 确认外部进程已退出、核对副作用后重新打开。旧进程结果会被拒绝 |
 | `rethink ID` | 失败或中断后，为未批准任务重新申请分析。不会重跑工作任务 |
 
@@ -112,6 +114,16 @@ JX 子进程继承标准流。请为每个收集器使用独占的普通输出�
 | `view` | tasks | 看板默认视图，可用 team 或 tasks |
 
 看板可追加选项 `board FILE.html [team|tasks] [light] [share]`。light 不含头像，约 20 KB。share 只含各状态的数量和导出时间，不含原话、名称、模型和路径。
+
+### 审核拦截
+
+review 和 test 角色由模型执行时，回复末尾须写 `VERDICT: PASS` 或 `VERDICT: FAIL`。不通过或无法识别结论时，不能用 done 验收，依赖该审核或被审成果的下游也不能执行。离线任务单没有结论，不参与拦截。没有安排审核任务时不会拦截，发布前请自行用 after 加上审核。
+
+```bash
+"$JX" run src/main.jx -- rework 6
+"$JX" run src/main.jx -- approve 5 dev
+"$JX" run src/main.jx -- run 5
+```
 
 ## 把重复工作变成代码
 
