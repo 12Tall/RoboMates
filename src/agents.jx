@@ -13,7 +13,8 @@ export fn argumentsFor(provider, model, message) {
         args.push("-p"); args.push("--no-session-persistence"); args.push("--strict-mcp-config"); args.push("--tools"); args.push("")
     }
     if provider == "agy" {
-        args.push("--mode"); args.push("plan"); args.push("--disable-slash-commands")
+        // 不要加 --disable-slash-commands，它会让 plan 模式失效，agy 随即可以写文件。
+        args.push("--mode"); args.push("plan"); args.push("--sandbox")
     }
     if provider == "pi" {
         args.push("--no-tools"); args.push("--no-extensions"); args.push("--no-session"); args.push("-p")

@@ -25,7 +25,7 @@ fn validArgs(args: string[]): bool {
     args[2] == "--skip-git-repo-check" && args[3] == "--sandbox" && args[4] == "read-only" {
         pos = 5
     } else if last >= 4 && args[0] == "--mode" && args[1] == "plan" &&
-    args[2] == "--disable-slash-commands" && args[last - 1] == "--print" {
+    args[2] == "--sandbox" && args[last - 1] == "--print" {
         pos = 3
     } else { return false }
     if pos + 1 < last && args[pos] == "--model" && args[pos + 1] != "" { pos += 2 }
