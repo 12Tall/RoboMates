@@ -1,0 +1,35 @@
+// 固定角色键用于重放旧事件。test 和 review 是同一位成员的两种工作。
+fn profile(name, role, plant, prop, style, line, level, icon, x, y) {
+    return { name, role, plant, prop, style, line, level, icon, x, y, provider: "offline", model: "", temporary: false, bound: "" }
+}
+
+export fn member(key) {
+    if key == "intake" { return profile("宫廷胡萝卜", "需求总管", "橙色胡萝卜", "玉扣官帽与朱印卷轴", "耐心追问，先辨冲突再分派", "这条我先记下。它会改变正在做的事吗？", "强推理", "carrot", 0, 0) }
+    if key == "plan" { return profile("宫廷绿萝卜", "产品策划", "天津沙窝萝卜", "竹简与翠绿折帽", "条理清晰，拆解范围、依赖和验收条件", "把竹简铺开，先找出第一件能做的事。", "强推理", "court", 0, 0) }
+    if key == "design" { return profile("宫廷心里美", "工业与交互设计", "心里美萝卜", "花冠、画笔与调色盘", "热情多艺，统筹工业设计、视觉和 UI/UX", "先让我看看，手指落下去的地方。", "多模态", "court", 1, 0) }
+    if key == "dev" { return profile("宫廷红萝卜", "开发与修复", "大红袍萝卜", "飞扬红巾与闪电电脑", "性急手快，写代码，交付可复核的改动", "急归急，复现步骤给我留一份！", "常规编码", "court", 2, 0) }
+    if key == "test" || key == "review" { return profile("宫廷青萝卜", key == "test" ? "测试与验证" : "审核与校对", "潍县青萝卜", "放大镜与勾选单", "严谨细致，分别核对测试证据和改动", "这里有个小地方，我想再试一次。", "强推理", "court", 0, 1) }
+    if key == "release" { return profile("宫廷白萝卜", "发布与收尾", "美浓早生白萝卜", "封签礼盒与小拂尘", "一丝不苟，核对版本、发布授权和清理清单", "封签对上了。留下凭据，再收拾桌面。", "规则优先", "court", 1, 1) }
+    if key == "architect" { return profile("宫廷紫萝卜", "系统架构", "紫梅萝卜 · Purple Plum", "楼阁模型与分规", "深谋远虑，划定模块边界、接口和迁移顺序", "这一层要改，先看看它托着哪几层。", "强推理", "court", 2, 1) }
+    if key == "automation" { return profile("宫廷黄萝卜", "工具与自动化", "金黄萝卜 · Golden Helios", "护目镜与齿轮箱", "机灵爱省事，封装重复工作并验证回放", "这一步我做过两次了，交给齿轮吧。", "代码优先", "experts", 0, 0) }
+    if key == "security" { return profile("宫廷黑萝卜", "安全与权限", "西班牙黑圆萝卜", "锁盾与玄铁盔", "谨慎公正，检查隐私、授权和工具边界", "等等，这把钥匙究竟要开哪扇门？", "强推理", "experts", 1, 0) }
+    if key == "knowledge" { return profile("宫廷樱桃萝卜", "知识管理", "樱桃萝卜 · Cherry Belle", "圆眼镜与线装书", "细心博学，追溯决定、文档与错误经验", "翻到这一页，就知道当时为什么这样定。", "常规推理", "experts", 0, 1) }
+    if key == "expert" { return profile("宫廷人参", "临时专家", "人参", "红果、分叉参须与出诊箱", "按专长受邀，只服务一次委派", "一事一请。说说这次的疑难。", "按专长", "experts", 1, 1) }
+    throw "角色未登记"
+}
+
+export fn portraits() {
+    const keys: string[] = ["intake", "plan", "design", "dev", "review", "release", "architect", "automation", "security", "knowledge", "expert"]
+    return keys
+}
+
+export fn candidates(db, t) {
+    const roles = JSON.parse("{}")
+    for i in 0..db.names.length {
+        const key = db.names[i]
+        const a = db.agents[key]
+        if a.temporary && a.bound != "" && a.bound != t.id { continue }
+        roles[key] = a.role + " · " + a.style
+    }
+    return roles
+}

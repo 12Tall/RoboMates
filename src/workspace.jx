@@ -1,0 +1,56 @@
+import { makeDir, readText, readDir, writeTextNew } from "std.fs"
+import { split } from "std.string"
+import { fromCode } from "std.ascii"
+
+export fn validKey(id) {
+    if id.length < 1 || id.length > 48 { return false }
+    for i in 0..id.length {
+        if "abcdefghijklmnopqrstuvwxyz0123456789_-".indexOf(id[i]) < 0 { return false }
+    }
+    return true
+}
+
+export fn space(home, id) {
+    if id == "" { return { id: "", title: "默认工作区", root: home } }
+    if !validKey(id) { throw "工作区编号仅允许小写字母、数字、- 和 _" }
+    const root = home + "/workspaces/" + id
+    const info, e = readText(root + "/workspace.json", 4096)
+    if e != null { throw "工作区不存在或无法读取 " + id }
+    const entry = JSON.parse(info)
+    if entry.id != id { throw "工作区编号与目录不符" }
+    return { id, title: entry.title, root }
+}
+
+export fn workspaceId(root) {
+    const raw, err = readText(root + "/workspace.json", 4096)
+    if err == "NotFound" { return "" }
+    if err != null { throw err }
+    const info = JSON.parse(raw)
+    if !validKey(info.id) { throw "工作区元数据异常" }
+    return info.id
+}
+
+export fn createSpace(home, id, title) {
+    if !validKey(id) || title == "" || title.length > 80 { throw "请提供 1 到 48 位工作区编号和 1 到 80 字的名称" }
+    const base = home + "/workspaces"
+    const _, err = makeDir(base)
+    if err != null && err != "AlreadyExists" { throw err }
+    const _, conflict = makeDir(base + "/" + id)
+    if conflict != null { throw "创建工作区失败 " + conflict }
+    const _, workError = makeDir(base + "/" + id + "/work")
+    if workError != null { throw workError }
+    const _, fail = writeTextNew(base + "/" + id + "/workspace.json", JSON.stringify({ id, title }))
+    if fail != null { throw fail }
+    return space(home, id)
+}
+
+export fn listSpaces(home) {
+    print(JSON.stringify(space(home, "")))
+    const names, err = readDir(home + "/workspaces", 1048576)
+    if err == "NotFound" { return }
+    if err != null { throw err }
+    const keys = split(names, fromCode(0))
+    for i in 0..keys.length {
+        if validKey(keys[i]) { print(JSON.stringify(space(home, keys[i]))) }
+    }
+}

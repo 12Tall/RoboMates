@@ -1,0 +1,74 @@
+import { readText, writeTextNew } from "std.fs"
+import { runProcess } from "std.os"
+import { writeStderr } from "std.io"
+import { snapshot, refresh, commit, getTask } from "./store"
+import { argumentsFor, invoke } from "./agents"
+import { prompt } from "./carrot"
+
+struct Advice { id: string, version: string, summary: string, agent: string, priority: string, question: string, target: string }
+
+export fn parseAdvice(text) {
+    const data: Advice = JSON.parse(text)
+    return data
+}
+
+fn tell(text) {
+    const _, _ = writeStderr("🥕 宫廷胡萝卜 " + text + "\n")
+}
+
+// runProcess 继承标准流。收集进程独占一个普通输出文件，每次只解析刚追加的部分。
+fn stream() {
+    const text, e = readText("/proc/self/fd/1", 16777216)
+    if e != null { throw "请将收集器标准输出重定向到单独的新文件，文件上限 16 MiB" }
+    return text
+}
+
+fn review(root, db, t, provider, model) {
+    const args = argumentsFor(provider, model, prompt(db, t))
+    const before = stream().length
+    const _, err = writeTextNew(root + "/review-" + t.id + "-" + t.version + "-f" + db.focusVersion, provider)
+    if err == "AlreadyExists" { return }
+    if err != null { throw err }
+    const status = invoke(args, db.cwd)
+    if status != 0 { throw "评审进程退出 " + String(status) }
+    const after = stream()
+    const data = parseAdvice(after.slice(before, after.length))
+    const e = JSON.parse("{}")
+    e.kind = "suggest"
+    e.id = t.id
+    e.advice = data
+    const fresh = commit(root, e)
+    const item = getTask(fresh, t.id)
+    tell("#" + t.id + " " + item.priority + " → " + item.agent + " " + JSON.stringify(item.summary))
+    if item.question != "" { tell("#" + t.id + " " + JSON.stringify(item.question)) }
+}
+
+export fn collect(root, provider, model, watch) {
+    argumentsFor(provider, model, "")
+    stream()
+    const db = snapshot(root)
+    let last = 0
+    let failed = false
+    while true {
+        refresh(db)
+        if db.seq != last {
+            last = db.seq
+            for i in 0..db.ids.length {
+                refresh(db)
+                const t = db.tasks[db.ids[i]]
+                if t.state == "proposed" && t.pending {
+                    try { review(root, db, t, provider, model) }
+                    catch (err) {
+                        tell("#" + t.id + " " + String(err) + "，核对后用 rethink 重新提交")
+                        failed = true
+                    }
+                }
+            }
+        }
+        if !watch { break }
+        const code, err = runProcess("/bin/sleep", ["1"])
+        if err != null { throw err }
+        if code != 0 { throw "轮询中断" }
+    }
+    return failed ? 1 : 0
+}

@@ -1,0 +1,214 @@
+import { readText, writeTextNew, makeDir, readDir } from "std.fs"
+import { fromCode } from "std.ascii"
+import { split, replaceAll } from "std.string"
+import { runProcess } from "std.os"
+import { trim, compact, unique, todo, bullet, title, quote } from "./functions"
+
+fn builtin(k) {
+    return k == "trim" || k == "compact" || k == "unique" || k == "todo" || k == "bullet" || k == "title" || k == "quote"
+}
+
+fn checkName(s) {
+    if s == "" || s.length > 80 { throw "名称长度须在 1..80" }
+    for i in 0..s.length {
+        if "abcdefghijklmnopqrstuvwxyz0123456789_-".indexOf(s[i]) < 0 { throw "名称只允许小写字母、数字、_ 和 -" }
+    }
+}
+
+fn folder(path) {
+    const _, e = makeDir(path)
+    if e != null && e != "AlreadyExists" { throw e }
+}
+
+fn read(path) {
+    const raw, e = readText(path, 1048576)
+    if e != null { throw path + " " + e }
+    return raw
+}
+
+fn ensure(path, data) {
+    const _, err = writeTextNew(path, data)
+    if err == "AlreadyExists" {
+        if read(path) != data { throw "已有其他内容，拒绝覆盖 " + path }
+    } else if err != null { throw err }
+}
+
+fn expand(dir, chain) {
+    const parts = split(chain, ",")
+    let result = ""
+    for i in 0..parts.length {
+        const part = parts[i]
+        checkName(part)
+        if i > 0 { result += "," }
+        if builtin(part) { result += part }
+        else { result += read(dir + "/" + part + "/chain") }
+    }
+    const steps = split(result, ",")
+    if steps.length > 10 { throw "最多组合 10 步" }
+    for i in 0..steps.length {
+        if !builtin(steps[i]) { throw "包含未登记函数" }
+    }
+    return result
+}
+
+fn transformSource(chain) {
+    let code = read("src/functions.jx") + "\nfn transform(text) {\n    let value = text\n"
+    const steps = split(chain, ",")
+    for i in 0..steps.length {
+        if !builtin(steps[i]) { throw "函数未登记" }
+        code += "    value = " + steps[i] + "(value)\n"
+    }
+    return code + "    return value\n}\n"
+}
+
+fn program(chain) {
+    return "import {arg} from \"std.process\"\n" + transformSource(chain) +
+    "const raw, err = arg(0)\nif err != null {throw err}\nconst actual = transform(raw)\n" +
+    "const expected, missing = arg(1)\nif missing == null {if actual != expected {throw \"回放失败\"}} else {print(actual)}\n"
+}
+
+fn register(dir, name, chain) {
+    checkName(name)
+    if builtin(name) { throw "名称与内建函数重复" }
+    const path = dir + "/" + name
+    folder(path)
+    ensure(path + "/main.jx", program(chain))
+    const sample = "  登录  异常\n登录  异常\n\n  测试 🥕 "
+    const args: string[] = [sample, evalChain(chain, sample)]
+    generated(dir, name, chain, args)
+    ensure(path + "/SKILL.md", "---\nname: " + name + "\ndescription: 纯文本处理 " + chain + "\n---\n\n使用 jx run 本目录/main.jx -- 输入文本。按顺序执行 " + chain + "，输出转换结果。\n")
+    ensure(path + "/chain", chain)
+}
+
+fn evalChain(chain, text) {
+    let v = text
+    const steps = split(chain, ",")
+    for i in 0..steps.length {
+        const k = steps[i]
+        if k == "trim" { v = trim(v) }
+        else if k == "compact" { v = compact(v) }
+        else if k == "unique" { v = unique(v) }
+        else if k == "todo" { v = todo(v) }
+        else if k == "bullet" { v = bullet(v) }
+        else if k == "title" { v = title(v) }
+        else if k == "quote" { v = quote(v) }
+        else { throw "函数未登记" }
+    }
+    return v
+}
+
+fn generated(dir, name, chain, args) {
+    const path = dir + "/" + name + "/main.jx"
+    if read(path) != program(chain) { throw "生成文件已改变，停止执行" }
+    const argv: string[] = ["run", path, "--"]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, e = runProcess("/proc/self/exe", argv)
+    if e != null { throw e }
+    if status != 0 { throw "生成函数执行失败" }
+}
+
+// 只记步骤，不记录用户数据。第二次出现同一流程时生成并交叉验证。
+fn observe(dir, chain) {
+    const name = "auto-" + replaceAll(chain, ",", "-")
+    const _, e = writeTextNew(dir + "/." + name, chain)
+    if e == null { return }
+    if e != "AlreadyExists" { throw e }
+    const _, known = readText(dir + "/" + name + "/chain", 1024)
+    if known == null { return }
+    register(dir, name, chain)
+}
+
+export fn skillResult(root, name, text) {
+    checkName(name)
+    return evalChain(expand(root + "/skills", name), text)
+}
+
+// 每个会话只记录一条连续调用链。不同会话共享函数复用记录。
+export fn step(root, session, name, initial, hasInput) {
+    checkName(session)
+    checkName(name)
+    const dir = root + "/skills"
+    folder(dir)
+    folder(root + "/steps")
+    const path = root + "/steps/" + session
+    folder(path)
+    let seq = 1
+    let chain = ""
+    let input = initial
+    while true {
+        const body, err = readText(path + "/" + String(seq), 1048576)
+        if err == "NotFound" { break }
+        if err != null { throw err }
+        const item = JSON.parse(body)
+        input = item.result
+        chain = item.chain
+        seq += 1
+    }
+    if (seq == 1) != hasInput { throw "新会话需传首条输入，继续已有会话请省略输入" }
+    const fnChain = expand(dir, name)
+    if seq > 1 { chain += "," }
+    chain = expand(dir, chain + fnChain)
+    const result = evalChain(fnChain, input)
+    const record = JSON.stringify({ chain, result })
+    if record.length > 240000 { throw "结果过大" }
+    const _, err = writeTextNew(path + "/" + String(seq), record)
+    if err != null { throw err }
+    const parts = split(chain, ",")
+    if parts.length > 1 { observe(dir, chain) }
+    if parts.length > 2 { observe(dir, parts[parts.length - 2] + "," + parts[parts.length - 1]) }
+    print(result)
+}
+
+export fn toolCommand(root, op, id, value) {
+    const dir = root + "/skills"
+    folder(dir)
+    if op == "tools" {
+        print("trim compact unique todo bullet title quote")
+        const names, e = readDir(dir, 1048576)
+        if e != null { throw e }
+        if names == "" { return }
+        const entries = split(names, fromCode(0))
+        for i in 0..entries.length {
+            const key = entries[i]
+            if key[0] != "." {
+                const c, err = readText(dir + "/" + key + "/chain", 1024)
+                if err == null { print(key, c) }
+            }
+        }
+        return
+    }
+    if op == "fuse" {
+        if id.indexOf("auto-") == 0 { throw "auto- 名称保留给自动生成的技能" }
+        const chain = expand(dir, value)
+        register(dir, id, chain)
+        print(id, chain)
+        return
+    }
+    const chain = expand(dir, id)
+    if op == "export" {
+        checkName(id)
+        const code = transformSource(chain) + "fn toolName(){return \"" + id + "\"}\nfn toolChain(){return \"" + chain + "\"}\n" + read("src/stdio.jx")
+        const _, e = writeTextNew(value, code)
+        if e != null { throw e }
+        print(value)
+        return
+    }
+    const steps = split(chain, ",")
+    let name = "auto-" + replaceAll(chain, ",", "-")
+    if id.indexOf(",") < 0 && !builtin(id) { name = id }
+    else if steps.length > 1 {
+        observe(dir, chain)
+        if steps.length > 2 {
+            const seen = JSON.parse("{}")
+            for i in 1..steps.length {
+                const pair = steps[i - 1] + "," + steps[i]
+                if !JSON.has(seen, pair) { observe(dir, pair); seen[pair] = true }
+            }
+        }
+    }
+    const _, e = readText(dir + "/" + name + "/chain", 1024)
+    if e == null {
+        const args: string[] = [value]
+        generated(dir, name, chain, args)
+    } else { print(evalChain(chain, value)) }
+}

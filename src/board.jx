@@ -1,0 +1,116 @@
+import { readText, writeTextNew } from "std.fs"
+import { replaceAll } from "std.string"
+import { member, portraits } from "./roles"
+import { snapshot, refresh } from "./store"
+
+fn esc(text) {
+    return replaceAll(replaceAll(replaceAll(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+}
+
+fn picture(a) {
+    const cols = a.icon == "court" ? 3 : 2
+    const x = a.x == 0 ? "0%" : (a.x == 1 && cols == 3 ? "50%" : "100%")
+    const y = a.y == 0 ? "0%" : "100%"
+    return "<span aria-hidden='true' class='portrait " + a.icon + "' style='background-position:" + x + " " + y + "'></span>"
+}
+
+fn titleFor(a, key) {
+    if key == "review" { return "审核与测试" }
+    return a.role
+}
+
+fn card(db, key, n) {
+    const a = member(key)
+    const titles = titleFor(a, key)
+    const num = n < 10 ? "0" + String(n) : String(n)
+    const more = "<span aria-hidden='true' class='plus'></span>"
+    let cover = "<summary><span class='num'>" + num + "</span>" + more + picture(a) + "<b>" + a.name + "</b><span class='job'>" + titles + "</span></summary>"
+    let quote = "<blockquote>“" + a.line + "”</blockquote>"
+    let state = "按需邀请 · expert"
+    if key == "intake" {
+        cover = "<summary><h1 class='hero'><span class='message'><small>" + a.name + "　/　" + titles + "</small><b>萝卜开会</b><span>“" + a.line + "”</span></span><span class='sun'></span>" + picture(a) + more + "</h1></summary>"
+        quote = ""
+        state = "本地规则 · 可用 watch 邀请强模型"
+    } else if key != "expert" {
+        const worker = db.agents[key]
+        state = key + " · " + worker.provider
+        if worker.model != "" { state += " / " + esc(worker.model) }
+        if key == "review" { state += "　test · " + db.agents.test.provider + " " + esc(db.agents.test.model) }
+    }
+    const head = "<details id='r" + num + "' class='profile " + key + "'>" + cover
+    return head + quote + "<dl><dt>原型</dt><dd>" + a.plant + "</dd><dt>随身</dt><dd>" + a.prop + "</dd><dt>分工</dt><dd>" + a.style + "</dd><dt>建议</dt><dd>" + a.level + "</dd><dt>执行</dt><dd>" + state + "</dd></dl></details>\n"
+}
+
+fn tasks(db) {
+    const states = JSON.parse('{"waiting":"待答复","proposed":"待分派","approved":"已批准","running":"执行中","reported":"待验收","failed":"失败","merged":"已合并","done":"已验收"}')
+    let rows = ""
+    const levels: string[] = ["P0", "P1", "P2", "P3"]
+    for p in 0..levels.length {
+        for i in 0..db.ids.length {
+            const t = db.tasks[db.ids[i]]
+            if t.priority != levels[p] { continue }
+            const agent = db.agents[t.agent]
+            let name = agent.name
+            if agent.temporary { name += " · " + agent.role }
+            const expanded = t.state == "waiting" ? " open" : ""
+            rows += "<details class='" + t.state + "'" + expanded + "><summary><small>#" + t.id + "　" + t.priority + "</small><strong>" + esc(t.text) + "</strong><span>" + esc(name) + "</span><em>" + states[t.state] + "</em></summary>"
+            if t.question != "" { rows += "<p>待确认　" + esc(t.question) + "</p>" }
+            if t.summary != "" { rows += "<p>建议　" + esc(t.summary) + "</p>" }
+            if t.requires.length > 0 {
+                rows += "<p>依赖"
+                for j in 0..t.requires.length { rows += "　#" + esc(t.requires[j]) }
+                rows += "</p>"
+            }
+            rows += "<p>角色　" + esc(t.agent) + "　·　版本 " + t.version + "</p></details>\n"
+        }
+    }
+    if rows == "" { rows = "<p>这里还没有任务。用 add 录入工作区的第一条需求。</p>" }
+    return rows
+}
+
+fn invitations(db) {
+    let list = ""
+    for i in 0..db.names.length {
+        const key = db.names[i]
+        const worker = db.agents[key]
+        if worker.temporary {
+            const assigned = worker.bound == "" ? "待委派" : "限定任务 #" + worker.bound
+            list += "<p>宫廷人参　" + esc(worker.role) + "　·　" + esc(key) + "　·　" + assigned + "</p>"
+        }
+    }
+    return list
+}
+
+fn stylesheet(name, limit) {
+    const path = "assets/" + name + ".css"
+    const css, err = readText(path, limit)
+    if err != null { throw "无法读取 " + path + "，请从 RoboMates 项目根目录运行 board (" + err + ")" }
+    if css == "" { throw "空样式表 " + path }
+    return css
+}
+
+export fn board(ws, path) {
+    if path.indexOf("/") >= 0 || path.length < 6 || path.slice(path.length - 5, path.length) != ".html" { throw "请指定项目根目录下新的 .html 文件名" }
+    const db = snapshot(ws.root)
+    refresh(db)
+    let waiting = 0
+    for i in 0..db.ids.length {
+        if db.tasks[db.ids[i]].state == "waiting" { waiting += 1 }
+    }
+    const focus = db.focus == "" ? "尚未指定" : "#" + db.focus + "　" + esc(db.tasks[db.focus].text)
+    const title = esc(ws.title)
+    const head = "<!DOCTYPE html>\n<html lang='zh-CN'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>" + title + " · RoboMates · 群英荟萃</title>\n<style>\n" + stylesheet("workspace", 131072)
+    let html = "</style>\n</head><body>\n"
+    html += "<header><div><span class='stamp'>萝</span><b>RoboMates</b><span class='tagline'>群英荟萃</span><span class='location'>工作区　/　<strong>" + title + "</strong></span></div></header>\n<main>\n"
+    html += card(db, "intake", 0)
+    html += "<aside><b>当前主线</b><span>" + focus + "</span><strong>" + String(waiting) + " 项待答复</strong></aside>"
+    html += "<input type='radio' id='team' name='view' checked><input type='radio' id='tasks' name='view'><nav aria-label='工作区视图'><label for='team'>团队图鉴</label><label for='tasks'>任务看板 <small>" + String(db.ids.length) + "</small></label><span>本地快照　·　事件 #" + String(db.seq - 1) + "</span></nav>\n"
+    html += "<section class='crew' aria-label='团队图鉴'>\n"
+    const keys = portraits()
+    for i in 1..keys.length { html += card(db, keys[i], i) }
+    html += "</section>\n<section class='queue' aria-label='任务看板'>" + tasks(db) + invitations(db) + "</section><footer>十位常设成员　·　宫廷人参按需受邀</footer></main></body></html>\n"
+    // 图片只嵌入一次，在最后拼接，避免逐张卡片复制整个图片包。
+    const _, err = writeTextNew(path, head + stylesheet("portraits", 8388608) + html)
+    if err != null { throw err }
+    print(path)
+}

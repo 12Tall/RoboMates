@@ -1,0 +1,231 @@
+// 在项目根目录执行 jx run tests/workspace.jx -- /absolute/path/to/jx
+// 每个命令独立启动，在同一根目录下交错访问两个工作区。所有任务均离线执行。
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const home = "/tmp/robomates-ws-" + String(processId()) + "-" + String(monotonicNanos())
+const _, setupError = makeDir(home)
+if setupError != null { throw setupError }
+print("工作区测试记录", home)
+let checks = 0
+
+fn invoke(name: string, command: string[], success: bool) {
+    const argv: string[] = ["run", "src/main.jx", "--", "--home", home]
+    if name != "" {
+        argv.push("--workspace")
+        argv.push(name)
+    }
+    for i in 0..command.length { argv.push(command[i]) }
+    const status, err = runProcess(jx, argv)
+    if err != null { throw err }
+    if (status == 0) != success {
+        throw "退出码不符 " + JSON.stringify(argv) + " → " + String(status)
+    }
+    checks += 1
+}
+
+fn content(file: string): string {
+    const body, err = readText(file, 1048576)
+    if err != null { throw file + " " + err }
+    return body
+}
+
+fn absent(file: string) {
+    const _, err = readText(file, 1048576)
+    if err != "NotFound" { throw "意外写入或文件不可读 " + file }
+}
+
+fn workspace(name: string) {
+    return { name, dir: home + "/workspaces/" + name, next: 1 }
+}
+
+fn event(ws, seq) {
+    const entry = JSON.parse(content(ws.dir + "/" + String(seq) + ".json"))
+    if entry.seq != seq { throw "事件编号不连续 " + ws.name }
+    return entry
+}
+
+// 命令成功时检查新增事件数量；拒绝操作、查询、工具调用均不得消耗任务编号。
+fn check(ws, command: string[], success: bool, count: i32) {
+    invoke(ws.name, command, success)
+    for i in 0..count {
+        event(ws, ws.next)
+        ws.next += 1
+    }
+    absent(ws.dir + "/" + String(ws.next) + ".json")
+}
+
+fn route(ws, text: string, agent: string) {
+    const seq = ws.next
+    check(ws, ["add", text], true, 1)
+    const e = event(ws, seq)
+    if e.kind != "add" || e.text != text || e.id != String(seq) || e.advice.agent != agent {
+        throw "任务编号、原话或路由有误 " + JSON.stringify(e) + " 应分派给 " + agent
+    }
+}
+
+fn runTask(ws, id: string) {
+    check(ws, ["run", id], true, 2)
+    const started = event(ws, ws.next - 2)
+    const result = event(ws, ws.next - 1)
+    if started.kind != "run" || started.id != id || result.kind != "finish" || result.id != id || !result.success {
+        throw "任务未正常执行 " + ws.name + " #" + id
+    }
+}
+
+const alpha = workspace("alpha")
+const beta = workspace("beta")
+invoke("", ["workspace", "create", "alpha", "研发组"], true)
+invoke("", ["workspace", "create", "beta", "体验组"], true)
+invoke("", ["workspace", "list"], true)
+invoke("", ["workspace", "create", "alpha", "重名"], false)
+const invalid: string[] = ["a b", "a/b", "..", "../alpha"]
+for i in 0..invalid.length {
+    invoke("", ["workspace", "create", invalid[i], "非法编号"], false)
+    invoke(invalid[i], ["list"], false)
+}
+invoke("missing", ["add", "不应自动创建工作区"], false)
+absent(home + "/workspaces/missing/1.json")
+absent(home + "/1.json")
+
+route(alpha, "编写购物车代码", "dev")
+check(alpha, ["focus", "1"], true, 1)
+check(beta, ["show", "1"], false, 0)
+route(beta, "优化交互与视觉效果", "design")
+check(beta, ["show", "1"], true, 0)
+check(alpha, ["show", "1"], true, 0)
+check(alpha, ["list"], true, 0)
+check(beta, ["list"], true, 0)
+if event(alpha, 2).kind != "focus" || event(alpha, 2).id != "1" { throw "主线未保存" }
+
+route(alpha, "校对手册", "review")
+route(alpha, "清理本次构建的中间文件", "release")
+route(alpha, "技术架构", "architect")
+route(alpha, "自动封装重复函数", "automation")
+route(alpha, "安全评估", "security")
+route(alpha, "整理知识库", "knowledge")
+check(beta, ["show", "3"], false, 0)
+
+// 两组使用相同的步骤会话名，技能注册表和中间结果也应各自独立。
+check(alpha, ["tools"], true, 0)
+check(beta, ["tools"], true, 0)
+check(alpha, ["step", "notes", "trim", "  研发  "], true, 0)
+check(beta, ["step", "notes", "trim", "  体验  "], true, 0)
+check(alpha, ["step", "notes", "todo"], true, 0)
+check(beta, ["step", "notes", "bullet"], true, 0)
+if JSON.parse(content(alpha.dir + "/steps/notes/2")).result != "- [ ] 研发" ||
+JSON.parse(content(beta.dir + "/steps/notes/2")).result != "- 体验" {
+    throw "同名步骤会话相互干扰"
+}
+check(alpha, ["fuse", "outline", "trim,todo"], true, 0)
+check(alpha, ["call", "outline", "研发"], true, 0)
+check(beta, ["call", "outline", "体验"], false, 0)
+
+// 首次批准时占用宫廷人参，执行前后都不能把该专家移给第二项任务。
+check(alpha, ["expert", "perf", "性能诊断"], true, 1)
+check(alpha, ["agents"], true, 0)
+check(beta, ["agents"], true, 0)
+check(beta, ["approve", "1", "perf"], false, 0)
+check(alpha, ["approve", "1", "perf"], true, 1)
+check(alpha, ["approve", "3", "perf"], false, 0)
+runTask(alpha, "1")
+check(alpha, ["approve", "3", "perf"], false, 0)
+check(alpha, ["approve", "3", "dev"], true, 1)
+runTask(alpha, "3")
+check(alpha, ["approve", "4", "dev"], true, 1)
+runTask(alpha, "4")
+check(beta, ["approve", "1", "design"], true, 1)
+runTask(beta, "1")
+if event(alpha, 1).text != "编写购物车代码" || event(beta, 1).text != "优化交互与视觉效果" {
+    throw "两个工作区的同号任务相互覆盖"
+}
+
+// 两个独立的前置任务均需验收。收到执行结果不代表用户已经验收。
+const flow = workspace("flow")
+invoke("", ["workspace", "create", flow.name, "依赖队列"], true)
+route(flow, "设计购物车", "design")
+route(flow, "安全评估", "security")
+route(flow, "开发购物车", "dev")
+route(flow, "测试购物车", "test")
+check(flow, ["after", "3", "1"], true, 1)
+check(flow, ["after", "3", "2"], true, 1)
+check(flow, ["after", "4", "3"], true, 1)
+check(flow, ["after", "3", "1"], false, 0)
+check(flow, ["after", "1", "4"], false, 0)
+check(flow, ["after", "3", "3"], false, 0)
+check(flow, ["after", "4", "99"], false, 0)
+check(flow, ["approve", "3", "dev"], true, 1)
+check(flow, ["bind", "dev", "claude", "opus"], false, 0)
+check(flow, ["run", "3"], false, 0)
+check(flow, ["approve", "1"], true, 1)
+check(flow, ["after", "1", "2"], false, 0)
+runTask(flow, "1")
+check(flow, ["done", "1", "已核对交互稿"], true, 1)
+check(flow, ["run", "3"], false, 0)
+check(flow, ["approve", "2"], true, 1)
+runTask(flow, "2")
+check(flow, ["run", "3"], false, 0)
+check(flow, ["done", "2", "已核对权限范围"], true, 1)
+runTask(flow, "3")
+
+// 在新工作区只重放到领取记录，模拟执行中。所有 run 都在切换配置前结束。
+const busy = workspace("busy")
+invoke("", ["workspace", "create", busy.name, "执行中"], true)
+for i in 1..(flow.next - 1) {
+    const file = "/" + String(i) + ".json"
+    const _, err = writeTextNew(busy.dir + file, content(flow.dir + file))
+    if err != null { throw err }
+    busy.next += 1
+}
+if event(busy, busy.next - 1).kind != "run" { throw "缺少执行中的任务" }
+check(busy, ["bind", "dev", "claude", "opus"], false, 0)
+check(flow, ["done", "3", "开发验收完成"], true, 1)
+check(flow, ["bind", "dev", "claude", "opus"], true, 1)
+const binding = event(flow, flow.next - 1)
+if binding.kind != "bind" || binding.id != "dev" || binding.provider != "claude" || binding.model != "opus" {
+    throw "角色执行端设置未完整保存"
+}
+
+// 通过本地 JSON 模拟模型建议。合并决定不能顺便回答独立业务问题。
+fn suggestion(label: string, id: string, version: string, target: string, question: string): string {
+    const file = home + "/" + label + ".json"
+    const data = { id, version, summary: "确认业务范围", agent: "dev", priority: "P1", target, question }
+    const _, err = writeTextNew(file, JSON.stringify(data))
+    if err != null { throw err }
+    return file
+}
+
+const intake = workspace("intake")
+invoke("", ["workspace", "create", intake.name, "需求整理"], true)
+route(intake, "开发登录页", "dev")
+route(intake, "开发登录验证码", "dev")
+const mergeAdvice = suggestion("merge", "2", "intake/2", "1", "验证码是否支持邮件？")
+check(intake, ["suggest", "2", mergeAdvice], true, 1)
+check(intake, ["merge", "2", "1"], true, 1)
+check(intake, ["approve", "1"], false, 0)
+check(intake, ["answer", "1", "只支持短信"], true, 1)
+check(intake, ["approve", "1"], true, 1)
+
+// 待分析的任务没有改动。仅切换主线，旧建议也必须失效。
+const focus = workspace("focus")
+invoke("", ["workspace", "create", focus.name, "主线变更"], true)
+route(focus, "开发会员页", "dev")
+route(focus, "开发消息页", "dev")
+route(focus, "设计入口", "design")
+check(focus, ["focus", "1"], true, 1)
+const old = suggestion("old", "3", "focus/3-f4", "", "")
+check(focus, ["focus", "2"], true, 1)
+check(focus, ["suggest", "3", old], false, 0)
+const elsewhere = suggestion("elsewhere", "3", "alpha/3-f5", "", "")
+check(focus, ["suggest", "3", elsewhere], false, 0)
+const current = suggestion("current", "3", "focus/3-f5", "", "")
+check(focus, ["suggest", "3", current], true, 1)
+absent(home + "/1.json")
+print("工作区、角色、依赖及建议验证通过，命令数", checks)

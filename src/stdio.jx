@@ -1,0 +1,95 @@
+// JX 协程按字节读入。把非 ASCII 标量转成 JSON 转义，保留字符串中的原有转义。
+fn hex4(n: i32): string {
+    let value = n
+    let digits = ""
+    for i in 0..4 {
+        digits = "0123456789abcdef"[value % 16] + digits
+        value = value >> 4
+    }
+    return "\\u" + digits
+}
+
+fn readByte(): i32 {
+    while true {
+        const b = awaitStdinByte(60000)
+        if b != -2 { return b }
+    }
+    return -1
+}
+
+fn readChar(b: i32): string {
+    if b == 9 || b == 13 { return " " }
+    if b >= 32 && b <= 126 { return " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"[b - 32] }
+    if b < 194 || b > 244 { throw "invalid UTF-8" }
+    let count = 1
+    let value = b % 32
+    if b >= 240 { count = 3; value = b % 8 }
+    else if b >= 224 { count = 2; value = b % 16 }
+    for i in 0..count {
+        const next = readByte()
+        if next < 128 || next > 191 { throw "invalid continuation" }
+        value = value * 64 + next % 64
+    }
+    if (count == 2 && value < 2048) || (count == 3 && value < 65536) || (value >= 55296 && value < 57344) || value > 1114111 {
+        throw "invalid scalar"
+    }
+    if value < 65536 { return hex4(value) }
+    value -= 65536
+    return hex4(55296 + (value >> 10)) + hex4(56320 + value % 1024)
+}
+
+fn failure(id, code, message) {
+    print(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }))
+}
+
+fn reply(id, result) { print(JSON.stringify({ jsonrpc: "2.0", id, result })) }
+
+fn request(msg, ready) {
+    if msg.jsonrpc != "2.0" || msg.method == null { failure(null, -32600, "Invalid Request"); return }
+    if !JSON.has(msg, "id") { return }
+    const id = msg.id
+    if msg.method == "initialize" {
+        reply(id, { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "RoboMates", version: "0.1.0" } })
+    } else if msg.method == "ping" { reply(id, {}) }
+    else if !ready { failure(id, -32002, "Not initialized") }
+    else if msg.method == "tools/list" {
+        reply(id, { tools: [{ name: toolName(), description: "RoboMates " + toolChain(), inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false } }] })
+    } else if msg.method == "tools/call" {
+        const params = msg.params
+        if params.name != toolName() || params.arguments == null || JSON.stringify(params.arguments.text)[0] != "\"" {
+            failure(id, -32602, "Expected a known tool and text")
+            return
+        }
+        const text = transform(params.arguments.text)
+        reply(id, { content: [{ type: "text", text }] })
+    } else { failure(id, -32601, "Method not found") }
+}
+
+fn serve() {
+    let line = ""
+    let ready = false
+    let broken = false
+    while true {
+        const b = readByte()
+        if b == -1 { return }
+        if b == 10 {
+            if broken { failure(null, -32700, "Invalid or oversized UTF-8 frame") }
+            else {
+                try {
+                    const msg = JSON.parse(line)
+                    try {
+                        request(msg, ready)
+                        if msg.method == "initialize" && msg.jsonrpc == "2.0" && JSON.has(msg, "id") { ready = true }
+                    } catch (err) { failure(msg.id, -32602, "Invalid params") }
+                } catch (err) { failure(null, -32700, "Parse error") }
+            }
+            line = ""
+            broken = false
+        } else if !broken {
+            try {
+                line += readChar(b)
+                if line.length > 65536 { broken = true }
+            } catch (err) { broken = true }
+        }
+    }
+}

@@ -1,0 +1,137 @@
+// 在仓库根目录运行 jx run tests/board.jx -- /absolute/path/to/jx
+// board 使用相对文件名。在独立目录中运行子进程，不修改项目素材或导出文件。
+import { makeDir, readText } from "std.fs"
+import { currentDir, processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const cwd, cwdError = currentDir()
+if cwdError != null { throw cwdError }
+const repo = cwd
+const temp = "/tmp/robomates-board-" + String(processId()) + "-" + String(monotonicNanos())
+const home = temp + "/home"
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw path + " " + err }
+}
+
+fn read(path: string): string {
+    const data, err = readText(path, 16777216)
+    if err != null { throw path + " " + err }
+    return data
+}
+
+fn linkCSS(name: string) {
+    const css = "/assets/" + name + ".css"
+    const status, err = runProcess("/usr/bin/ln", ["-s", repo + css, temp + css])
+    if err != null { throw err }
+    if status != 0 { throw "无法准备样式 " + name }
+}
+
+fn invoke(ws: string, args: string[], success: bool) {
+    const argv: string[] = ["-C", temp, jx, "run", repo + "/src/main.jx", "--", "--home", home]
+    if ws != "" { argv.push("--workspace"); argv.push(ws) }
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/usr/bin/env", argv)
+    if err != null { throw err }
+    if (status == 0) != success { throw "退出码有误 " + JSON.stringify(args) + " → " + String(status) }
+}
+
+fn requireText(html: string, text: string) {
+    if html.indexOf(text) < 0 { throw "缺少看板文本 " + text }
+}
+
+fn forbidText(html: string, text: string) {
+    if html.indexOf(text) >= 0 { throw "看板包含不应出现的文本 " + text }
+}
+
+fn count(text: string, marker: string): i32 {
+    let tail = text
+    let n = 0
+    while true {
+        const pos = tail.indexOf(marker)
+        if pos < 0 { break }
+        n += 1
+        tail = tail.slice(pos + marker.length, tail.length)
+    }
+    return n
+}
+
+fn verifyStandalone(html: string) {
+    requireText(html, "<!DOCTYPE html>")
+    requireText(html, "</html>")
+    forbidText(html, "assets/")
+    forbidText(html, "@import")
+    forbidText(html, "<link ")
+    const start = html.indexOf("<style")
+    const end = html.indexOf("</head>")
+    if start < 0 || end <= start { throw "缺少内联样式" }
+    const styles = html.slice(start, end)
+    const layout = read(repo + "/assets/workspace.css")
+    const portraits = read(repo + "/assets/portraits.css")
+    if layout == "" || styles.indexOf(layout) < 0 { throw "未内联布局样式" }
+    if portraits == "" || styles.indexOf(portraits) < 0 { throw "未完整内联头像样式" }
+    if count(html, "data:image/png;base64,") != 3 || count(styles, "data:image/png;base64,iVBORw0KGgo") != 3 {
+        throw "看板应只内联三张 PNG，各一次"
+    }
+    const body = html.slice(end, html.length)
+    if count(body, "class='profile ") != 11 || count(body, "class='portrait ") != 11 {
+        throw "总管与图鉴应有 11 个独立的角色入口和头像"
+    }
+    requireText(body, "<label for='team'>")
+    requireText(body, "<label for='tasks'>")
+    requireText(body, "<details class='waiting' open>")
+    forbidText(body, "popovertarget")
+}
+
+fn missingAsset(file: string) {
+    invoke("alpha", ["board", file], false)
+    const _, err = readText(temp + "/" + file, 16777216)
+    if err != "NotFound" { throw "缺少素材时产生了残缺文件 " + file }
+}
+
+mkdir(temp)
+mkdir(temp + "/assets")
+print("看板测试记录", temp)
+invoke("", ["workspace", "create", "alpha", "研发 <甲> & 团队"], true)
+invoke("", ["workspace", "create", "beta", "另一工作区乙"], true)
+invoke("alpha", ["add", "核对 <示例> & 交互 🥕"], true)
+invoke("alpha", ["focus", "1"], true)
+invoke("alpha", ["ask", "1", "标题含 <符号> & 空格吗？"], true)
+invoke("beta", ["add", "仅乙可见的任务"], true)
+invoke("", ["add", "仅默认区可见的任务"], true)
+
+// 先丢失布局样式，再只提供布局样式。错误时不应留下可见的半成品。
+missingAsset("missing-layout.html")
+linkCSS("workspace")
+missingAsset("missing-portraits.html")
+linkCSS("portraits")
+
+invoke("alpha", ["board", "alpha.html"], true)
+const page = read(temp + "/alpha.html")
+verifyStandalone(page)
+requireText(page, "研发 &lt;甲&gt; &amp; 团队")
+requireText(page, "核对 &lt;示例&gt; &amp; 交互 🥕")
+requireText(page, "标题含 &lt;符号&gt; &amp; 空格吗？")
+forbidText(page, "<甲>")
+forbidText(page, "<示例>")
+forbidText(page, "<符号>")
+forbidText(page, "另一工作区乙")
+forbidText(page, "仅乙可见的任务")
+forbidText(page, "仅默认区可见的任务")
+
+// 故意换工作区再导出到原文件，确认失败后内容逐字不变。
+invoke("beta", ["board", "alpha.html"], false)
+if read(temp + "/alpha.html") != page { throw "已存在的快照被覆盖" }
+invoke("beta", ["board", "beta.html"], true)
+const other = read(temp + "/beta.html")
+requireText(other, "仅乙可见的任务")
+forbidText(other, "交互 🥕")
+forbidText(other, "仅默认区可见的任务")
+print("单文件看板通过，内联 PNG 3 张，工作区隔离、转义、缺素材和拒绝覆盖已验证")

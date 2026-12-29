@@ -1,0 +1,238 @@
+// 从仓库根目录运行 jx run tests/cli.jx -- /absolute/path/to/jx
+// 每条命令启动新进程，检查从磁盘恢复的状态，始终使用离线执行端。
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const interpreter = raw
+if interpreter.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const root = "/tmp/robomates-cli-" + String(processId()) + "-" + String(monotonicNanos())
+const _, mkdirError = makeDir(root)
+if mkdirError != null { throw mkdirError }
+print("测试记录", root)
+
+let home = root + "/live"
+let seq = 1
+let checks = 0
+
+fn path(dir: string, n: i32): string {
+    return dir + "/" + String(n) + ".json"
+}
+
+fn record(n: i32): string {
+    const file = path(home, n)
+    const body, err = readText(file, 1048576)
+    if err != null { throw file + " " + err }
+    return body
+}
+
+fn invoke(args: string[], success: bool) {
+    const argv: string[] = ["run", "src/main.jx", "--", "--home", home]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess(interpreter, argv)
+    if err != null { throw err }
+    if (status == 0) != success {
+        throw "退出码不符 " + JSON.stringify(args) + " → " + String(status)
+    }
+    checks += 1
+}
+
+fn endOfLog() {
+    const _, err = readText(path(home, seq), 1048576)
+    if err != "NotFound" { throw "意外事件或日志不可读 " + path(home, seq) }
+}
+
+fn readOnly(args: string[]) {
+    invoke(args, true)
+    endOfLog()
+}
+
+fn reject(args: string[]) {
+    invoke(args, false)
+    endOfLog()
+}
+
+fn consume(kind: string) {
+    const event = JSON.parse(record(seq))
+    if event.kind != kind { throw "事件类型不符 " + path(home, seq) + " 应为 " + kind }
+    seq += 1
+}
+
+fn writeOne(args: string[]) {
+    invoke(args, true)
+    consume(args[0])
+    endOfLog()
+}
+
+readOnly(["init"])
+const original = "  开发“搜索”页 🥕\n保留 \"空格\" 和 $HOME *  "
+writeOne(["add", original, "search"])
+const first = record(1)
+if JSON.parse(first).text != original { throw "第一条原话未完整保存" }
+writeOne(["focus", "1"])
+writeOne(["add", "设计帮助页布局", "help"])
+writeOne(["add", "补充帮助页图标", "help"])
+reject(["show", "2"]) // 第 2 条是主线事件，不是任务。
+readOnly(["show", "3"])
+readOnly(["list"])
+reject(["approve", "4", "design"]) // 同主题冲突待用户决定。
+reject(["merge", "3", "3"])
+writeOne(["merge", "4", "3"])
+reject(["approve", "4"])
+reject(["priority", "3", "P99"])
+writeOne(["priority", "3", "P0"])
+
+reject(["run", "1"])
+writeOne(["ask", "1", "索引哪些文件？"])
+reject(["approve", "1", "dev"])
+writeOne(["answer", "1", "只索引本地文档"])
+writeOne(["ask", "1", "需要离线搜索吗？"])
+reject(["approve", "1", "dev"])
+writeOne(["answer", "1", "需要"])
+reject(["approve", "1", "missing-agent"])
+writeOne(["agent", "scribe", "offline", "dev"])
+readOnly(["agents"])
+readOnly(["tools"])
+writeOne(["approve", "1", "scribe"])
+
+invoke(["run", "1"], true)
+consume("run")
+const finishSeq = seq
+consume("finish")
+endOfLog()
+reject(["run", "1"])
+if record(1) != first { throw "原始收件事件已改变" }
+
+// 仅复制到领取事件，模拟执行进程在落盘结果前退出。不得重复执行或合并。
+const live = home
+home = root + "/interrupted"
+seq = 1
+readOnly(["init"])
+for i in 1..finishSeq {
+    const src, readError = readText(path(live, i), 1048576)
+    if readError != null { throw readError }
+    const _, err = writeTextNew(path(home, i), src)
+    if err != null { throw err }
+}
+seq = finishSeq
+reject(["run", "1"])
+reject(["merge", "1", "3"])
+reject(["merge", "3", "1"])
+writeOne(["add", "测试新增页面", "new"])
+readOnly(["show", "1"])
+readOnly(["list"])
+if record(1) != first { throw "恢复后原话已改变" }
+
+// 重复输入保留独立编号，宫廷胡萝卜只提建议，不静默合并或派工。
+home = root + "/duplicates"
+seq = 1
+readOnly(["init"])
+writeOne(["add", "测试搜索功能"])
+writeOne(["add", "测试搜索功能"])
+if JSON.parse(record(2)).text != "测试搜索功能" { throw "重复输入未保留" }
+reject(["approve", "2", "test"])
+writeOne(["answer", "2", "保留独立任务，使用另一批样例"])
+writeOne(["approve", "2", "test"])
+readOnly(["show", "1"])
+
+// 两次独立会话执行同一序列。共享的是函数链，不能复用上一次的文本。
+fn content(file: string): string {
+    const data, err = readText(file, 1048576)
+    if err != null { throw file + " " + err }
+    return data
+}
+
+home = root + "/reuse"
+seq = 1
+readOnly(["init"])
+const skill = "auto-unique-todo"
+const base = home + "/skills/" + skill
+const sample = "  登录 🥕\n登录 🥕\n\n 搜索  "
+const expected = "- [ ] 登录 🥕\n- [ ] 搜索"
+invoke(["step", "a", "unique", "设计\n设计"], true)
+invoke(["step", "a", "todo"], true)
+const _, absent = readText(base + "/chain", 1024)
+if absent != "NotFound" { throw "首轮不应自动封装" }
+reject(["step", "b", "todo"])
+invoke(["step", "b", "unique", sample], true)
+reject(["step", "b", "todo", "覆盖输入"])
+invoke(["step", "b", "todo"], true)
+if JSON.parse(content(home + "/steps/b/2")).result != expected { throw "连续调用结果有误" }
+if content(base + "/chain") != "unique,todo" { throw "自动封装顺序错误" }
+if content(base + "/SKILL.md").indexOf(skill) < 0 { throw "技能说明缺少名称" }
+const generated = content(base + "/main.jx")
+if generated.indexOf("登录 🥕") >= 0 { throw "生成代码包含样例原话" }
+readOnly(["call", skill, sample])
+const replay, replayError = runProcess(interpreter, ["run", base + "/main.jx", "--", sample, expected])
+if replayError != null { throw replayError }
+if replay != 0 { throw "生成代码回放失败" }
+
+// 注册嵌套组合，验证重名不能更改既有代码，导出不能覆盖现有路径。
+invoke(["fuse", "report", skill + ",quote"], true)
+const report = home + "/skills/report"
+if content(report + "/chain") != "unique,todo,quote" { throw "组合展开错误" }
+const reportSource = content(report + "/main.jx")
+reject(["fuse", "report", "trim"])
+reject(["fuse", skill, "trim"])
+if content(report + "/main.jx") != reportSource || content(base + "/main.jx") != generated {
+    throw "同名注册覆盖了原代码"
+}
+const exportPath = home + "/report.jx"
+invoke(["export", "report", exportPath], true)
+const server = content(exportPath)
+if server.indexOf("tools/call") < 0 || server.indexOf("tools/list") < 0 { throw "MCP 导出缺少工具方法" }
+reject(["export", "trim", exportPath])
+if content(exportPath) != server { throw "MCP 导出覆盖已有文件" }
+
+// 验证从已注册技能创建的角色只执行已批准的任务，产出与验收分开记录。
+reject(["agent", "writer", "skill", "整理", "unknown"])
+writeOne(["agent", "writer", "skill", "整理", "report"])
+writeOne(["add", sample])
+reject(["done", "2", "尚未批准"])
+writeOne(["approve", "2", "writer"])
+reject(["done", "2", "尚未执行"])
+invoke(["run", "2"], true)
+consume("run")
+const result = JSON.parse(record(seq))
+consume("finish")
+endOfLog()
+if !result.success || result.note != "> - [ ] 登录 🥕\n> - [ ] 搜索" { throw "技能任务成果不符" }
+reject(["done", "2"])
+writeOne(["done", "2", "单独核对了两条去重后的清单"])
+reject(["done", "2", "不能重复验收"])
+reject(["run", "2"])
+// 回归：模型不能覆盖用户尚未回答的问题，合并后技能须处理全部原话。
+home = root + "/questions"
+seq = 1
+readOnly(["init"])
+writeOne(["add", "甲"])
+writeOne(["ask", "1", "第一问"])
+const file = home + "/suggestion.json"
+const advice = { id: "1", version: "2", summary: "建议", agent: "plan", priority: "P1", question: "第二问", target: "" }
+const _, saveErr = writeTextNew(file, JSON.stringify(advice))
+if saveErr != null { throw saveErr }
+reject(["suggest", "1", file])
+writeOne(["answer", "1", "好的"])
+reject(["suggest", "1", file])
+writeOne(["add", "乙"])
+writeOne(["merge", "4", "1"])
+writeOne(["agent", "clerk", "skill", "整理", "todo"])
+writeOne(["approve", "1", "clerk"])
+invoke(["run", "1"], true)
+consume("run")
+if JSON.parse(record(seq)).note != "- [ ] 甲\n- [ ] 乙" { throw "遗漏合并项" }
+consume("finish")
+
+// 残缺的日志禁止填入新事件，避免旧批准指向新任务。
+const existing = record(2)
+home = root + "/gap"
+seq = 1
+readOnly(["init"])
+const _, copyErr = writeTextNew(path(home, 2), existing)
+if copyErr != null { throw copyErr }
+reject(["add", "不得抢占旧编号"])
+print("CLI 离线验证通过，命令数", checks)

@@ -1,0 +1,72 @@
+// 编译到临时目录，分别链接为 pi、agy、claude 和 codex，供离线集成测试使用。
+// JX 的 arg(0) 是首个参数。逐项匹配每个 CLI 的参数，不依赖可执行文件名。
+import { argCount, arg, setExitCode } from "std.process"
+import { runProcess } from "std.os"
+
+struct Advice {
+    id: string, version: string, summary: string, agent: string,
+    priority: string, question: string, target: string
+}
+
+fn validArgs(args: string[]): bool {
+    const last = args.length - 1
+    let pos = 0
+    if last >= 4 && args[0] == "-p" && args[1] == "--no-session-persistence" &&
+    args[2] == "--tools" && args[3] == "" {
+        pos = 4
+    } else if last >= 4 && args[0] == "--no-tools" && args[1] == "--no-extensions" &&
+    args[2] == "--no-session" && args[3] == "-p" {
+        pos = 4
+    } else if last >= 5 && args[0] == "exec" && args[1] == "--ephemeral" &&
+    args[2] == "--skip-git-repo-check" && args[3] == "--sandbox" && args[4] == "read-only" {
+        pos = 5
+    } else if last >= 4 && args[0] == "--mode" && args[1] == "plan" &&
+    args[2] == "--disable-slash-commands" && args[last - 1] == "--print" {
+        pos = 3
+    } else { return false }
+    if pos + 1 < last && args[pos] == "--model" && args[pos + 1] != "" { pos += 2 }
+    if args[0] == "--mode" { pos += 1 }
+    return pos == last
+}
+
+fn advise(message: string): i32 {
+    const marker = "格式 "
+    const start = message.indexOf(marker)
+    if start < 0 { return 2 }
+    const body = message.slice(start + marker.length, message.length)
+    const end = body.indexOf("}")
+    if end < 0 { return 2 }
+    const reply: Advice = JSON.parse(body.slice(0, end + 1))
+    reply.summary = "确认兼容范围，再由开发角色落实需求"
+    reply.priority = "P1"
+    reply.question = "需要兼容旧版吗？"
+    if message.indexOf("只支持新版") >= 0 {
+        reply.question = ""
+        reply.summary = "已明确只支持新版，交由开发角色实现"
+    }
+    print(JSON.stringify(reply))
+    return 0
+}
+
+fn main(): i32 {
+    const args: string[] = []
+    for i in 0..argCount() {
+        const value, err = arg(i)
+        if err != null { return 2 }
+        args.push(value)
+    }
+    if !validArgs(args) { return 2 }
+    const message = args[args.length - 1]
+    if message.indexOf("你是宫廷胡萝卜") == 0 { return advise(message) }
+    if message.indexOf("你负责") != 0 { return 2 }
+    if message.indexOf("测试失败") >= 0 { return 7 }
+    if message.indexOf("测试慢任务") >= 0 {
+        const code, err = runProcess("/bin/sleep", ["2"])
+        if err != null { return 3 }
+        if code != 0 { return code }
+    }
+    print("离线模拟任务已完成")
+    return 0
+}
+
+setExitCode(main())

@@ -1,0 +1,4 @@
+.pm/
+.robomet/
+/*.html
+!/workspace.html
