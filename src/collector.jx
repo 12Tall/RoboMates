@@ -43,6 +43,14 @@ fn review(root, db, t, provider, model) {
     if status != 0 { throw "评审进程退出 " + String(status) }
     const after = stream()
     const data = parseAdvice(after.slice(before, after.length))
+    // 已批准或执行中的任务不能接收合并。改为提问，避免用户答应后无法合并。
+    if data.target != "" && data.target != t.id && JSON.has(db.tasks, data.target) {
+        const state = db.tasks[data.target].state
+        if state == "approved" || state == "running" || state == "reported" || state == "failed" || state == "unverified" {
+            if data.question == "" { data.question = "与 #" + data.target + " 重叠，但它的状态是 " + state + "，不能直接合并。保留为独立任务，还是先处理 #" + data.target + "？" }
+            data.target = ""
+        }
+    }
     const e = JSON.parse("{}")
     e.kind = "suggest"
     e.id = t.id

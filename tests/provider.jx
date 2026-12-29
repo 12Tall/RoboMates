@@ -48,6 +48,7 @@ fn advise(message: string): i32 {
         reply.question = ""
         reply.summary = "已明确只支持新版，交由开发角色实现"
     }
+    if message.indexOf("测试合并") >= 0 { reply.question = ""; reply.target = "1" }
     if message.indexOf("测试围栏") >= 0 { print("```json\n" + JSON.stringify(reply) + "\n```") }
     else { print(JSON.stringify(reply)) }
     return 0

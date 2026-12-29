@@ -185,6 +185,16 @@ ok(["add", "开发注册，测试围栏"])
 ok(["collect", "claude"])
 if show("6").question != "需要兼容旧版吗？" { throw "围栏 JSON 未解析" }
 
+// 建议并入已批准的任务时改为提问，不留下无法执行的合并。
+fresh("overlap")
+ok(["add", "开发搜索"])
+ok(["approve", "1", "dev"])
+ok(["add", "测试合并"])
+ok(["collect", "pi"])
+const overlap = expect("3", "waiting")
+has(overlap.question, "不能直接合并")
+if overlap.target != "" { throw "保留了无效的合并目标" }
+
 // 8. 建议不能指向已结束的任务。取消和解除依赖。
 fresh("cancel")
 ok(["add", "甲"])
