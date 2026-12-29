@@ -138,6 +138,41 @@ ok(["run", "4"])
 has(show("4").result, "核对了边界样例")
 has(show("4").result, "离线模拟任务已完成")
 
+// 间接前置也会交接。长成果保留结尾，预算不足时标明省略。
+fresh("lineage")
+ok(["bind", "dev", "pi"])
+ok(["bind", "plan", "pi"])
+ok(["add", "测试长成果"])
+ok(["add", "测试空档"])
+ok(["add", "核对"])
+ok(["after", "4", "3"])
+ok(["after", "5", "4"])
+ok(["approve", "3", "dev"])
+ok(["run", "3"])
+ok(["done", "3", "规格口令甲"])
+ok(["approve", "4", "dev"])
+ok(["run", "4"])
+ok(["done", "4", "实现口令乙"])
+ok(["agent", "judge", "offline", "测试交接"])
+ok(["approve", "5", "judge"])
+ok(["run", "5"])
+const lineage = show("5").result
+has(lineage, "规格口令甲")
+has(lineage, "实现口令乙")
+has(lineage, "END-ROBOT")
+ok(["config", "context", "8192"])
+ok(["bind", "plan", "pi"])
+ok(["add", "复核"])
+const last = JSON.parse(ok(["add", "测试交接"])).id
+ok(["after", last, "3"])
+ok(["approve", last, "plan"])
+ok(["run", last])
+has(show(last).result, "测试交接")
+const sent, sentError = readText(home + "/" + show(last).run.artifact, 100000)
+if sentError != null { throw sentError }
+has(sent, "中间省略")
+has(sent, "END-ROBOT")
+
 // 5. 两条长输入不妨碍第三条。超长任务在领取前被拒绝，状态不变。
 fresh("budget")
 const sizes: string[] = ["a", "b"]

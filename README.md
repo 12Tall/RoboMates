@@ -95,7 +95,7 @@ JX 子进程继承标准流。请为每个收集器使用独占的普通输出�
 {"id":"3","version":"3","summary":"增加搜索测试","agent":"test","priority":"P1","question":"需要兼容旧版吗？","target":""}
 ```
 
-`agent 名称 执行端 职责 [模型]` 登记新角色，例如 `agent planner2 claude 规划复核 opus`。随后用 `approve ID planner2` 和 `run ID` 执行。回复全文保存在数据目录的 `runs/ID-版本.txt`，事件记录摘录、执行端、模型、退出码和耗时。下游任务执行时会带上前置任务的验收结论和成果摘录。
+`agent 名称 执行端 职责 [模型]` 登记新角色，例如 `agent planner2 claude 规划复核 opus`。随后用 `approve ID planner2` 和 `run ID` 执行。回复全文保存在数据目录的 `runs/ID-版本.txt`，事件记录摘录、执行端、模型、退出码和耗时。下游任务执行时会带上全部直接和间接前置任务的验收结论与成果，预算不足时保留首尾并标明省略。
 
 四种适配器使用参数数组，经一段固定的 sh 脚本启动，任务内容不会被 shell 展开。运行时依赖 Linux 的 sh、timeout、tr、sed、test 和 sleep，默认只传 HOME、PATH 和语言环境。模型任务默认限 300 秒。Ctrl+C 会同时停止模型进程，任务保留 running，核对后用 reopen。CLI 启动参数以受限分析为目标，工具自身的权限和插件配置仍需核查。本版不自动提交或部署。
 

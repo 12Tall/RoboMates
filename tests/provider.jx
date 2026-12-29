@@ -79,6 +79,11 @@ fn main(): i32 {
         return 0
     }
     if message.indexOf("测试交接") >= 0 { print(message); return 0 }
+    if message.indexOf("测试长成果") >= 0 {
+        for i in 0..2500 { print("第", i, "行内容") }
+        print("END-ROBOT")
+        return 0
+    }
     print("离线模拟任务已完成")
     return 0
 }
