@@ -7,7 +7,9 @@ import { ancestors, rejected, reviewing, validProvider } from "./agents"
 import { member } from "./roles"
 import { validKey, workspaceId } from "./workspace"
 import { defaults, configure } from "./config"
-import { excerpt, hasAny } from "./text"
+import { isSkillEnabled } from "./tools"
+import { findMemory, validScope } from "./memory"
+import { blank, excerpt, hasAny } from "./text"
 
 // 旧事件按写入时的规则重放。新增限制只作用于格式 3 之后的事件。
 fn format(e) { return JSON.has(e, "format") ? e.format : 1 }
@@ -28,7 +30,10 @@ export fn snapshot(root) {
     }
     const workspace = workspaceId(root)
     const cwd = workspace == "" ? "." : root + "/work"
-    return { root, workspace, cwd, ids, names, agents, tasks: JSON.parse("{}"), focus: "", focusVersion: "", config: defaults(), seq: 1 }
+    const metrics = { total: 0, success: 0, failed: 0, failRate: 0.0, totalMs: 0, totalBytesIn: 0, totalBytesOut: 0, fallbackCount: 0 }
+    const memories: string[] = []
+    const constraints: string[] = []
+    return { metrics, memories, constraints, patterns: JSON.parse("{}"), root, workspace, cwd, ids, names, agents, intake: member("intake"), tasks: JSON.parse("{}"), focus: "", focusVersion: "", held: null, lastRotateDone: 0, config: defaults(), seq: 1 }
 }
 
 export fn getTask(db, id) {
@@ -42,6 +47,7 @@ fn editable(t) {
 
 fn link(db, t, source) {
     const before = getTask(db, source)
+    if before.state == "split" { throw "请依赖最后一个子任务" }
     if before.state == "merged" { throw "请使用合并后的任务编号" }
     if before.state == "cancelled" { throw "前置任务已取消" }
     for i in 0..t.requires.length {
@@ -61,6 +67,266 @@ fn link(db, t, source) {
     }
     t.requires.push(source)
     before.hasDependents = true
+}
+
+fn countFinish(m, e) {
+    m.total += 1
+    if e.success && !(JSON.has(e, "empty") && e.empty) { m.success += 1 }
+    else { m.failed += 1 }
+    if !JSON.has(e, "run") || e.run == null { return }
+    const r = e.run
+    if JSON.has(r, "ms") { m.totalMs += JSON.parse(String(r.ms)) }
+    if JSON.has(r, "bytesIn") { m.totalBytesIn += r.bytesIn }
+    if JSON.has(r, "bytesOut") { m.totalBytesOut += r.bytesOut }
+    if JSON.has(r, "fallbackUsed") && r.fallbackUsed { m.fallbackCount += 1 }
+}
+
+fn trimPath(text) {
+    let start = 0
+    while start < text.length && " \t\r\n".indexOf(text[start]) >= 0 { start += 1 }
+    let end = text.length
+    while end > start && " \t\r\n".indexOf(text[end - 1]) >= 0 { end -= 1 }
+    return text.slice(start, end)
+}
+
+fn normalizeFiles(text) {
+    const parts = split(text, ",")
+    const out: string[] = []
+    const seen = JSON.parse("{}")
+    for i in 0..parts.length {
+        let p = trimPath(parts[i])
+        if p == "" { throw "文件路径不能为空" }
+        if p[0] == "/" || p.indexOf("\\") >= 0 { throw "请使用相对路径：" + p }
+        while p.length >= 2 && p.slice(0, 2) == "./" { p = p.slice(2, p.length) }
+        if p == "" || p == "." { throw "文件路径无效：" + p }
+        const segs = split(p, "/")
+        for j in 0..segs.length {
+            if segs[j] == "" || segs[j] == "." || segs[j] == ".." { throw "文件路径不能包含 .. 或空段：" + p }
+        }
+        if !JSON.has(seen, p) { seen[p] = true; out.push(p) }
+    }
+    return out
+}
+
+fn overlap(a, b) {
+    if a == b { return true }
+    if a.length > b.length && a.slice(0, b.length + 1) == b + "/" { return true }
+    if b.length > a.length && b.slice(0, a.length + 1) == a + "/" { return true }
+    return false
+}
+
+fn releaseGate(db, t) {
+    const gated = db.config.isolate == "on" || (JSON.has(db.config, "gate") && db.config.gate == "on")
+    if t.agent != "release" || !gated { return }
+    const chain = ancestors(db, t)
+    let hasTest = false
+    let hasReview = false
+    for i in 0..chain.length {
+        const prev = db.tasks[chain[i]]
+        const stale = JSON.has(prev, "stale") && prev.stale
+        if stale { continue }
+        if prev.agent == "test" && prev.state == "done" && (prev.verdict != "fail" || prev.overridden) { hasTest = true }
+        if prev.agent == "review" && prev.state == "done" && (prev.verdict != "fail" || prev.overridden) { hasReview = true }
+    }
+    if !hasTest { throw "发布前需要 test 任务验收通过" }
+    if !hasReview { throw "发布前需要 review 任务验收通过" }
+}
+
+fn markDownstreamStale(db, sourceId, reason) {
+    const affected = JSON.parse("{}")
+    affected[sourceId] = true
+    const queue: string[] = [sourceId]
+    let pos = 0
+    while pos < queue.length {
+        const cur = queue[pos]
+        pos += 1
+        for i in 0..db.ids.length {
+            const other = db.tasks[db.ids[i]]
+            if JSON.has(affected, other.id) { continue }
+            let depends = false
+            for j in 0..other.requires.length {
+                if other.requires[j] == cur { depends = true; break }
+            }
+            if !depends { continue }
+            affected[other.id] = true
+            queue.push(other.id)
+            if (other.agent == "test" || other.agent == "review") && (other.state == "reported" || other.state == "done") {
+                other.stale = true
+                other.dialog.push(reason)
+            }
+        }
+    }
+}
+
+fn recordPattern(db, key, taskId, seq) {
+    if !JSON.has(db, "patterns") { return }
+    if !JSON.has(db.patterns, key) {
+        const tasks: string[] = []
+        db.patterns[key] = { count: 0, tasks, lastSeq: 0 }
+    }
+    const p = db.patterns[key]
+    if p.lastSeq == seq { return }
+    p.count += 1
+    p.lastSeq = seq
+    let seen = false
+    for i in 0..p.tasks.length {
+        if p.tasks[i] == taskId { seen = true; break }
+    }
+    if !seen { p.tasks.push(taskId) }
+}
+
+fn nearestReworkTarget(db, t) {
+    if t.requires.length != 1 { return "" }
+    let cur = t.requires[0]
+    for step in 0..8 {
+        const prev = db.tasks[cur]
+        if prev.agent != "test" && prev.agent != "review" { return cur }
+        if prev.requires.length != 1 { break }
+        cur = prev.requires[0]
+    }
+    return t.requires[0]
+}
+
+fn splitTask(db, t, text, version) {
+    const roles = split(text, ",")
+    const seen = JSON.parse("{}")
+    for i in 0..roles.length {
+        const role = roles[i]
+        if blank(role) || !JSON.has(db.agents, role) || JSON.has(seen, role) {
+            throw "角色为空、未知或重复：" + role
+        }
+        seen[role] = true
+    }
+    const children: string[] = []
+    for i in 0..roles.length {
+        const id = version + "-" + String(i + 1)
+        const advice = { agent: roles[i], priority: t.priority, question: t.question, target: "" }
+        applyEvent(db, { kind: "add", id, text: t.text, topic: t.topic, advice })
+        const c = getTask(db, id)
+        c.source = t.id
+        c.sourceVersion = t.version
+        c.summary = t.summary
+        c.pinned = t.pinned
+        c.pending = false
+        for j in 0..t.dialog.length { c.dialog.push(t.dialog[j]) }
+        for j in 0..t.attachments.length { c.attachments.push(t.attachments[j]) }
+        if i == 0 {
+            for j in 0..t.requires.length { link(db, c, t.requires[j]) }
+        } else { link(db, c, children[i - 1]) }
+        children.push(id)
+    }
+    // 原有下游改为依赖最后一个子任务。
+    for i in 0..db.ids.length {
+        const d = db.tasks[db.ids[i]]
+        for j in 0..d.requires.length {
+            if d.requires[j] != t.id { continue }
+            editable(d)
+            d.requires[j] = children[children.length - 1]
+            getTask(db, d.requires[j]).hasDependents = true
+            d.version = version
+        }
+    }
+    const moved: string[] = []
+    t.requires = moved
+    t.hasDependents = false
+    t.children = children
+    t.state = "split"
+    t.pending = false
+    t.question = ""
+    t.target = ""
+}
+
+fn parseIndex(val): i32 {
+    const s = String(val)
+    if s == "" { return 0 }
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return 0 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+fn splitStructured(db, t, subtasks, version) {
+    if t.question != "" || (JSON.has(t, "source") && t.source != "") || t.rework || (JSON.has(t, "rev") && t.rev > 0) {
+        throw "当前任务不能自动拆解"
+    }
+    if subtasks.length < 2 || subtasks.length > 6 { throw "自动拆解子任务数量需在 2 到 6 之间" }
+    for i in 0..subtasks.length {
+        const s = subtasks[i]
+        if blank(s.text) { throw "子任务描述不能为空" }
+        if !JSON.has(db.agents, s.agent) { throw "未登记的角色：" + s.agent }
+        const prio = JSON.has(s, "priority") && s.priority != "" ? s.priority : t.priority
+        if prio != "P0" && prio != "P1" && prio != "P2" && prio != "P3" { throw "子任务优先级无效" }
+        const deps = JSON.has(s, "after") ? s.after : []
+        if (s.agent == "test" || s.agent == "review") && deps.length > 1 { throw "测试与审核子任务最多只能有一个直接前置" }
+        const seen = JSON.parse("{}")
+        for j in 0..deps.length {
+            const idx = parseIndex(deps[j])
+            if idx < 1 || idx > i { throw "子任务依赖索引无效：" + String(deps[j]) }
+            const key = String(idx)
+            if JSON.has(seen, key) { throw "子任务依赖重复" }
+            seen[key] = true
+        }
+    }
+    const children: string[] = []
+    for i in 0..subtasks.length {
+        const s = subtasks[i]
+        const id = version + "-" + String(i + 1)
+        const prio = t.pinned ? t.priority : (JSON.has(s, "priority") && s.priority != "" ? s.priority : t.priority)
+        const advice = { agent: s.agent, priority: prio, question: "", target: "" }
+        applyEvent(db, { kind: "add", id, text: s.text, topic: t.topic, advice })
+        const c = getTask(db, id)
+        c.source = t.id
+        c.sourceVersion = t.version
+        c.pinned = t.pinned
+        c.pending = false
+        for j in 0..t.dialog.length { c.dialog.push(t.dialog[j]) }
+        for j in 0..t.attachments.length { c.attachments.push(t.attachments[j]) }
+        for j in 0..t.files.length { c.files.push(t.files[j]) }
+        const deps = JSON.has(s, "after") ? s.after : []
+        if deps.length == 0 {
+            for j in 0..t.requires.length { link(db, c, t.requires[j]) }
+        } else {
+            for j in 0..deps.length {
+                link(db, c, children[parseIndex(deps[j]) - 1])
+            }
+        }
+        children.push(id)
+    }
+    const terminals: string[] = []
+    for i in 0..children.length {
+        if !getTask(db, children[i]).hasDependents { terminals.push(children[i]) }
+    }
+    if terminals.length == 0 { terminals.push(children[children.length - 1]) }
+    for i in 0..db.ids.length {
+        const d = db.tasks[db.ids[i]]
+        let touched = false
+        const nextReqs: string[] = []
+        for j in 0..d.requires.length {
+            if d.requires[j] == t.id {
+                touched = true
+                for k in 0..terminals.length { nextReqs.push(terminals[k]) }
+            } else {
+                nextReqs.push(d.requires[j])
+            }
+        }
+        if touched {
+            editable(d)
+            d.requires = nextReqs
+            for k in 0..terminals.length { getTask(db, terminals[k]).hasDependents = true }
+            d.version = version
+        }
+    }
+    const moved: string[] = []
+    t.requires = moved
+    t.hasDependents = false
+    t.children = children
+    t.state = "split"
+    t.pending = false
+    t.question = ""
+    t.target = ""
 }
 
 fn applyEvent(db, e) {
@@ -84,6 +350,12 @@ fn applyEvent(db, e) {
         return
     }
     if k == "bind" {
+        if id == "intake" {
+            if !validProvider(e.provider) { throw "未知常设角色或执行端" }
+            db.intake.provider = e.provider
+            db.intake.model = e.model
+            return
+        }
         if !JSON.has(db.agents, id) || db.agents[id].temporary || !validProvider(e.provider) { throw "未知常设角色或执行端" }
         for i in 0..db.ids.length {
             const task = db.tasks[db.ids[i]]
@@ -91,20 +363,129 @@ fn applyEvent(db, e) {
         }
         db.agents[id].provider = e.provider
         db.agents[id].model = e.model
+        if JSON.has(e, "doneCount") { db.lastRotateDone = e.doneCount }
         return
     }
     if k == "config" {
         configure(db.config, id, e.text)
         return
     }
+    if k == "remember" {
+        if !validScope(e.scope) { throw "记忆分层可用 preference、project、decision、task" }
+        if blank(e.key) || blank(e.text) { throw "记忆的键和内容不能为空" }
+        let sourceRev = 0
+        if e.source != "" {
+            const src = getTask(db, e.source)
+            if src.state == "cancelled" || src.state == "merged" { throw "来源任务已取消或合并 #" + e.source }
+            sourceRev = JSON.has(src, "rev") ? src.rev : 0
+        }
+        for i in 0..db.memories.length {
+            const prev = JSON.parse(db.memories[i])
+            if prev.active && prev.scope == e.scope && prev.key == e.key {
+                prev.active = false
+                prev.reason = "superseded by #" + id
+                db.memories[i] = JSON.stringify(prev)
+            }
+        }
+        const entry = { id, scope: e.scope, key: e.key, content: e.text, source: e.source, sourceRev, createdAt: e.at, expiresAt: e.expiresAt, active: true, reason: "" }
+        db.memories.push(JSON.stringify(entry))
+        return
+    }
+    if k == "forget" {
+        if blank(e.note) { throw "请填写停用原因" }
+        const idx = findMemory(db, id)
+        if idx < 0 { throw "记忆不存在 #" + id }
+        const m = JSON.parse(db.memories[idx])
+        if !m.active { throw "记忆已停用 #" + id }
+        m.active = false
+        m.reason = e.note
+        db.memories[idx] = JSON.stringify(m)
+        return
+    }
+    if k == "hold" {
+        const note = JSON.has(e, "note") ? e.note : ""
+        const at = JSON.has(e, "at") ? e.at : version
+        if id == "all" {
+            db.held = { at, note }
+            return
+        }
+        const ht = getTask(db, id)
+        ht.held = { at, note }
+        ht.dialog.push("已暂停：" + (note == "" ? "用户手动暂停" : note))
+        return
+    }
+    if k == "resume" {
+        if id == "all" {
+            db.held = null
+            return
+        }
+        const rt = getTask(db, id)
+        rt.held = null
+        rt.dialog.push("已恢复调度")
+        return
+    }
+    if k == "constrain" {
+        if blank(e.rule) { throw "约束内容不能为空" }
+        const scope = JSON.has(e, "scope") && e.scope != "" ? e.scope : "all"
+        if scope != "all" { getTask(db, scope) }
+        const status = JSON.has(e, "status") && e.status != "" ? e.status : "confirmed"
+        if status != "confirmed" && status != "proposed" { throw "约束状态无效" }
+        const cid = JSON.has(e, "cid") && e.cid != "" ? e.cid : "C" + String(e.seq)
+        const srcId = JSON.has(e, "source") ? e.source : ""
+        const quote = JSON.has(e, "quote") ? e.quote : ""
+        if srcId != "" && quote != "" {
+            const st = getTask(db, srcId)
+            const rawText = JSON.has(st, "raw") ? st.raw : st.text
+            let matched = rawText.indexOf(quote) >= 0 || st.text.indexOf(quote) >= 0
+            if !matched {
+                for i in 0..st.dialog.length {
+                    if st.dialog[i].indexOf(quote) >= 0 { matched = true; break }
+                }
+            }
+            if !matched { throw "引用原话在 #" + srcId + " 中不存在" }
+        }
+        db.constraints.push(JSON.stringify({ id: cid, rule: e.rule, scope, status, source: srcId, quote, reason: "" }))
+        return
+    }
+    if k == "confirm" {
+        let idx = -1
+        for i in 0..db.constraints.length {
+            if JSON.parse(db.constraints[i]).id == id { idx = i; break }
+        }
+        if idx < 0 { throw "约束不存在 " + id }
+        const c = JSON.parse(db.constraints[idx])
+        if c.status == "retired" { throw "约束已停用 " + id }
+        c.status = "confirmed"
+        db.constraints[idx] = JSON.stringify(c)
+        return
+    }
+    if k == "retire" {
+        let idx = -1
+        for i in 0..db.constraints.length {
+            if JSON.parse(db.constraints[i]).id == id { idx = i; break }
+        }
+        if idx < 0 { throw "约束不存在 " + id }
+        const c = JSON.parse(db.constraints[idx])
+        if c.status == "retired" { throw "约束已停用 " + id }
+        c.status = "retired"
+        c.reason = JSON.has(e, "note") ? e.note : ""
+        db.constraints[idx] = JSON.stringify(c)
+        return
+    }
     if k == "add" {
         const a = e.advice
         const dialog: string[] = []
         const attachments: string[] = []
+        if JSON.has(e, "attachments") {
+            for i in 0..e.attachments.length { attachments.push(e.attachments[i]) }
+        }
         const requires: string[] = []
+        const files: string[] = []
+        const grants: string[] = []
+        const rawText = JSON.has(e, "raw") ? e.raw : e.text
         db.ids.push(id)
-        db.tasks[id] = { id, version, text: e.text, topic: e.topic, dialog, attachments, requires, hasDependents: false, agent: a.agent,
-            priority: a.priority, pinned: false, question: a.question, target: a.target, summary: "", result: "", accepted: "", run: null, verdict: "", rework: false, pending: true,
+        db.tasks[id] = { id, version, rev: 0, source: "", text: e.text, raw: rawText, topic: e.topic, dialog, attachments, requires, files, grants, hasDependents: false, agent: a.agent,
+            priority: a.priority, pinned: false, question: a.question, target: a.target, summary: "", result: "", accepted: "", run: null, verdict: "", runStatus: "", permRequest: null, rework: false, overridden: false, stale: false, evidence: null, held: null, pending: true,
             state: a.question == "" ? "proposed" : "waiting" }
         return
     }
@@ -116,12 +497,23 @@ fn applyEvent(db, e) {
         db.focusVersion = version
         return
     }
-    if k == "run" {
+    if k == "files" {
+        if t.state != "proposed" && t.state != "waiting" && t.state != "approved" { throw "只能为未执行任务登记文件范围" }
+        t.files = normalizeFiles(e.text)
+    } else if k == "clean" {
+        if blank(e.note) { throw "请填写清理原因" }
+        if t.state == "running" { throw "任务执行中，不能清理工作目录" }
+        t.dialog.push("用户清理：" + e.note)
+    } else if k == "run" {
         if t.state != "approved" { throw "需要先 approve，且不可重复执行" }
+        if format(e) >= 4 && ((JSON.has(db, "held") && db.held != null) || (JSON.has(t, "held") && t.held != null)) {
+            throw "任务或工作区已暂停，请先 /resume"
+        }
         for i in 0..t.requires.length {
             const before = getTask(db, t.requires[i])
             if before.state != "done" { throw "等待前置任务验收 #" + before.id }
         }
+        releaseGate(db, t)
         // 审核未通过的成果不能绕过审核交给下游。复审不受此限制。
         if !reviewing(t) {
             const chain = ancestors(db, t)
@@ -143,45 +535,108 @@ fn applyEvent(db, e) {
             if other.state == "running" && (sameQuality || other.agent == t.agent || (t.topic != "" && t.topic == other.topic)) {
                 throw "角色或主题正在处理 #" + other.id
             }
+            if other.state == "running" {
+                for m in 0..t.files.length {
+                    for n in 0..other.files.length {
+                        if overlap(t.files[m], other.files[n]) {
+                            throw "文件正在被任务 #" + other.id + " 占用：" + t.files[m]
+                        }
+                    }
+                }
+            }
         }
         if db.config.parallel > 0 && active >= db.config.parallel { throw "已达到并行上限 " + String(db.config.parallel) }
+        if db.config.maxruns > 0 && db.metrics.total + active >= db.config.maxruns { throw "已达到运行预算 maxruns" }
         t.state = "running"
     } else if k == "finish" {
         if t.state != "running" || t.version != e.token { throw "旧执行结果已失效" }
+        countFinish(db.metrics, e)
         t.state = e.success ? "reported" : "failed"
         if format(e) >= 3 {
             t.run = e.run
             t.verdict = JSON.has(e, "verdict") ? e.verdict : ""
+            t.runStatus = JSON.has(e, "runStatus") ? e.runStatus : ""
+            t.permRequest = JSON.has(e, "permRequest") ? e.permRequest : null
             t.rework = false
-            if e.success && e.empty { t.state = "unverified" }
+            t.stale = false
+            if format(e) >= 5 && e.success && !e.empty && (t.runStatus == "need_permission" || t.runStatus == "need_input" || t.runStatus == "blocked") {
+                t.state = "waiting"
+                t.pending = false
+                if t.runStatus == "need_permission" {
+                    const pq = (t.permRequest != null && JSON.has(t.permRequest, "why"))
+                        ? t.permRequest.why + " (" + t.permRequest.scope + ")"
+                        : "执行端请求额外权限，请用 /allow #" + id + " 批准或 /deny #" + id + " 拒绝"
+                    t.question = "[需要授权] " + pq
+                } else if t.runStatus == "need_input" {
+                    t.question = "执行端需要你确认：" + excerpt(e.note, 200)
+                } else {
+                    t.question = "[执行受阻] " + excerpt(e.note, 200) + "（补充条件后直接回答，或 /no #" + id + " 取消）"
+                }
+            } else if e.success && (e.empty || t.runStatus == "blocked" || t.runStatus == "need_input" || t.runStatus == "need_permission") {
+                t.state = "unverified"
+            }
+        }
+        if format(e) >= 4 {
+            if !e.success { recordPattern(db, "run:" + t.agent + ":fail", id, e.seq) }
+            else if JSON.has(e, "empty") && e.empty { recordPattern(db, "run:" + t.agent + ":empty", id, e.seq) }
+            else if t.runStatus == "blocked" { recordPattern(db, "run:" + t.agent + ":blocked", id, e.seq) }
+            else if t.verdict == "fail" { recordPattern(db, "verdict:" + t.agent + ":fail", id, e.seq) }
         }
         t.result = e.note
+    } else if k == "verify" {
+        if t.state != "reported" { throw "请先等待任务执行完成" }
+        if t.version != e.token { throw "请核对 show 中的版本" }
+        t.evidence = { command: e.command, exit: e.exit, note: e.note, artifact: e.artifact, at: e.at }
+        t.stale = false
+        if e.exit == 0 {
+            t.verdict = "pass"
+            t.dialog.push("实测核验通过 (" + e.command + ")")
+        } else {
+            t.verdict = "fail"
+            t.dialog.push("实测核验失败 exit " + String(e.exit) + " (" + e.command + "): " + excerpt(e.note, 500))
+            recordPattern(db, "verify:" + excerpt(e.command, 40), id, e.seq)
+        }
     } else if k == "done" {
-        if t.state == "unverified" { throw "执行端没有返回成果，请核对后 reopen" }
+        if t.state == "unverified" { throw "执行端没有返回有效成果，请核对后 reopen" }
         if t.state != "reported" { throw "需要先核对执行结果" }
+        if format(e) >= 4 && JSON.has(t, "runStatus") && (t.runStatus == "blocked" || t.runStatus == "need_input") {
+            throw "执行端报告未完成 (" + t.runStatus + ")，请核对后 reopen"
+        }
+        if JSON.has(t, "stale") && t.stale { throw "前置已变更，原核验结论已失效，请 reopen 后重新核验" }
         if rejected(t) { throw (t.verdict == "fail" ? "审核结论为不通过" : "审核没有给出可识别的结论") + "。用 rework 退回修改，或核对后用 override 写明放行原因" }
+        if format(e) >= 4 && JSON.has(db.config, "verify") && db.config.verify != "" && t.agent == "test" {
+            if t.evidence == null || t.evidence.exit != 0 { throw "已配置 verify 命令，请先执行 /verify #" + id + " 获取通过证据" }
+        }
+        releaseGate(db, t)
         t.state = "done"
         t.accepted = e.note
         t.dialog.push("用户验收：" + e.note)
     } else if k == "override" {
         if t.state != "reported" || !rejected(t) { throw "只用于未通过的审核" }
         t.state = "done"
+        t.overridden = true
         t.accepted = "用户例外放行，审核未通过：" + e.note
         t.dialog.push(t.accepted)
     } else if k == "rework" {
         if t.state != "reported" || !rejected(t) { throw "只用于未通过的审核" }
         let target = e.target
         if target == "" {
-            if t.requires.length != 1 { throw "请指定要返工的前置任务编号" }
-            target = t.requires[0]
+            target = format(e) >= 4 ? nearestReworkTarget(db, t) : (t.requires.length == 1 ? t.requires[0] : "")
+            if target == "" { throw "请指定要返工的前置任务编号" }
         }
-        let direct = false
+        let allowed = false
         for i in 0..t.requires.length {
-            if t.requires[i] == target { direct = true }
+            if t.requires[i] == target { allowed = true }
         }
-        if !direct { throw "#" + target + " 不是该审核的直接前置任务" }
+        if !allowed && format(e) >= 4 {
+            const chain = ancestors(db, t)
+            for i in 0..chain.length {
+                if chain[i] == target { allowed = true; break }
+            }
+        }
+        if !allowed { throw "#" + target + " 不是该审核的前置任务" }
         const source = getTask(db, target)
-        // 其他下游可能已用过旧成果。执行中的先等结束，其余留下复核提示。
+        // 其他下游可能已用过旧成果。执行中的先等结束，其余留下复核提示并失效旧核验结论。
         for i in 0..db.ids.length {
             const other = db.tasks[db.ids[i]]
             if other.id == id { continue }
@@ -191,20 +646,32 @@ fn applyEvent(db, e) {
                 if other.state == "reported" || other.state == "done" { other.dialog.push("前置 #" + target + " 已退回返工，请复核本任务") }
             }
         }
+        if format(e) >= 4 {
+            markDownstreamStale(db, target, "前置 #" + target + " 已退回返工，原核验结论已失效，请复核")
+        }
         source.dialog.push("审核 #" + id + " 未通过，请返工：" + excerpt(t.result, 4000))
         source.state = "proposed"
         source.accepted = ""
         source.rework = true
+        source.stale = false
+        source.rev = (JSON.has(source, "rev") ? source.rev : 0) + 1
         source.version = version
         t.dialog.push("上次审核未通过，已退回 #" + target + " 修改。请重新审核新版本")
         t.verdict = ""
+        t.stale = false
         t.state = "proposed"
     } else if k == "reopen" {
-        if t.state != "running" && t.state != "failed" && t.state != "approved" && t.state != "reported" && t.state != "unverified" && t.state != "cancelled" { throw "无法重新打开" }
+        const allowDoneStale = format(e) >= 4 && t.state == "done" && JSON.has(t, "stale") && t.stale
+        if !allowDoneStale && t.state != "running" && t.state != "failed" && t.state != "approved" && t.state != "reported" && t.state != "unverified" && t.state != "cancelled" { throw "无法重新打开" }
         if t.version != e.token { throw "请核对 show 中的版本" }
         t.dialog.push("用户核对后重新打开：" + e.note)
         t.verdict = ""
+        t.stale = false
+        t.rev = (JSON.has(t, "rev") ? t.rev : 0) + 1
         t.state = "proposed"
+        if format(e) >= 4 {
+            markDownstreamStale(db, id, "前置 #" + id + " 已重新打开，原核验结论已失效，请复核")
+        }
     } else if k == "cancel" {
         if t.state != "proposed" && t.state != "waiting" && t.state != "approved" && t.state != "failed" && t.state != "unverified" { throw "当前状态不能取消" }
         for i in 0..db.ids.length {
@@ -222,7 +689,9 @@ fn applyEvent(db, e) {
         if db.focus == id { db.focus = ""; db.focusVersion = "" }
     } else {
         editable(t)
-        if k == "after" {
+        if k == "split" {
+            splitTask(db, t, e.text, version)
+        } else if k == "after" {
             link(db, t, e.source)
         } else if k == "unafter" {
             const kept: string[] = []
@@ -265,14 +734,41 @@ fn applyEvent(db, e) {
             if t.question != "" { throw "请先回答已有问题" }
             t.question = e.text
             t.state = "waiting"
+        } else if k == "allow" {
+            if t.state != "waiting" { throw "当前任务不在等待授权状态" }
+            if !JSON.has(t, "grants") { const g: string[] = []; t.grants = g }
+            t.grants.push(e.grant)
+            t.dialog.push("用户已授权：" + e.note)
+            t.question = ""
+            t.permRequest = null
+            t.verdict = ""
+            t.runStatus = ""
+            t.pending = false
+            t.state = "approved"
+        } else if k == "deny" {
+            if t.state != "waiting" { throw "当前任务不在等待授权状态" }
+            t.dialog.push("用户拒绝授权：" + e.note)
+            t.question = ""
+            t.permRequest = null
+            t.pending = false
+            t.state = "cancelled"
         } else if k == "answer" {
             if t.question == "" { throw "当前没有问题" }
+            if format(e) >= 5 && t.question.indexOf("[需要授权]") == 0 {
+                throw "权限请求请使用 /allow #" + id + " 批准或 /deny #" + id + " 拒绝"
+            }
             t.dialog.push(JSON.stringify({ question: t.question, answer: e.text }))
             if format(e) < 3 || !undecided(e.text) {
                 t.question = ""
                 t.target = ""
-                t.pending = true
-                t.state = "proposed"
+                if format(e) >= 5 && t.run != null {
+                    t.pending = false
+                    t.runStatus = ""
+                    t.state = "approved"
+                } else {
+                    t.pending = true
+                    t.state = "proposed"
+                }
             }
         } else if k == "waive" {
             if t.question == "" { throw "当前没有问题" }
@@ -292,12 +788,17 @@ fn applyEvent(db, e) {
             validateSuggestion(db, t, a, format(e))
             t.summary = a.summary
             if !t.pinned { t.priority = a.priority }
-            t.pending = false
-            t.agent = a.agent
-            t.question = a.question
-            t.target = a.target
-            if t.target != "" && t.question == "" { t.question = "建议与 #" + t.target + " 合并，是否保留独立任务？" }
-            t.state = t.question == "" ? "proposed" : "waiting"
+            if JSON.has(a, "subtasks") && a.subtasks.length > 0 {
+                if a.question != "" || a.target != "" { throw "提问或合并时不能同时拆解子任务" }
+                splitStructured(db, t, a.subtasks, version)
+            } else {
+                t.pending = false
+                t.agent = a.agent
+                t.question = a.question
+                t.target = a.target
+                if t.target != "" && t.question == "" { t.question = "建议与 #" + t.target + " 合并，是否保留独立任务？" }
+                t.state = t.question == "" ? "proposed" : "waiting"
+            }
         } else if k == "approve" {
             if t.question != "" { throw "请先答复：" + t.question }
             if e.agent != "" { t.agent = e.agent }
@@ -358,13 +859,19 @@ export fn commit(root, e) {
         const db = snapshot(root)
         refresh(db)
         e.seq = db.seq
-        e.format = 3
+        e.format = 5
         e.at = String(unixMillis())
         if e.kind == "add" {
             e.id = String(db.seq)
             e.advice = triage(db, e.text, e.topic)
         }
+        if e.kind == "remember" { e.id = String(db.seq) }
         applyEvent(db, e)
+        if e.kind == "agent" || e.kind == "expert" || e.kind == "approve" || e.kind == "run" {
+            const key = e.kind == "agent" || e.kind == "expert" ? e.id : getTask(db, e.id).agent
+            const a = db.agents[key]
+            if a.provider == "skill" && !isSkillEnabled(root, a.model) { throw "技能不可用 " + a.model }
+        }
         const data = JSON.stringify(e)
         if data.length > 240000 { throw "事件过大" }
         const _, err = writeTextNew(file(db), data)

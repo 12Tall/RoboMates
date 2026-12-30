@@ -1,0 +1,638 @@
+// 在项目根目录运行 jx run tests/v2_engine.jx。仅调用临时目录里的离线替身。
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { getEnv, processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
+import { snapshotTree, changedFiles, changedFilesCount, judgeStep } from "../src/v2/evidence"
+import { spawnAttempt, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
+import { pump, stepOnce } from "../src/v2/engine"
+import { executeInput } from "../src/v2/command"
+import { cards } from "../src/v2/notice"
+import { nextActions } from "../src/v2/policy"
+import { append, load } from "../src/v2/log"
+import { parseTail } from "../src/v2/protocol"
+
+let checks = 0
+
+fn expect(ok: bool, label: string) {
+    checks += 1
+    if !ok { throw "失败：" + label }
+}
+
+fn run(path: string, args: string[]) {
+    const code, err = runProcess(path, args)
+    if err != null { throw err }
+    if code != 0 { throw "运行失败 " + path + " " + String(code) }
+}
+
+fn save(path: string, data: string) {
+    const _, err = writeTextNew(path, data)
+    if err != null { throw err }
+}
+
+fn read(path: string): string {
+    const data, err = readText(path, 16777216)
+    if err != null { throw path + " " + err }
+    return data
+}
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw err }
+}
+
+fn cleanup(path: string) { run("/bin/rm", ["-rf", "--", path]) }
+
+fn adapters(temp: string) {
+    const prompt = temp + "/prompt"
+    save(prompt, "普通文本 $(false) ' \"")
+    const none: string[] = []
+    const net: string[] = [JSON.stringify({ kind: "network", scope: "example.org" })]
+    const shell: string[] = [JSON.stringify({ kind: "shell", scope: "npm test" })]
+    expect(!capabilities("offline").canRead && capabilities("claude").granularity == "exact", "能力")
+    const pi = buildArgs("pi", "", "review", none, prompt)
+    expect(JSON.stringify(pi.argv).indexOf("\"--tools\",\"read,grep,find,ls\"") >= 0, "pi 显式只读")
+    const claude = buildArgs("claude", "model", "plan", shell, prompt)
+    const argv = JSON.stringify(claude.argv)
+    expect(argv.indexOf("--allowedTools") >= 0 && argv.indexOf("Bash(npm test)") >= 0 && argv.indexOf("Edit") < 0, "单命令授权")
+    expect(claude.argv[claude.argv.length - 2] == "--" && claude.argv[claude.argv.length - 1] == read(prompt), "独立提示参数")
+    expect(buildArgs("claude", "", "review", none, prompt).argv[5] == "Read,Glob,Grep", "审核只读")
+    expect(buildArgs("claude", "", "dev", none, prompt).argv[7] == "acceptEdits", "开发可写")
+    const codex = buildArgs("codex", "", "test", net, prompt)
+    expect(codex.argv[5] == "read-only" && codex.argv[7] == "sandbox_workspace_write.network_access=true", "网络授权不升级写权限")
+    expect(buildArgs("agy", "", "plan", none, prompt).argv[2] == "plan", "agy 只读")
+    expect(buildArgs("agy", "", "automation", none, prompt).argv[1] == "--sandbox", "agy 写角色")
+    expect(grantEffect("claude", "plan", "shell", "npm test").indexOf("Bash(npm test)") >= 0, "Claude 明示精确命令")
+    expect(grantEffect("claude", "plan", "shell", "echo *").indexOf("不生效") >= 0, "通配规则无效")
+    expect(grantEffect("claude", "plan", "shell", "  ").indexOf("不生效") >= 0, "空白授权范围无效")
+    expect(grantEffect("pi", "test", "write", "a.txt").indexOf("整个工作区") >= 0, "pi 写入不限文件")
+    expect(grantEffect("codex", "plan", "write", "b.txt").indexOf("整个工作区") >= 0, "Codex 写入不限文件")
+    expect(grantEffect("codex", "dev", "network", "a.org").indexOf("不限指定域名") >= 0, "网络不限制域名")
+    expect(grantEffect("codex", "test", "network", "a.org").indexOf("只读") >= 0, "网络权限不提升只读角色")
+    expect(grantEffect("pi", "test", "shell", "ls").indexOf("不支持") >= 0, "pi 不支持精确授权")
+    expect(grantEffect("agy", "review", "network", "a.org").indexOf("不生效") >= 0, "不支持的授权")
+    expect(grantEffect("offline", "release", "release", "release").indexOf("发布命令") >= 0, "发布使用配置命令")
+    expect(grantEffectWith("codex", "review", net, "write", "src").indexOf("激活之前已批准的全部网络访问") >= 0, "分两次授权组合出联网写须显式披露")
+    let long = "长提示"
+    for i in 0..13 { long += long }
+    save(temp + "/long", long)
+    expect(buildArgs("codex", "", "dev", none, temp + "/long").stdinFile == temp + "/long", "长提示走 stdin")
+    // auto 权限模式：非发布工作角色默认大权限，intake 保持只读
+    const autoClaudeDev = buildArgsWithMode("claude", "", "dev", none, prompt, "auto")
+    expect(JSON.stringify(autoClaudeDev.argv).indexOf("bypassPermissions") >= 0 && autoClaudeDev.actualScope == "auto-workspace-write", "auto 模式 claude dev 默认 bypassPermissions")
+    // auto 模式下 Claude 含通配符的 shell 授权不得抛错阻塞重试
+    const wildShell: string[] = [JSON.stringify({ kind: "shell", scope: "pytest tests/*.py" })]
+    expect(JSON.stringify(buildArgsWithMode("claude", "", "dev", wildShell, prompt, "auto").argv).indexOf("bypassPermissions") >= 0, "auto 模式 claude 忽略通配符 bashRule 不抛错")
+    const autoClaudeRev = buildArgsWithMode("claude", "", "review", none, prompt, "auto")
+    expect(JSON.stringify(autoClaudeRev.argv).indexOf("Read,Glob,Grep,Bash") >= 0 && JSON.stringify(autoClaudeRev.argv).indexOf("bypassPermissions") >= 0, "auto 模式 claude review 可跑只读检查命令")
+    const autoClaudeIntake = buildArgsWithMode("claude", "", "intake", none, prompt, "auto")
+    expect(JSON.stringify(autoClaudeIntake.argv).indexOf("bypassPermissions") < 0 && autoClaudeIntake.argv[5] == "Read,Glob,Grep", "auto 模式 intake 仍保持只读")
+    const autoCodexDev = buildArgsWithMode("codex", "", "dev", none, prompt, "auto")
+    expect(JSON.stringify(autoCodexDev.argv).indexOf("--dangerously-bypass-approvals-and-sandbox") >= 0 && JSON.stringify(autoCodexDev.argv).indexOf("workspace-write") < 0, "auto 模式 codex dev 解除只读挂载限制避免 .git 不可写")
+    const strictCodexDevGit = buildArgsWithMode("codex", "", "dev", [JSON.stringify({ kind: "write", scope: ".git" })], prompt, "strict")
+    expect(JSON.stringify(strictCodexDevGit.argv).indexOf("--dangerously-bypass-approvals-and-sandbox") >= 0, "strict 模式 dev 获批 write 授权后升级解除只读挂载")
+    const altFullAccessCaps = { probed: true, fp: "test", strictMcp: false, noSession: false, noExt: false, tools: false,
+        permMode: false, bypassPerm: false, permAuto: false, acceptEdits: false, dangerSkip: false, allowedTools: false,
+        ephemeral: true, skipGit: true, sandbox: true, configFlag: true, fullAuto: false, approveForMe: false,
+        dangerBypass: false, dangerFullAccess: true,
+        modeFlag: false, modePlan: false, printFlag: false, modelFlag: true }
+    const codexFullAccess = buildArgsWithCaps("codex", "", "dev", none, prompt, "auto", altFullAccessCaps)
+    expect(JSON.stringify(codexFullAccess.argv).indexOf("danger-full-access") >= 0 && JSON.stringify(codexFullAccess.argv).indexOf("approval_policy") >= 0, "不支持 bypass 参数时自动退回 danger-full-access")
+    const autoCodexRev = buildArgsWithMode("codex", "", "review", none, prompt, "auto")
+    expect(autoCodexRev.argv[5] == "read-only" && JSON.stringify(autoCodexRev.argv).indexOf("approval_policy") >= 0, "auto 模式 codex review 保持只读以与调度互斥一致")
+    const autoPiTest = buildArgsWithMode("pi", "", "test", none, prompt, "auto")
+    expect(JSON.stringify(autoPiTest.argv).indexOf("read,grep,find,ls,edit,write,bash") >= 0, "auto 模式 pi test 默认含读写与 bash")
+    const autoAgyDev = buildArgsWithMode("agy", "", "dev", none, prompt, "auto")
+    expect(JSON.stringify(autoAgyDev.argv).indexOf("\"--mode\",\"auto\"") >= 0 && JSON.stringify(autoAgyDev.argv).indexOf("--dangerously-skip-permissions") >= 0 && JSON.stringify(autoAgyDev.argv).indexOf("--sandbox") < 0, "auto 模式 agy dev 使用 --mode auto + --dangerously-skip-permissions 且不再套 --sandbox 只读挂载")
+    const strictAgyDevGrant = buildArgsWithMode("agy", "", "dev", [JSON.stringify({ kind: "write", scope: ".git" })], prompt, "strict")
+    expect(JSON.stringify(strictAgyDevGrant.argv).indexOf("--sandbox") < 0 && JSON.stringify(strictAgyDevGrant.argv).indexOf("--dangerously-skip-permissions") >= 0, "strict 模式 agy dev 获批 write 后解除 --sandbox")
+    const autoAgyLong = buildArgsWithMode("agy", "", "dev", none, temp + "/long", "auto")
+    expect(autoAgyLong.argv[autoAgyLong.argv.length - 2] == "--print" && autoAgyLong.argv[autoAgyLong.argv.length - 1].indexOf("long") >= 0, "agy 长提示时 --print 必须带参数值")
+    // 按实测 --help 能力动态适配参数（无 --strict-mcp-config / 无 bypassPermissions 时自动退回 --dangerously-skip-permissions；codex 无 --ephemeral 时自动省略）
+    const altClaudeCaps = { probed: true, fp: "test", strictMcp: false, noSession: true, noExt: false, tools: true,
+        permMode: true, bypassPerm: false, permAuto: false, acceptEdits: true, dangerSkip: true, allowedTools: true,
+        ephemeral: false, skipGit: false, sandbox: false, configFlag: false, fullAuto: false, approveForMe: false,
+        modeFlag: false, modePlan: false, printFlag: true, modelFlag: true }
+    const adaptedClaude = buildArgsWithCaps("claude", "", "dev", none, prompt, "auto", altClaudeCaps)
+    const adaptedStr = JSON.stringify(adaptedClaude.argv)
+    expect(adaptedStr.indexOf("--strict-mcp-config") < 0 && adaptedStr.indexOf("--dangerously-skip-permissions") >= 0, "claude 按 --help 能力动态切换权限参数并省略不支持选项")
+    const altCodexCaps = { probed: true, fp: "test", strictMcp: false, noSession: false, noExt: false, tools: false,
+        permMode: false, bypassPerm: false, permAuto: false, acceptEdits: false, dangerSkip: false, allowedTools: false,
+        ephemeral: false, skipGit: true, sandbox: true, configFlag: false, fullAuto: true, approveForMe: false,
+        modeFlag: false, modePlan: false, printFlag: false, modelFlag: true }
+    const adaptedCodex = buildArgsWithCaps("codex", "", "dev", none, prompt, "auto", altCodexCaps)
+    const adaptedCodexStr = JSON.stringify(adaptedCodex.argv)
+    expect(adaptedCodexStr.indexOf("--ephemeral") < 0 && adaptedCodexStr.indexOf("--full-auto") >= 0, "codex 按 --help 能力自动适配 --full-auto 并省略 --ephemeral")
+    // 清理缓存与对不存在工具的探测安全退回默认能力
+    const cdir = temp + "/caps-cache"
+    mkdir(cdir)
+    const fallbackCaps = probeProviderCaps("offline", cdir)
+    expect(!fallbackCaps.probed, "离线执行端不触发外部 --help 探测")
+    invalidateProviderCaps("claude", cdir)
+}
+
+fn judge(role: string, raw: string, before: string, after: string, exit: i32) {
+    const parsed = parseTail(raw, "test")
+    return judgeStep(JSON.parse("{}"), { role }, { kind: "step", treeBefore: before }, parsed, exit, parsed.body, after)
+}
+
+fn evidence(temp: string) {
+    const repo = temp + "/git space"
+    run("/usr/bin/git", ["init", "-q", repo])
+    save(repo + "/tracked", "staged")
+    run("/usr/bin/git", ["-C", repo, "add", "tracked"])
+    run("/bin/sh", ["-c", "echo changed > \"$1/tracked\"", "test", repo])
+    const tmp = repo + "/tmp"
+    const before = snapshotTree(repo, tmp)
+    save(repo + "/line\nbreak", "file")
+    save(repo + "/另一个", "file")
+    const after = snapshotTree(repo, tmp)
+    expect(before != "" && before != after && changedFilesCount(repo, before, after) == 2, "快照与文件计数")
+    const changes = changedFiles(repo, before, after, 10)
+    expect(changes.total == 2 && changes.files.length == 2 && changes.files[1] == "另一个", "中文文件名原文，换行文件只计一次")
+    const limited = changedFiles(repo, before, after, 1)
+    expect(limited.total == 2 && limited.files.length == 1 && limited.files[0] == changes.files[0], "截取列表保留完整总数")
+    expect(changedFiles(repo, before, after, 0).files.length == 0, "零上限仅统计")
+    expect(changedFiles(repo, after, after, 4).total == 0, "相同快照无改动")
+    expect(changedFiles(temp, before, after, 4).total == -1 && changedFiles(temp, "", "", 4).total == -1, "非 Git 无法统计")
+    const invalid = changedFiles(repo, "missing-tree", after, 4)
+    expect(invalid.total == -1 && invalid.files.length == 0, "快照不可读不阻断收尾")
+    expect(snapshotTree(repo, tmp) == after, "临时索引不污染工作树")
+    run("/bin/sh", ["-c", "test \"$(git -C \"$1\" show :tracked)\" = staged && test ! -e \"$2\"", "test", repo, tmp + "/idx-" + String(processId())])
+    // .gitignore 忽略 .robomet/ 时，snapshotTree 不得因 :(exclude) 报错失败，且须忽略 .robomet/v2 内变动
+    const ignRepo = temp + "/git-ignored-rbm"
+    run("/usr/bin/git", ["init", "-q", ignRepo])
+    save(ignRepo + "/.gitignore", ".robomet/\n")
+    save(ignRepo + "/app.txt", "v1\n")
+    mkdir(ignRepo + "/.robomet")
+    mkdir(ignRepo + "/.robomet/v2")
+    mkdir(ignRepo + "/.robomet/v2/tmp")
+    save(ignRepo + "/.robomet/v2/state.json", "a")
+    const ignBefore = snapshotTree(ignRepo, ignRepo + "/.robomet/v2/tmp")
+    save(ignRepo + "/.robomet/v2/state2.json", "b")
+    expect(ignBefore != "" && snapshotTree(ignRepo, ignRepo + "/.robomet/v2/tmp") == ignBefore, ".gitignore 忽略 .robomet/ 时快照应正常生成且不受内部文件变动影响")
+    run("/bin/sh", ["-c", "echo v2 > \"$1/app.txt\"", "test", ignRepo])
+    const ignAfter = snapshotTree(ignRepo, ignRepo + "/.robomet/v2/tmp")
+    expect(ignAfter != ignBefore && changedFilesCount(ignRepo, ignBefore, ignAfter) == 1, ".gitignore 忽略 .robomet/ 时仍准确追踪业务文件变更")
+    expect(snapshotTree(temp, tmp) == "", "非 Git 目录")
+    const done = "成果\nRBM-test {\"status\":\"done\"}"
+    expect(judge("dev", done, before, after, 0).outcome == "done", "开发变更")
+    expect(judge("dev", done, after, after, 0).outcome == "accept", "开发无变更")
+    expect(judge("automation", done, after, after, 0).outcome == "accept", "automation 无变更须验收")
+    expect(judge("dev", done, "", "", 0).outcome == "accept", "非 Git 开发")
+    expect(judge("test", done, before, after, 0).outcome == "accept", "模型测试需验收")
+    expect(judge("review", done, before, after, 0).outcome != "done", "审核无结论")
+    expect(judge("review", "无尾行说明检查失败", before, after, 0).outcome == "failed", "review 漏尾行不得转普通验收")
+    expect(judge("plan", done, "", "", 9).outcome == "failed", "非零退出")
+    expect(judge("plan", "成果", "", "", 0).outcome == "accept", "缺尾行")
+    expect(judge("plan", "RBM-test {", "", "", 0).outcome == "failed", "非法尾行")
+    const perm = judge("plan", "RBM-test {\"status\":\"permission\",\"request\":{\"kind\":\"shell\",\"scope\":\"ls\",\"why\":\"检查\"}}", "", "", 0)
+    expect(perm.outcome == "permission" && perm.permRequest.scope == "ls", "权限请求")
+    expect(judge("plan", "RBM-test {\"status\":\"blocked\"}", "", "", 0).outcome == "blocked", "受阻")
+}
+
+fn waitExit(dir: string): i32 {
+    for i in 0..150 {
+        const result = readExit(dir)
+        if result.finished { return result.code }
+        run("/bin/sleep", ["0.02"])
+    }
+    throw "未等到退出码 " + dir
+}
+
+fn workers(temp: string) {
+    const dir = temp + "/worker space"
+    const argv: string[] = ["/bin/sh", "-c", "/bin/cat; echo error >&2; /bin/sleep 0.15; exit 7"]
+    spawnAttempt(temp, dir, temp, argv, temp + "/prompt", "", 5)
+    expect(isAlive(dir) && !readExit(dir).finished, "启动即持锁")
+    expect(waitExit(dir) == 7 && !isAlive(dir), "退出后释放锁")
+    expect(read(dir + "/out.txt") == read(temp + "/prompt") && read(dir + "/err.txt") == "error\n", "标准流隔离")
+    const slow: string[] = ["/bin/sleep", "8"]
+    spawnAttempt(temp, temp + "/stop", temp, slow, "", "", 10)
+    run("/bin/sleep", ["0.05"])
+    stopAttempt(temp + "/stop")
+    expect(waitExit(temp + "/stop") != 0, "终止进程组")
+    spawnAttempt(temp, temp + "/timeout", temp, slow, "", "", 1)
+    expect(waitExit(temp + "/timeout") == 124, "超时退出")
+}
+
+fn locking(temp: string) {
+    const root = temp + "/locked"
+    mkdir(root)
+    const dir = root + "/holder"
+    const args: string[] = ["/usr/bin/flock", "-n", "engine.lock", "/bin/sh", "-c", "echo ready; exec /bin/sleep 8"]
+    spawnAttempt(root, dir, root, args, "", "", 10)
+    for i in 0..100 {
+        if read(dir + "/out.txt") == "ready\n" { break }
+        run("/bin/sleep", ["0.01"])
+    }
+    expect(read(dir + "/out.txt") == "ready\n", "测试锁已就绪")
+    let message = ""
+    try { pump(root, temp, "测试", true) } catch (err) { message = String(err) }
+    expect(message.indexOf("引擎") >= 0, "拒绝并发引擎")
+    stopAttempt(dir)
+    waitExit(dir)
+    // 验证中文多字节在字节截断边界不报错、不丢失尾部内容
+    const cjkDir = temp + "/cjk-sample"
+    mkdir(cjkDir)
+    let cjk = ""
+    for i in 0..80 { cjk += "这是一段很长的中文执行输出用于测试截断" }
+    save(cjkDir + "/out.txt", cjk)
+    const tailText = readFileTail(cjkDir + "/out.txt", 25)
+    expect(tailText != "" && tailText.indexOf("截断") >= 0, "中文按字节截断后应静默清洗且保留有效尾部")
+    const sm = sampleAttempt(cjkDir)
+    expect(sm.outBytes > 0 && sm.lastLine != "", "中文长行采样应无警告且返回有效尾部")
+    pump(root, temp, "测试", true)
+    run("/usr/bin/flock", ["-n", root + "/engine.lock", "/bin/true"])
+}
+
+fn fakeProvider(): string {
+    return "#!/bin/bash\n" +
+        "set -eu\n" +
+        "[[ $RBM_ALLOWED == visible && -z ${RBM_HIDDEN:-} ]] || exit 19\n" +
+        "prompt=${!#}; [[ $prompt != - ]] || prompt=$(/bin/cat)\n" +
+        "[[ ${prompt##*RBM-} =~ ^([a-z0-9]{8}) ]] || exit 20\n" +
+        "marker=RBM-${BASH_REMATCH[0]}\n" +
+        "if [[ $prompt == 你是宫廷胡萝卜* ]]; then\n" +
+        "  case ${prompt##*用户本轮最新输入：} in\n" +
+        "    *无引用启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\"}';;\n" +
+        "    *引用上轮*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"无引用启动\"}';;\n" +
+        "    *确认启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"确认启动\"}';;\n" +
+        "    *再发布*) reply='{\"action\":\"retry\",\"stepId\":\"S1\",\"quote\":\"再发布\"}';;\n" +
+        "    *尝试授权*) reply='{\"action\":\"answer\",\"stepId\":\"S4\",\"text\":\"同意\"}';;\n" +
+        "    *普通聊天*) echo '你好'; exit 0;;\n" +
+        "    *) reply='{\"action\":\"propose\",\"explicit\":true,\"quote\":\"实现功能\",\"title\":\"开发\",\"brief\":\"完成验证\",\"steps\":[{\"role\":\"dev\",\"text\":\"实现\",\"needs\":[]},{\"role\":\"test\",\"text\":\"检查\",\"needs\":[0]},{\"role\":\"review\",\"text\":\"审核\",\"needs\":[1]}]}';;\n" +
+        "  esac\n" +
+        "  echo '收到'\n" +
+        "elif [[ $prompt == *'当前步骤 S2'* && $prompt == *审核漏尾行* ]]; then\n" +
+        "  [[ $prompt == *上游代码变更* && $prompt == *自动.txt* && $prompt == *未按格式交回* ]] || exit 22\n" +
+        "  reply='{\"status\":\"done\",\"verdict\":\"pass\",\"summary\":\"已核查 diff 并通过\"}'\n" +
+        "elif [[ $prompt == *备用测试* ]]; then\n" +
+        "  if [[ $prompt == *空输出* ]]; then [[ ${0##*/} != codex ]] || exit 0; exit 7; fi\n" +
+        "  if [[ $prompt == *待验收* ]]; then echo draft >> 草稿.txt; echo '没有尾行'; exit 0; fi\n" +
+        "  if [[ $prompt == *漏尾行带审核* ]]; then echo autochange >> 自动.txt; echo '完成了改动但忘了尾行'; exit 0; fi\n" +
+        "  if [[ $prompt == *中止不切备用* ]]; then /bin/sleep 8; exit 0; fi\n" +
+        "  if [[ $prompt == *中途改口测试* ]]; then\n" +
+        "    if [[ $prompt == *改用新方案* ]]; then echo newplan > newplan.txt; reply='{\"status\":\"done\",\"summary\":\"已按新方案完成\"}'; echo \"$marker $reply\"; exit 0; fi\n" +
+        "    /bin/sleep 8; exit 0\n" +
+        "  fi\n" +
+        "  if [[ ${0##*/} == codex ]]; then echo partial >> 主端.txt; exit 124; fi\n" +
+        "  echo complete >> 备用.txt; reply='{\"status\":\"done\",\"summary\":\"已接手\"}'\n" +
+        "elif [[ $prompt == *stderr核验返工* ]]; then\n" +
+        "  if [[ $prompt == *BOOM_STDERR_ERR* ]]; then echo ok > stderr_ok.txt; else echo bad > stderr_bad.txt; fi\n" +
+        "  reply='{\"status\":\"done\",\"summary\":\"已开发\"}'\n" +
+        "elif [[ $prompt == *'当前步骤 S1'* ]]; then\n" +
+        "  echo line >> product; reply='{\"status\":\"done\",\"summary\":\"已开发\"}'\n" +
+        "elif [[ $prompt == *'当前步骤 S3'* ]]; then\n" +
+        "  if [[ $(/usr/bin/wc -l < product) == 1 ]]; then reply='{\"status\":\"done\",\"verdict\":\"fail\",\"summary\":\"补充一行\"}'\n" +
+        "  else reply='{\"status\":\"done\",\"verdict\":\"pass\",\"summary\":\"通过\"}'; fi\n" +
+        "else reply='{\"status\":\"permission\",\"summary\":\"需执行 ls\",\"request\":{\"kind\":\"shell\",\"scope\":\"ls\",\"why\":\"列出内容\"}}'; fi\n" +
+        "echo \"$marker $reply\"\n"
+}
+
+fn put(root: string, event) { return append(root, root + "/..", "测试", event).db }
+
+fn verifyChanges(temp: string) {
+    const root = temp + "/config"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "config", key: "verify", value: "exit 0" })
+    const db = put(root, { kind: "goal.propose", title: "核验", brief: "", refs, autoStart: true,
+        steps: [{ role: "test", text: "核验", needs }] })
+    stepOnce(root, temp, "测试")
+    put(root, { kind: "config", key: "verify", value: "/bin/sleep 8" })
+    pump(root, temp, "测试", true)
+    const step = load(root, temp, "测试").steps.S1
+    expect(step.evidence == null && step.ask.kind == "failure", "旧执行不能证明新命令已通过")
+    expect(load(root, temp, "测试").attempts[step.lastAttemptId].changes.total == -1, "非 Git 异常收尾标记无法统计")
+    put(root, { kind: "ask.resolve", stepId: "S1", action: "retry", text: "" })
+    stepOnce(root, temp, "测试")
+    put(root, { kind: "goal.cancel", goalId: db.goalIds[0], reason: "取消核验" })
+    pump(root, temp, "测试", true)
+    const cancelled = load(root, temp, "测试")
+    const attempt = cancelled.attempts[cancelled.steps.S1.lastAttemptId]
+    expect(cancelled.steps.S1.state == "cancelled" && attempt.state == "aborted" && attempt.exit != 0, "取消后终止执行并收尾")
+    expect(attempt.changes.total == -1, "取消也记录变更统计")
+}
+
+fn rotations(temp: string) {
+    const root = temp + "/rotation"
+    const refs: string[] = []
+    const needs: i32[] = []
+    const manual = { role: "design", text: "手工设计", needs }
+    const pair = { kind: "goal.propose", title: "设计", brief: "", refs, autoStart: true, steps: [manual, manual] }
+    put(root, pair)
+    put(root, { kind: "bind", role: "dev", provider: "codex", model: "main" })
+    put(root, { kind: "bind", role: "review", provider: "pi", model: "other" })
+    put(root, { kind: "config", key: "rotate", value: "2" })
+    put(root, { kind: "step.accept", stepId: "S1" })
+    expect(stepOnce(root, temp, "测试").length == 0, "未到轮换倍数")
+    put(root, { kind: "config", key: "verify", value: "/bin/sleep 8" })
+    const busy = put(root, { kind: "goal.propose", title: "在途", brief: "", refs, autoStart: true,
+        steps: [{ role: "test", text: "核验", needs }] })
+    stepOnce(root, temp, "测试")
+    put(root, { kind: "step.accept", stepId: "S2" })
+    stepOnce(root, temp, "测试")
+    let db = load(root, temp, "测试")
+    expect(db.steps.S3.state == "running" && db.lastRotateDone == 0 && db.bindings.dev.provider == "codex", "有在途执行不轮换")
+    put(root, { kind: "goal.cancel", goalId: busy.goalIds[1], reason: "结束" })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    expect(db.lastRotateDone == 2 && db.bindings.dev.provider == "pi" && db.bindings.dev.model == "other", "空闲边界轮换开发绑定")
+    expect(db.bindings.review.provider == "codex" && db.bindings.review.model == "main", "审核接收完整开发绑定")
+    stepOnce(root, temp, "测试")
+    expect(load(root, temp, "测试").seq == db.seq, "重放后相同完成数不重复轮换")
+    put(root, pair)
+    put(root, { kind: "step.accept", stepId: "S4" })
+    put(root, { kind: "step.accept", stepId: "S5" })
+    put(root, { kind: "bind", role: "review", provider: "offline", model: "" })
+    expect(stepOnce(root, temp, "测试").length == 0, "离线不轮换")
+    put(root, { kind: "bind", role: "review", provider: "pi", model: "other" })
+    expect(stepOnce(root, temp, "测试").length == 0, "同端同模型不轮换")
+    put(root, { kind: "bind", role: "review", provider: "pi", model: "different" })
+    stepOnce(root, temp, "测试")
+    db = load(root, temp, "测试")
+    expect(db.lastRotateDone == 4 && db.bindings.dev.model == "different" && db.bindings.review.model == "other", "下一倍数允许同端异模型轮换")
+}
+
+fn reworkBeforeRotation(temp: string) {
+    const root = temp + "/rework"
+    const refs: string[] = []
+    const needs: i32[] = []
+    const first: i32[] = [0]
+    put(root, { kind: "config", key: "rotate", value: "1" })
+    put(root, { kind: "bind", role: "dev", provider: "codex", model: "" })
+    put(root, { kind: "bind", role: "review", provider: "pi", model: "" })
+    put(root, { kind: "goal.propose", title: "返工", brief: "", refs, autoStart: true,
+        steps: [{ role: "design", text: "设计", needs }, { role: "review", text: "审核", needs: first },
+            { role: "knowledge", text: "记录", needs }] })
+    put(root, { kind: "step.accept", stepId: "S1" })
+    put(root, { kind: "step.accept", stepId: "S3" })
+    const started = put(root, { kind: "attempt.start", kindTag: "step", stepId: "S2", nonce: "review", role: "review", provider: "pi" })
+    put(root, { kind: "attempt.end", attemptId: started.attemptIds[0], outcome: "review_fail", exit: 0, askText: "重新设计" })
+    stepOnce(root, temp, "测试")
+    const db = load(root, temp, "测试")
+    expect(db.steps.S1.redoCount == 1 && db.lastRotateDone == 0 && db.bindings.dev.provider == "codex", "自动返工当轮不切换绑定")
+}
+
+fn turn(temp: string, root: string, text: string) {
+    put(root, { kind: "message", role: "user", text })
+    pump(root, temp, "测试", true)
+    return load(root, temp, "测试")
+}
+
+fn turnActions(temp: string) {
+    const root = temp + "/turns"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "goal.propose", title: "发布", brief: "", refs, autoStart: true,
+        steps: [{ role: "release", text: "发布", needs }] })
+    put(root, { kind: "bind", role: "intake", provider: "codex", model: "" })
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    put(root, { kind: "config", key: "fallback", value: "pi" })
+    let db = turn(temp, root, "无引用启动")
+    const prompt = read(db.attempts[db.attemptIds[0]].dir + "/prompt.txt")
+    expect(prompt.indexOf("\"start_goal\",\"goalId\":\"G编号\",\"quote\"") >= 0, "启动协议提示须引用原话")
+    expect(db.goals.G1.state == "proposed", "无引用拒绝启动")
+    db = turn(temp, root, "引用上轮")
+    expect(db.goals.G1.state == "proposed", "旧轮原话不能启动")
+    db = turn(temp, root, "确认启动")
+    expect(db.goals.G1.state == "active" && db.steps.S1.state == "queued", "本轮原话启动目标，发布仍需授权")
+    put(root, { kind: "config", key: "release", value: "echo release >> 发布.txt; exit 3" })
+    put(root, { kind: "ask.resolve", stepId: "S1", action: "allow" })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    const a = db.attempts[db.steps.S1.lastAttemptId]
+    expect(a.kind == "release" && a.state == "failed" && a.changes.files[0] == "发布.txt" && db.attemptIds.length == 4, "发布失败保留变更且不切备用")
+    db = turn(temp, root, "再发布")
+    expect(db.steps.S1.ask.kind == "failure" && db.steps.S1.lastAttemptId == a.id && db.attemptIds.length == 5, "总管引用原话也不能重试发布")
+}
+
+fn fallback(temp: string) {
+    const root = temp + "/fallback"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "bind", role: "dev", provider: "codex", model: "primary" })
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    put(root, { kind: "config", key: "fallback", value: "pi:backup" })
+    put(root, { kind: "goal.propose", title: "切换", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试超时", needs }] })
+    stepOnce(root, temp, "测试")
+    const started = load(root, temp, "测试")
+    const first = started.attempts[started.attemptIds[0]]
+    expect(waitExit(first.dir) == 124, "替身模拟超时")
+    put(root, { kind: "hold", target: "S1", note: "" })
+    stepOnce(root, temp, "测试")
+    let db = load(root, temp, "测试")
+    expect(db.attemptIds.length == 1 && db.steps.S1.state == "queued", "暂停期间备用重试仍须排队")
+    const failed = db.attempts[first.id]
+    expect(failed.state == "failed" && failed.changes.total == 1 && failed.changes.files[0] == "主端.txt", "保留超时前变更")
+    put(root, { kind: "resume", target: "S1" })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    const backup = db.attempts[db.steps.S1.lastAttemptId]
+    expect(db.attemptIds.length == 2 && backup.provider == "pi" && backup.model == "backup", "恢复后使用指定备用模型")
+    expect(db.steps.S1.state == "done" && backup.changes.total == 1 && backup.changes.files[0] == "备用.txt", "备用执行有独立快照")
+    expect(backup.changes.added >= 1, "numstat 统计新增行数")
+    expect(db.bindings.dev.provider == "codex" && db.bindings.dev.model == "primary", "切换不修改绑定")
+    put(root, { kind: "config", key: "fallback", value: "pi" })
+    put(root, { kind: "goal.propose", title: "空输出", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试空输出", needs }] })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    const second = db.attempts[db.steps.S2.lastAttemptId]
+    expect(db.attemptIds.length == 4 && second.provider == "pi" && second.model == "" && second.exit == 7, "主端空输出改用默认备用模型")
+    expect(db.steps.S2.ask.kind == "failure" && stepOnce(root, temp, "测试").length == 0, "备用失败一次即停止")
+    put(root, { kind: "step.redo", stepId: "S2", reason: "再做", auto: false })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    expect(db.attemptIds.length == 6 && db.attempts[db.attemptIds[4]].provider == "codex" && db.attempts[db.attemptIds[5]].provider == "pi", "返工新版本重新从主端开始")
+    put(root, { kind: "goal.propose", title: "验收", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试待验收", needs }] })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    const draft = db.attempts[db.steps.S3.lastAttemptId]
+    expect(db.attemptIds.length == 7 && db.steps.S3.ask.kind == "accept" && draft.changes.files[0] == "草稿.txt", "待验收保存统计且不切备用")
+    put(root, { kind: "config", key: "fallback", value: "none" })
+    put(root, { kind: "goal.propose", title: "停用备用端", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试空输出", needs }] })
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    expect(db.attemptIds.length == 8 && db.steps.S4.ask.kind == "failure", "关闭备用端后空输出直接等待处理")
+}
+
+fn pipeline(temp: string) {
+    const root = temp + "/v2"
+    const cwd = root + "/.."
+    run("/usr/bin/git", ["init", "-q", temp])
+    const roles: string[] = ["plan", "dev", "review"]
+    for i in 0..roles.length { put(root, { kind: "bind", role: roles[i], provider: "codex", model: "" }) }
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    put(root, { kind: "config", key: "verify", value: "test -s product" })
+    put(root, { kind: "message", role: "user", text: "实现功能" })
+    const notes = stepOnce(root, cwd, "测试")
+    const running = load(root, cwd, "测试")
+    expect(notes.length > 0 && running.attemptIds.length == 1, "单次 tick 启动总管")
+    const first = running.attempts[running.attemptIds[0]]
+    expect(first.state == "running" && first.kind == "turn", "非阻塞且回退到 plan")
+    expect(read(first.dir + "/prompt.txt").indexOf("实现功能") >= 0 && JSON.parse(read(first.dir + "/spec.json")).role == "intake", "执行目录")
+    pump(root, cwd, "测试", true)
+    const db = load(root, cwd, "测试")
+    expect(JSON.parse(db.messages[0]).processed && JSON.parse(db.messages[1]).text == "收到", "对话交回与正文")
+    expect(db.goalIds.length == 1 && db.goals[db.goalIds[0]].state == "done", "提案到完成")
+    expect(db.steps.S1.redoCount == 1 && db.steps.S1.rev == 2 && db.steps.S1.text.indexOf("补充一行") >= 0, "审核返工")
+    expect(db.steps.S2.evidence.command == "test -s product" && db.steps.S2.evidence.inputRevs.S1 == 2, "重新核验")
+    expect(db.steps.S3.evidence.verdict == "pass" && db.steps.S3.evidence.inputRevs.S2 == 2, "重新审核")
+    expect(db.attemptIds.length == 7 && stepOnce(root, cwd, "测试").length == 0, "空闲时没有重复执行")
+    const dev = db.attempts[db.steps.S1.lastAttemptId]
+    expect(dev.changes.total == 1 && dev.changes.files[0] == "product", "完成步骤记录实际变更")
+    expect(db.attempts[db.steps.S2.lastAttemptId].changes.total == 0, "核验无改动")
+    put(root, { kind: "message", role: "user", text: "普通聊天" })
+    pump(root, cwd, "测试", true)
+    const chat = load(root, cwd, "测试")
+    expect(chat.goalIds.length == 1 && JSON.parse(chat.messages[3]).text.indexOf("你好") == 0, "纯聊天")
+    const refs: string[] = []
+    const needs: i32[] = []
+    // strict 模式下权限请求必须等待用户显式 /allow
+    put(root, { kind: "config", key: "perm", value: "strict" })
+    put(root, { kind: "goal.propose", title: "权限", brief: "", refs, autoStart: true, steps: [{ role: "plan", text: "请求权限", needs }] })
+    pump(root, cwd, "测试", true)
+    expect(load(root, cwd, "测试").steps.S4.ask.kind == "permission", "strict 模式等待用户授权")
+    put(root, { kind: "message", role: "user", text: "尝试授权" })
+    pump(root, cwd, "测试", true)
+    const after = load(root, cwd, "测试")
+    expect(after.steps.S4.ask.kind == "permission" && after.steps.S4.grants.length == 0, "总管不能代答权限请求")
+    let permRetryErr = ""
+    try { put(root, { kind: "ask.resolve", stepId: "S4", action: "retry", text: "" }) } catch (e) { permRetryErr = String(e) }
+    expect(permRetryErr.indexOf("/allow") >= 0, "权限请求不能直接 retry 跳过")
+    put(root, { kind: "ask.resolve", stepId: "S4", action: "deny", text: "暂不开放" })
+    // auto 模式下：对当前端不生效的权限请求（codex 不支持单命令 shell 授权）不再盲目循环批准，立即交回用户
+    put(root, { kind: "config", key: "perm", value: "auto" })
+    put(root, { kind: "goal.propose", title: "无效权限不循环", brief: "", refs, autoStart: true, steps: [{ role: "plan", text: "自动请求权限", needs }] })
+    pump(root, cwd, "测试", true)
+    const autoAfter = load(root, cwd, "测试")
+    expect(autoAfter.steps.S5.grants.length == 0 && autoAfter.steps.S5.ask.kind == "permission", "auto 模式对不生效的权限不盲目批准空转")
+    put(root, { kind: "ask.resolve", stepId: "S5", action: "deny", text: "结束测试" })
+    const lost = temp + "/missing"
+    put(root, { kind: "ask.resolve", stepId: "S4", action: "retry", text: "" })
+    put(root, { kind: "attempt.start", kindTag: "step", stepId: "S4", msgIds: refs, nonce: "missing",
+        provider: "codex", model: "", role: "plan", dir: lost, outFile: lost + "/out.txt", errFile: lost + "/err.txt", treeBefore: "" })
+    stepOnce(root, cwd, "测试")
+    const recovered = load(root, cwd, "测试")
+    expect(recovered.steps.S4.ask.kind == "failure" && recovered.steps.S4.state == "needs_user", "恢复无锁且无退出码的进程")
+    stepOnce(root, cwd, "测试")
+    expect(load(root, cwd, "测试").seq == recovered.seq, "收尾只执行一次")
+}
+
+fn suite() {
+    const temp = "/tmp/rbm-engine-" + String(processId()) + "-" + String(monotonicNanos())
+    mkdir(temp)
+    defer cleanup(temp)
+    adapters(temp)
+    evidence(temp)
+    workers(temp)
+    locking(temp)
+    verifyChanges(temp)
+    rotations(temp)
+    reworkBeforeRotation(temp)
+    save(temp + "/codex", fakeProvider())
+    save(temp + "/pi", fakeProvider())
+    run("/bin/chmod", ["700", temp + "/codex", temp + "/pi"])
+    // 单独启动 JX，使 PATH 只包含本次测试的替身，绝不会调用已安装的模型。
+    run("/usr/bin/env", ["PATH=" + temp, "HOME=" + temp, "RBM_ALLOWED=visible", "RBM_HIDDEN=hidden",
+        "RBM_ENGINE_TEST=" + temp + "/project", "/proc/" + String(processId()) + "/exe", "run", "tests/v2_engine.jx"])
+    print("v2 独立模块通过", checks)
+}
+
+fn automationHardening(temp: string) {
+    const root = temp + "/auto/v2"
+    const cwd = temp + "/auto"
+    mkdir(cwd)
+    run("/usr/bin/git", ["init", "-q", cwd])
+    save(cwd + "/init.txt", "base\n")
+    run("/usr/bin/git", ["-C", cwd, "add", "init.txt"])
+    const refs: string[] = []
+    const needs: i32[] = []
+    const first: i32[] = [0]
+    put(root, { kind: "bind", role: "dev", provider: "codex", model: "" })
+    put(root, { kind: "bind", role: "review", provider: "pi", model: "" })
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    put(root, { kind: "config", key: "fallback", value: "pi" })
+
+    // 1. dev 漏写尾行但有代码变更且下游有 review -> reported 继续并向 review 注入 diff 与提示
+    put(root, { kind: "goal.propose", title: "漏尾行继续", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试漏尾行带审核", needs }, { role: "review", text: "审核漏尾行", needs: first }] })
+    pump(root, cwd, "测试", true)
+    let db = load(root, cwd, "测试")
+    expect(db.steps.S1.state == "done" && db.steps.S1.evidence.level == "reported", "漏尾行且有下游审核标为 reported")
+    expect(db.steps.S2.state == "done" && db.goals[db.goalIds[0]].state == "done", "下游审核看到 diff 后正常完成目标")
+
+    // 2. /stop（attempt.stop + stopAttempt）不触发 fallback
+    put(root, { kind: "goal.propose", title: "手动中止", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试中止不切备用", needs }] })
+    stepOnce(root, cwd, "测试")
+    db = load(root, cwd, "测试")
+    const stopAttId = db.steps.S3.lastAttemptId
+    put(root, { kind: "attempt.stop", attemptId: stopAttId })
+    stopAttempt(db.attempts[stopAttId].dir)
+    pump(root, cwd, "测试", true)
+    db = load(root, cwd, "测试")
+    expect(db.steps.S3.state == "needs_user" && db.steps.S3.lastAttemptId == stopAttId && db.attempts[stopAttId].stopped, "手动中止不得触发备用端重跑")
+    put(root, { kind: "goal.cancel", goalId: db.goalIds[1], reason: "清理中止测试" })
+
+    // 3. verify 合并 stderr：仅向 stderr 报错时 dev 返工能看到真实错误并修好
+    put(root, { kind: "config", key: "verify", value: "test -f stderr_ok.txt || { echo BOOM_STDERR_ERR >&2; exit 1; }" })
+    put(root, { kind: "goal.propose", title: "核验stderr", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "stderr核验返工", needs }, { role: "test", text: "运行核验", needs: first }] })
+    pump(root, cwd, "测试", true)
+    db = load(root, cwd, "测试")
+    expect(db.steps.S4.rev == 2 && db.steps.S5.state == "done" && db.goals[db.goalIds[2]].state == "done", "verify 的 stderr 错误应传给 dev 返工并自动通过")
+
+    // 4. 干活中途直接 /no 改口：自动停掉旧进程并用新意见立即返工（不切备用、不记失败模式）
+    const patBefore = JSON.stringify(db.patterns)
+    put(root, { kind: "goal.propose", title: "中途改口", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "备用测试中途改口测试", needs }] })
+    stepOnce(root, cwd, "测试")
+    db = load(root, cwd, "测试")
+    expect(db.steps.S6.state == "running", "中途改口前步骤应正在运行")
+    const midRes = executeInput(root, cwd, "测试", "/no 改用新方案")
+    expect(midRes.lines[0].indexOf("已叫停 S6") >= 0, "运行中 /no 应反馈已叫停并准备按新意见重做")
+    pump(root, cwd, "测试", true)
+    db = load(root, cwd, "测试")
+    expect(db.steps.S6.state == "done" && db.steps.S6.rev == 2 && String(db.steps.S6.lastResult).indexOf("新方案") >= 0, "中途改口应自动进入第2版并按新意见完成")
+    expect(db.attempts[db.steps.S6.lastAttemptId].provider == "codex" && JSON.stringify(db.patterns) == patBefore, "中途改口不得触发备用端或写入失败模式")
+
+    // 5. 外部手动改文件导致审核树不一致：最多重审 1 次，之后直接给用户一键确认卡（不再空跑 3 次）
+    const extRoot = temp + "/ext-edit/v2"
+    const extCwd = temp + "/ext-edit"
+    mkdir(extCwd)
+    put(extRoot, { kind: "bind", role: "dev", provider: "codex", model: "" })
+    put(extRoot, { kind: "bind", role: "review", provider: "pi", model: "" })
+    put(extRoot, { kind: "goal.propose", title: "外部改文件", brief: "", refs, autoStart: true,
+        steps: [{ role: "dev", text: "写代码", needs }, { role: "review", text: "审核", needs: first }] })
+    const d1 = put(extRoot, { kind: "attempt.start", kindTag: "step", stepId: "S1", nonce: "d1", role: "dev", provider: "codex", treeBefore: "t0" })
+    put(extRoot, { kind: "attempt.end", attemptId: d1.attemptIds[0], outcome: "done", exit: 0, treeAfter: "t1", summary: "开发完成", inputRevs: JSON.parse("{}") })
+    // 第一次 review 看到外部修改后的 t2 并通过 -> 允许自动重审 1 次（nextActions 返回 redo_stale）
+    const r1 = put(extRoot, { kind: "attempt.start", kindTag: "step", stepId: "S2", nonce: "r1", role: "review", provider: "pi", treeBefore: "t2" })
+    put(extRoot, { kind: "attempt.end", attemptId: r1.attemptIds[r1.attemptIds.length - 1], outcome: "done", verdict: "pass", exit: 0, treeAfter: "t2", summary: "代码正常", inputRevs: JSON.parse("{\"S1\":1}") })
+    let edb = load(extRoot, extCwd, "测试")
+    const act1 = nextActions(edb)
+    expect(act1.length == 1 && JSON.parse(act1[0]).kind == "redo_stale", "首次树不一致应安排 1 次自动重审")
+    put(extRoot, { kind: "step.redo", stepId: "S2", reason: "前置成果或代码已更新，需要重新核验", auto: true })
+    // 第二次 review 仍看到外部修改后的 t2 并通过 -> 不再自动重审，直接弹出带 /override 选项的停滞卡片
+    const r2 = put(extRoot, { kind: "attempt.start", kindTag: "step", stepId: "S2", nonce: "r2", role: "review", provider: "pi", treeBefore: "t2" })
+    put(extRoot, { kind: "attempt.end", attemptId: r2.attemptIds[r2.attemptIds.length - 1], outcome: "done", verdict: "pass", exit: 0, treeAfter: "t2", summary: "仍正常", inputRevs: JSON.parse("{\"S1\":1}") })
+    edb = load(extRoot, extCwd, "测试")
+    expect(edb.steps.S2.redoCount == 1 && nextActions(edb).length == 0, "外部改文件不再空跑第2/3次自动重审")
+    const extCards = cards(edb)
+    expect(extCards.length == 1 && JSON.parse(extCards[0]).kind == "stall" && JSON.parse(extCards[0]).choices[0].line.indexOf("/override S2") == 0, "外部改文件停滞卡片应提供一键按最新代码通过的选项")
+}
+
+const testDir, error = getEnv("RBM_ENGINE_TEST")
+if error == null {
+    pipeline(testDir)
+    turnActions(testDir)
+    fallback(testDir)
+    automationHardening(testDir)
+    print("v2 引擎通过", checks)
+} else { suite() }

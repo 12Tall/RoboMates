@@ -1,8 +1,9 @@
 import { split } from "std.string"
+import { fallbackTarget } from "./agents"
 
 // 设置随事件重放。只保存环境变量的名称，不保存值。
 export fn defaults() {
-    return { timeout: 300, context: 49152, parallel: 0, env: "", view: "tasks" }
+    return { timeout: 300, context: 49152, parallel: 0, env: "", view: "tasks", fallback: "", autofallback: "off", maxruns: 0, isolate: "off", gate: "off", verify: "", rotate: 0 }
 }
 
 fn whole(text, low, high) {
@@ -33,9 +34,27 @@ export fn configure(config, key, value) {
     if key == "timeout" { config.timeout = whole(value, 1, 3600) }
     else if key == "context" { config.context = whole(value, 4096, 57344) }
     else if key == "parallel" { config.parallel = whole(value, 0, 64) }
+    else if key == "maxruns" { config.maxruns = whole(value, 0, 10000) }
+    else if key == "autofallback" {
+        if value != "on" && value != "off" { throw "autofallback 可用 on 或 off" }
+        config.autofallback = value
+    } else if key == "fallback" {
+        if value != "none" { fallbackTarget(value) }
+        config.fallback = value == "none" ? "" : value
+    } else if key == "isolate" {
+        if value != "on" && value != "off" { throw "isolate 可用 on 或 off" }
+        config.isolate = value
+    } else if key == "gate" {
+        if value != "on" && value != "off" { throw "gate 可用 on 或 off" }
+        config.gate = value
+    } else if key == "verify" {
+        config.verify = value == "none" ? "" : value
+    } else if key == "rotate" {
+        config.rotate = whole(value, 0, 100)
+    }
     else if key == "env" { config.env = envNames(value) }
     else if key == "view" {
         if value != "team" && value != "tasks" { throw "view 可用 team 或 tasks" }
         config.view = value
-    } else { throw "未知设置，可用 timeout、context、parallel、env、view" }
+    } else { throw "未知设置，可用 timeout、context、parallel、env、view、fallback、autofallback、maxruns、isolate、gate、verify、rotate" }
 }

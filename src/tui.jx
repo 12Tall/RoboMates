@@ -1,0 +1,1166 @@
+import { fromCode } from "std.ascii"
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { replaceAll, split } from "std.string"
+import { monotonicNanos } from "std.time"
+import { utf8Length } from "std.unicode"
+import { argumentsFor, argumentsForRole, argumentsForTask, fallbackTarget, invokeDir, permissionOf, rejected, reviewing, statusOf, verdictOf, workdir, workerPrompt } from "./agents"
+import { allOffline, detectProviders, recommendTarget, swapTargets } from "./doctor"
+import { candidatesFor, helpText, loadAtAttachments, parseInput, replaceLastToken } from "./input"
+import { intakeAgent, nextAutoBusy, resolveNo, resolveOk, resolveSay } from "./pilot"
+import { prompt, token } from "./carrot"
+import { completeIntake } from "./collector"
+import { commit, getTask, refresh, snapshot } from "./store"
+import { blank, excerpt, quotient } from "./text"
+import { skillResult } from "./tools"
+import { renderTree, renderTreeColored } from "./view"
+
+fn ansi(code: string): string { return fromCode(27) + "[" + code + "m" }
+
+fn isTty(): bool {
+    const s, e = runProcess("/usr/bin/test", ["-t", "0"])
+    if e != null { return false }
+    return s == 0
+}
+
+fn saveTty(root: string): string {
+    const file = root + "/.tty_state-" + String(processId())
+    const s, e = runProcess("/bin/sh", ["-c", "stty -g > \"$1\" 2>/dev/null", "tty", file])
+    if e != null { return "" }
+    if s != 0 { return "" }
+    const saved, re = readText(file, 4096)
+    if re != null { return "" }
+    return split(saved, "\n")[0]
+}
+
+fn enterRawTty() {
+    const _, _ = runProcess("/bin/sh", ["-c", "stty -echo -icanon -isig min 1 time 0 2>/dev/null"])
+}
+
+fn restoreTty(saved: string) {
+    if saved != "" {
+        const _, _ = runProcess("/bin/sh", ["-c", "stty \"$1\" 2>/dev/null", "tty", saved])
+    } else {
+        const _, _ = runProcess("/bin/sh", ["-c", "stty sane 2>/dev/null"])
+    }
+}
+
+fn termSize(root: string) {
+    const file = root + "/.tty_size-" + String(processId())
+    const s, e = runProcess("/bin/sh", ["-c", "stty size > \"$1\" 2>/dev/null", "tty", file])
+    if e != null { return { rows: 24, cols: 80 } }
+    if s == 0 {
+        const raw, re = readText(file, 128)
+        if re == null {
+            const parts = split(split(raw, "\n")[0], " ")
+            if parts.length >= 2 {
+                let r = 0
+                let c = 0
+                for i in 0..parts[0].length {
+                    const d = "0123456789".indexOf(parts[0][i])
+                    if d >= 0 { r = r * 10 + d }
+                }
+                for i in 0..parts[1].length {
+                    const d = "0123456789".indexOf(parts[1][i])
+                    if d >= 0 { c = c * 10 + d }
+                }
+                if r >= 10 && c >= 40 { return { rows: r, cols: c } }
+            }
+        }
+    }
+    return { rows: 24, cols: 80 }
+}
+
+fn readOneKey(file: string, timeoutSec: string) {
+    const script = "LANG=C.UTF-8; IFS= read -r -n 1 -t " + timeoutSec + " ch; rc=$?; printf '%d:%s' \"$rc\" \"$ch\" > \"$1\""
+    const _, e = runProcess("/bin/bash", ["-c", script, "key", file])
+    if e != null { return { code: "142", ch: "" } }
+    const raw, re = readText(file, 64)
+    if re != null { return { code: "142", ch: "" } }
+    const colon = raw.indexOf(":")
+    if colon < 0 { return { code: "142", ch: "" } }
+    return { code: raw.slice(0, colon), ch: raw.slice(colon + 1, raw.length) }
+}
+
+fn pollKey(root: string, busy: bool) {
+    const file = root + "/.tty_key-" + String(processId())
+    const tmo = busy ? "0.12" : "0.22"
+    const k = readOneKey(file, tmo)
+    if k.code == "0" {
+        if k.ch == "" { return { kind: "enter", ch: "" } }
+        if k.ch == "\t" { return { kind: "tab", ch: "" } }
+        if k.ch == fromCode(3) || k.ch == fromCode(4) { return { kind: "quit", ch: "" } }
+        if k.ch == fromCode(127) || k.ch == fromCode(8) { return { kind: "backspace", ch: "" } }
+        if k.ch == fromCode(27) {
+            // 有界读取 CSI/SS3 序列，避免吞掉紧随方向键后的中文或正文。
+            const seq1 = readOneKey(file, "0.02")
+            if seq1.code == "0" && (seq1.ch == "[" || seq1.ch == "O") {
+                for step in 0..8 {
+                    const next = readOneKey(file, "0.02")
+                    if next.code != "0" { break }
+                    if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz~".indexOf(next.ch) >= 0 {
+                        if next.ch == "A" { return { kind: "up", ch: "" } }
+                        if next.ch == "B" { return { kind: "down", ch: "" } }
+                        break
+                    }
+                }
+            }
+            return { kind: "ignore", ch: "" }
+        }
+        return { kind: "char", ch: k.ch }
+    }
+    if k.code == "1" { return { kind: "eof", ch: "" } }
+    return { kind: "timeout", ch: "" }
+}
+
+fn pollLine(root: string, partial: string) {
+    const file = root + "/.tty_line-" + String(processId())
+    const script = "IFS= read -r -t 0.12 line; rc=$?; printf '%d:%s' \"$rc\" \"$line\" > \"$1\""
+    const _, e = runProcess("/bin/bash", ["-c", script, "line", file])
+    if e != null { return { kind: "timeout", line: "", partial } }
+    const raw, re = readText(file, 16384)
+    if re != null { return { kind: "timeout", line: "", partial } }
+    const colon = raw.indexOf(":")
+    if colon < 0 { return { kind: "timeout", line: "", partial } }
+    const codeStr = raw.slice(0, colon)
+    const line = raw.slice(colon + 1, raw.length)
+    if codeStr == "0" { return { kind: "line", line: partial + line, partial: "" } }
+    if codeStr == "1" {
+        if partial != "" || line != "" { return { kind: "line", line: partial + line, partial: "" } }
+        return { kind: "eof", line: "", partial: "" }
+    }
+    return { kind: "timeout", line: "", partial: partial + line }
+}
+
+fn bgLauncher() {
+    return "set -f; umask 077; out=$1 donef=$2 pidf=$3 dir=$4 pid=$5 names=$6 tsec=$7; shift 7\n" +
+    "for n in $names; do v=$(/usr/bin/tr '\\000' '\\n' <\"/proc/$pid/environ\" | /usr/bin/sed -n \"/^$n=/{s///p;q}\"); [ -z \"$v\" ] || export \"$n=$v\"; done\n" +
+    "export LANG=C.UTF-8\n" +
+    "(\n" +
+    "  cd \"$dir\" || { printf '125' >\"$donef\"; exit 125; }\n" +
+    "  /usr/bin/timeout --kill-after=10s \"${tsec}s\" \"$@\" </dev/null >\"$out\" 2>\"$out.err\"\n" +
+    "  rc=$?\n" +
+    "  printf '%d' \"$rc\" >\"$donef.tmp\" && /bin/mv \"$donef.tmp\" \"$donef\"\n" +
+    ") </dev/null >/dev/null 2>&1 &\n" +
+    "printf '%d' \"$!\" >\"$pidf\"\n"
+}
+
+fn saveJobMeta(root: string, job) {
+    const _, dirError = makeDir(root + "/runs")
+    if dirError != null && dirError != "AlreadyExists" { throw dirError }
+    const prefix = (JSON.has(job, "kind") && job.kind == "intake") ? "intake-job-" : ((JSON.has(job, "kind") && job.kind == "chat") ? "chat-job-" : "job-")
+    const metaPath = root + "/runs/" + prefix + job.id + "-" + job.token + ".json"
+    const _, _ = runProcess("/bin/rm", ["-f", metaPath])
+    const _, err = writeTextNew(metaPath, JSON.stringify(job))
+    if err != null { throw err }
+}
+
+fn absRoot(root: string, cwd: string): string {
+    if root.length > 0 && root[0] == "/" { return root }
+    return cwd + "/" + root
+}
+
+fn spawnBg(root: string, db, job) {
+    const _, dirError = makeDir(root + "/runs")
+    if dirError != null && dirError != "AlreadyExists" { throw dirError }
+    const grants: string[] = JSON.has(job, "grants") ? job.grants : []
+    const args = argumentsForTask(job.provider, job.model, job.message, JSON.has(job, "agent") ? job.agent : "", grants)
+    let names = "HOME PATH"
+    if db.config.env != "" { names += " " + replaceAll(db.config.env, ",", " ") }
+    const baseRoot = absRoot(root, db.cwd)
+    const outPath = baseRoot + "/" + job.artifact
+    const donePath = baseRoot + "/" + job.doneFile
+    const pidPath = baseRoot + "/" + job.pidFile
+    const argv: string[] = ["-c", bgLauncher(), "robomates", outPath, donePath, pidPath, job.dir, String(processId()), names, String(db.config.timeout)]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/bin/sh", argv)
+    if err != null { throw err }
+    if status != 0 { throw "后台启动失败，exit " + String(status) }
+    saveJobMeta(root, job)
+}
+
+fn startTaskBg(root: string, db, id: string, jobs: string[]): string {
+    const t = getTask(db, id)
+    const a = db.agents[t.agent]
+    if a.provider == "skill" || a.provider == "offline" {
+        const res = commit(root, { kind: "run", id })
+        const rt = getTask(res, id)
+        const began = monotonicNanos()
+        let note = ""
+        let bytesIn = 0
+        let bytesOut = 0
+        let empty = false
+        let status = 0
+        try {
+            if a.provider == "skill" {
+                let content = rt.text
+                for i in 0..rt.attachments.length { content += "\n" + JSON.parse(rt.attachments[i]).text }
+                bytesIn = utf8Length(content)
+                note = skillResult(root, a.model, content)
+                bytesOut = utf8Length(note)
+                empty = blank(note)
+            } else {
+                note = "离线任务单，未调用模型：" + workerPrompt(db, a, rt, 200000)
+            }
+        } catch (err) {
+            status = 1
+            note = String(err)
+        }
+        commit(root, {
+            kind: "finish",
+            id,
+            token: rt.version,
+            success: status == 0,
+            note,
+            empty,
+            verdict: "",
+            run: { provider: a.provider, model: a.model, exit: status, ms: String(quotient(monotonicNanos() - began, 1000000)), artifact: "", bytesIn, bytesOut, fallbackUsed: false, primary: JSON.parse("{}") }
+        })
+        return "已完成 #" + id + " [" + a.provider + "]"
+    }
+    const message = workerPrompt(db, a, t, db.config.context)
+    const dir = workdir(db, t)
+    const res = commit(root, { kind: "run", id })
+    const rt = getTask(res, id)
+    const base = "runs/" + id + "-" + rt.version
+    const job = {
+        id,
+        token: rt.version,
+        agent: t.agent,
+        provider: a.provider,
+        model: a.model,
+        grants: JSON.has(rt, "grants") ? rt.grants : [],
+        message,
+        dir,
+        attempt: 0,
+        artifact: base + ".txt",
+        doneFile: base + ".done",
+        pidFile: base + ".pid",
+        began: monotonicNanos(),
+        bytesIn: utf8Length(message),
+        bytesOut: 0,
+        fallbackUsed: false,
+        primary: JSON.parse("{}")
+    }
+    try {
+        spawnBg(root, res, job)
+    } catch (err) {
+        commit(root, {
+            kind: "finish",
+            id,
+            token: rt.version,
+            success: false,
+            note: "后台启动失败：" + String(err),
+            empty: true,
+            verdict: "",
+            run: { provider: a.provider, model: a.model, exit: 1, ms: "0", artifact: "", bytesIn: job.bytesIn, bytesOut: 0, fallbackUsed: false, primary: JSON.parse("{}") }
+        })
+        throw err
+    }
+    jobs.push(JSON.stringify(job))
+    return "已后台启动 #" + id + " [" + t.agent + " · " + a.provider + "]"
+}
+
+fn startIntakeBg(root: string, db, id: string, jobs: string[]): string {
+    const t = getTask(db, id)
+    const a = intakeAgent(db)
+    const tok = token(db, t)
+    const base = "runs/intake-" + id + "-" + t.version + (db.focusVersion == "" ? "" : "-f" + db.focusVersion)
+    const job = {
+        kind: "intake",
+        id,
+        token: t.version,
+        intakeToken: tok,
+        focusVersion: db.focusVersion,
+        agent: "intake",
+        provider: a.provider,
+        model: a.model,
+        message: prompt(db, t),
+        dir: db.cwd,
+        artifact: base + ".txt",
+        doneFile: base + ".done",
+        pidFile: base + ".pid"
+    }
+    spawnBg(root, db, job)
+    jobs.push(JSON.stringify(job))
+    return "正在后台分析需求 #" + id + " [intake · " + a.provider + "]"
+}
+
+fn parseInt(s: string): i32 {
+    if s == "" { return 1 }
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return 1 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+fn pidAlive(root: string, pidFile: string): bool {
+    const raw, err = readText(root + "/" + pidFile, 64)
+    if err != null { return false }
+    const pid = split(raw, "\n")[0]
+    if pid == "" { return false }
+    const s, e = runProcess("/usr/bin/kill", ["-0", pid])
+    if e != null { return false }
+    return s == 0
+}
+
+fn recoverJobs(root: string, jobs: string[]): string {
+    const db = snapshot(root)
+    refresh(db)
+    let recovered = 0
+    let failed = 0
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "proposed" && t.pending {
+            const intakeMeta = root + "/runs/intake-job-" + t.id + "-" + t.version + ".json"
+            const raw, err = readText(intakeMeta, 1048576)
+            if err == null {
+                const job = JSON.parse(raw)
+                const _, doneErr = readText(root + "/" + job.doneFile, 64)
+                if doneErr == null || pidAlive(root, job.pidFile) {
+                    jobs.push(raw)
+                    recovered += 1
+                }
+            }
+            continue
+        }
+        if t.state != "running" { continue }
+        const metaPath = root + "/runs/job-" + t.id + "-" + t.version + ".json"
+        const raw, err = readText(metaPath, 1048576)
+        if err != null { continue }
+        const job = JSON.parse(raw)
+        const _, doneErr = readText(root + "/" + job.doneFile, 64)
+        if doneErr == null || pidAlive(root, job.pidFile) {
+            jobs.push(raw)
+            recovered += 1
+            continue
+        }
+        commit(root, {
+            kind: "finish",
+            id: t.id,
+            token: t.version,
+            success: false,
+            note: "后台进程已退出（重启恢复标记为失败，可用 /retry #" + t.id + " 重试）",
+            empty: true,
+            verdict: "",
+            run: { provider: db.agents[t.agent].provider, model: db.agents[t.agent].model, exit: 1, ms: "0", artifact: "", bytesIn: 0, bytesOut: 0, fallbackUsed: false, primary: JSON.parse("{}") }
+        })
+        failed += 1
+    }
+    if recovered > 0 || failed > 0 {
+        return "启动恢复：接管 " + String(recovered) + " 个后台任务，清理 " + String(failed) + " 个失效任务"
+    }
+    return ""
+}
+
+fn pollJobs(root: string, jobs: string[]) {
+    let notice = ""
+    const remaining: string[] = []
+    for i in 0..jobs.length {
+        const job = JSON.parse(jobs[i])
+        const doneRaw, err = readText(root + "/" + job.doneFile, 64)
+        if err != null {
+            remaining.push(jobs[i])
+            continue
+        }
+        const status = parseInt(split(doneRaw, "\n")[0])
+        const full, readErr = readText(root + "/" + job.artifact, 16777216)
+        const raw = readErr == null ? full : ""
+        job.bytesOut += utf8Length(raw)
+        const empty = blank(raw)
+        const db = snapshot(root)
+        refresh(db)
+        if JSON.has(job, "kind") && job.kind == "chat" {
+            if status != 0 || empty {
+                notice = "[日常会话] 调用 " + job.provider + " 无返回 (exit " + String(status) + ")"
+            } else {
+                const taskDesc = extractTaskLine(raw)
+                const replyBody = stripTaskLine(raw)
+                appendChatHistory(root, "assistant", replyBody)
+                if taskDesc != "" {
+                    const added = commit(root, { kind: "add", text: taskDesc, raw: JSON.has(job, "userText") ? job.userText : taskDesc, topic: "" })
+                    const newId = added.ids[added.ids.length - 1]
+                    notice = "[会话 → 已启动任务 #" + newId + "]\n" + excerpt(replyBody, 2400)
+                } else {
+                    notice = "[日常会话 · " + job.provider + "]\n" + excerpt(replyBody, 3000)
+                }
+            }
+            continue
+        }
+        if JSON.has(job, "kind") && job.kind == "intake" {
+            const outcome = completeIntake(root, job.id, job.intakeToken, job.focusVersion, status, raw)
+            if outcome == "ok" { notice = "✓ 已完成需求分析 #" + job.id }
+            else if outcome == "fallback" { notice = "⚠ 需求分析失败 #" + job.id + "，已转为待确认" }
+            continue
+        }
+        const t = getTask(db, job.id)
+        if t.state != "running" || t.version != job.token { continue }
+        if job.attempt == 0 && (status != 0 || empty) && db.config.autofallback == "on" && db.config.fallback != "" {
+            job.primary = { provider: job.provider, model: job.model, exit: status, empty, artifact: job.artifact }
+            const f = fallbackTarget(db.config.fallback)
+            job.provider = f.provider
+            job.model = f.model
+            job.fallbackUsed = true
+            job.attempt = 1
+            const base = "runs/" + job.id + "-" + job.token
+            job.artifact = base + "-fallback.txt"
+            job.doneFile = base + "-fallback.done"
+            job.bytesIn += utf8Length(job.message)
+            spawnBg(root, db, job)
+            notice = "#" + job.id + " 主端无返回，已切换备用端 " + f.provider
+            remaining.push(JSON.stringify(job))
+            continue
+        }
+        let note = empty ? "" : excerpt(raw, 4000)
+        let verdict = ""
+        let runStatus = ""
+        let permRequest = null
+        if status == 0 && !empty {
+            if reviewing(t) { verdict = verdictOf(raw) }
+            runStatus = statusOf(raw)
+            if runStatus == "need_permission" { permRequest = permissionOf(raw) }
+        }
+        let finalStatus = status
+        if finalStatus != 0 || empty {
+            const errText, errRead = readText(root + "/" + job.artifact + ".err", 4096)
+            if errRead == null {
+                if !blank(errText) {
+                    note = (note == "" ? "" : note + "\n") + "stderr: " + excerpt(errText, 800)
+                }
+            }
+        }
+        if finalStatus == 124 { note = "超过 " + String(db.config.timeout) + " 秒，已停止。" + note }
+        else if finalStatus != 0 { note = "CLI exit " + String(finalStatus) + "。" + note }
+        else if empty { note = note == "" ? "CLI exit 0，没有返回内容" : "CLI exit 0，没有返回正文。" + note }
+        if JSON.stringify(note).length > 230000 {
+            note = "结果超过单条事件上限，请拆分任务"
+            finalStatus = 1
+        }
+        commit(root, {
+            kind: "finish",
+            id: job.id,
+            token: job.token,
+            success: finalStatus == 0,
+            note,
+            empty,
+            verdict,
+            runStatus,
+            permRequest,
+            run: {
+                provider: job.provider,
+                model: job.model,
+                exit: finalStatus,
+                ms: String(quotient(monotonicNanos() - job.began, 1000000)),
+                artifact: job.artifact,
+                bytesIn: job.bytesIn,
+                bytesOut: job.bytesOut,
+                fallbackUsed: job.fallbackUsed,
+                primary: job.primary
+            }
+        })
+        if finalStatus == 0 && !empty && runStatus == "done" { notice = "✓ #" + job.id + " [" + job.agent + "] 已完成" }
+        else if finalStatus == 0 && !empty && runStatus == "need_permission" { notice = "🔐 #" + job.id + " [" + job.agent + "] 请求授权（/allow #" + job.id + " 或 /deny #" + job.id + "）" }
+        else if finalStatus == 0 && !empty && (runStatus == "blocked" || runStatus == "need_input") { notice = "? #" + job.id + " [" + job.agent + "] 等待确认 (" + runStatus + ")" }
+        else if finalStatus == 0 && !empty { notice = "● #" + job.id + " [" + job.agent + "] 待核对（未声明 STATUS: DONE）" }
+        else if empty { notice = "? #" + job.id + " [" + job.agent + "] 无返回，需核对" }
+        else { notice = "✗ #" + job.id + " [" + job.agent + "] 失败 (exit " + String(finalStatus) + ")" }
+    }
+    return { notice, jobs: remaining }
+}
+
+fn attentionPrompt(db) {
+    if db.focus != "" && db.tasks[db.focus] != null && db.tasks[db.focus].state == "waiting" {
+        const ft = db.tasks[db.focus]
+        return { color: "33", id: ft.id, kind: "waiting", title: "需要回答 [#" + ft.id + " · " + ft.agent + "]", body: ft.question, hint: "直接输入回答并回车（或 /say #" + ft.id + " <内容>），不影响后台任务" }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "waiting" {
+            return { color: "33", id: t.id, kind: "waiting", title: "需要回答 [#" + t.id + " · " + t.agent + "]", body: t.question, hint: "直接输入回答并回车（或 /say #" + t.id + " <内容>），不影响后台任务" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "reported" && rejected(t) {
+            return { color: "31", id: t.id, kind: "rejected", title: "审核未通过 [#" + t.id + " · " + t.agent + "]", body: excerpt(t.text, 60), hint: "输入 /ok #" + t.id + " 例外放行 / /no #" + t.id + " <原因> 退回返工" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "reported" {
+            return { color: "35", id: t.id, kind: "reported", title: "待验收 [#" + t.id + " · " + t.agent + "]", body: excerpt(t.text, 60), hint: "输入 /ok #" + t.id + " 验收通过 / /no #" + t.id + " <原因> 退回" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "proposed" && (t.agent == "release" || t.question != "") {
+            return { color: "34", id: t.id, kind: "proposed", title: "待批准 [#" + t.id + " · " + t.agent + "]", body: excerpt(t.text, 60), hint: "输入 /ok #" + t.id + " 批准执行 / /no #" + t.id + " <原因> 取消" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "unverified" || t.state == "failed" {
+            const label = t.state == "failed" ? "执行失败" : "无返回需核对"
+            return { color: "31", id: t.id, kind: t.state, title: label + " [#" + t.id + " · " + t.agent + "]", body: excerpt(t.text, 60), hint: "输入 /retry #" + t.id + " 重试 / /cancel #" + t.id + " <原因> 取消" }
+        }
+    }
+    return null
+}
+
+fn runningCount(db): i32 {
+    let n = 0
+    for i in 0..db.ids.length {
+        if db.tasks[db.ids[i]].state == "running" { n += 1 }
+    }
+    return n
+}
+
+fn repeatStr(ch: string, n: i32): string {
+    let s = ""
+    for i in 0..n { s += ch }
+    return s
+}
+
+fn charCols(ch: string): i32 {
+    return utf8Length(ch) > 1 ? 2 : 1
+}
+
+fn wrapCols(s: string, maxCols: i32): string[] {
+    const out: string[] = []
+    if s == "" { out.push(""); return out }
+    const cap = maxCols > 8 ? maxCols : 8
+    let cur = ""
+    let w = 0
+    for i in 0..s.length {
+        const ch = s[i]
+        const cw = charCols(ch)
+        if w + cw > cap && cur != "" {
+            out.push(cur)
+            cur = ch
+            w = cw
+        } else {
+            cur += ch
+            w += cw
+        }
+    }
+    if cur != "" { out.push(cur) }
+    return out
+}
+
+fn renderScreen(root: string, db, title: string, inputBuf: string, notice: string, tick: i32, tty: bool, candIdx: i32, sz) {
+    if !tty { return }
+    const spinner = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[tick % 10]
+    const tree = renderTreeColored(db, title)
+    const treeLines = split(tree, "\n")
+    const attn = attentionPrompt(db)
+    const cands = candidatesFor(db, inputBuf, db.cwd)
+    const candRows = cands.length > 0 ? cands.length + 1 : 0
+    const bottomRows = (attn != null ? 5 : 3) + candRows
+    const bodyBudget = sz.rows - bottomRows - 1
+    const cols = sz.cols > 12 ? sz.cols : 40
+    const rule = repeatStr("─", cols > 4 ? cols - 2 : 20)
+    let out = fromCode(27) + "[H" + fromCode(27) + "[2J"
+    let printed = 0
+    const rc = runningCount(db)
+    const rawStatus = rc > 0
+        ? spinner + " 后台运行中: " + String(rc) + " 个任务"
+        : "● 空闲中 · ? 帮助 · /task /chat @文件 :角色 !配置"
+    const statusLine = rc > 0
+        ? ansi("36;1") + excerpt(rawStatus, cols - 2) + ansi("0")
+        : ansi("32") + "● 空闲中" + ansi("0") + ansi("90") + excerpt(" · ? 帮助 · /task /chat @文件 :角色 !配置", cols - 10) + ansi("0")
+    const wrappedNotice: string[] = []
+    if notice != "" {
+        const nLines = split(notice, "\n")
+        for i in 0..nLines.length {
+            const parts = wrapCols(nLines[i], cols - 2)
+            for j in 0..parts.length { wrappedNotice.push(parts[j]) }
+        }
+    }
+    const noticeNeed = wrappedNotice.length > 0 ? wrappedNotice.length + 1 : 0
+    const halfBudget = quotient(bodyBudget, 2)
+    const maxTree = noticeNeed == 0 ? bodyBudget - 1 : (bodyBudget - noticeNeed > 4 ? bodyBudget - noticeNeed : (halfBudget > 4 ? halfBudget : 4))
+    for i in 0..treeLines.length {
+        if printed >= maxTree { break }
+        if treeLines[i] == "" && i + 1 == treeLines.length { continue }
+        out += treeLines[i] + "\n"
+        printed += 1
+    }
+    if wrappedNotice.length > 0 {
+        out += "\n"
+        printed += 1
+        const avail = bodyBudget - printed
+        const startIdx = wrappedNotice.length > avail && avail > 0 ? wrappedNotice.length - avail : 0
+        for i in startIdx..wrappedNotice.length {
+            if printed >= bodyBudget { break }
+            out += ansi("37") + wrappedNotice[i] + ansi("0") + "\n"
+            printed += 1
+        }
+    }
+    const padTo = sz.rows - bottomRows
+    while printed < padTo {
+        out += "\n"
+        printed += 1
+    }
+    if cands.length > 0 {
+        out += ansi("36") + excerpt("┌─ 候选补全（Tab 补全 / ↑↓ 选择）" + rule, cols - 1) + ansi("0") + "\n"
+        for i in 0..cands.length {
+            const sep = cands[i].indexOf("|")
+            const key = sep < 0 ? cands[i] : cands[i].slice(0, sep)
+            const desc = sep < 0 ? "" : cands[i].slice(sep + 1, cands[i].length)
+            const mark = (i == candIdx % cands.length) ? ansi("1;36") + "▸ " + key + ansi("0") : "  " + key
+            out += mark + "   " + ansi("90") + excerpt(desc, cols - key.length - 8) + ansi("0") + "\n"
+        }
+    }
+    if attn != null {
+        const c = attn.color
+        out += ansi(c + ";1") + excerpt("┌─ " + attn.title + " " + rule, cols - 1) + ansi("0") + "\n"
+        out += ansi(c) + "│ " + excerpt(attn.body, cols - 4) + ansi("0") + "\n"
+        out += ansi(c) + "└─ " + excerpt(attn.hint, cols - 4) + ansi("0") + "\n"
+    } else {
+        out += ansi("90") + rule + ansi("0") + "\n"
+        out += statusLine + "\n"
+    }
+    const promptPrefix = (attn != null && attn.kind == "waiting")
+        ? ansi("33;1") + "🥕 [回答 #" + attn.id + "] > " + ansi("0")
+        : ansi("32;1") + "🥕 > " + ansi("0")
+    out += promptPrefix + inputBuf
+    const _, _ = runProcess("/bin/sh", ["-c", "printf '%s' \"$1\"", "draw", out])
+}
+
+fn formatResult(root: string, db, id: string): string {
+    let targetId = id
+    if targetId == "" {
+        let i = db.ids.length - 1
+        while i >= 0 {
+            const c = getTask(db, db.ids[i])
+            if c.run != null || c.result != "" { targetId = c.id; break }
+            i -= 1
+        }
+    }
+    if targetId == "" { return "暂无执行结果。" }
+    const t = getTask(db, targetId)
+    let out = "── #" + t.id + " [" + t.state + "] " + t.agent + " ──\n"
+    if t.run != null && t.run.artifact != "" { out += "输出：" + root + "/" + t.run.artifact + "\n" }
+    out += t.result != "" ? excerpt(t.result, 2400) : "（暂无输出内容）"
+    return out
+}
+
+fn loadChatHistory(root: string): string[] {
+    const empty: string[] = []
+    const raw, err = readText(root + "/chat.json", 65536)
+    if err != null { return empty }
+    if blank(raw) { return empty }
+    try {
+        const arr = JSON.parse(raw)
+        const out: string[] = []
+        for i in 0..arr.length { out.push(JSON.stringify(arr[i])) }
+        return out
+    } catch (_) { return empty }
+}
+
+fn appendChatHistory(root: string, role: string, text: string) {
+    const hist = loadChatHistory(root)
+    hist.push(JSON.stringify({ role, text: excerpt(text, 2000) }))
+    const start = hist.length > 12 ? hist.length - 12 : 0
+    let json = "["
+    for i in start..hist.length {
+        if i > start { json += "," }
+        json += hist[i]
+    }
+    json += "]"
+    const p = root + "/chat.json"
+    const _, _ = runProcess("/bin/rm", ["-f", p])
+    const _, _ = writeTextNew(p, json)
+}
+
+fn extractTaskLine(raw: string): string {
+    const lines = split(raw, "\n")
+    let i = lines.length - 1
+    while i >= 0 {
+        const ln = lines[i]
+        i -= 1
+        if blank(ln) { continue }
+        if ln.indexOf("TASK:") == 0 { return ln.slice(5, ln.length) }
+        if ln.indexOf("TASK：") == 0 { return ln.slice(5, ln.length) }
+        return ""
+    }
+    return ""
+}
+
+fn stripTaskLine(raw: string): string {
+    const lines = split(raw, "\n")
+    let end = lines.length
+    while end > 0 && blank(lines[end - 1]) { end -= 1 }
+    if end > 0 && (lines[end - 1].indexOf("TASK:") == 0 || lines[end - 1].indexOf("TASK：") == 0) {
+        end -= 1
+    }
+    let out = ""
+    for i in 0..end {
+        if i > 0 { out += "\n" }
+        out += lines[i]
+    }
+    return out
+}
+
+fn runChat(root: string, db, parsed, jobs: string[], allowTask: bool): string {
+    const a = intakeAgent(db)
+    if a.provider == "offline" {
+        return "[日常会话 · 离线] 收到：" + parsed.text + "（输入 /setup 绑定模型后即可实时对话）"
+    }
+    const hist = loadChatHistory(root)
+    let histBlock = ""
+    if hist.length > 0 {
+        histBlock = "\n最近对话记录：\n"
+        for i in 0..hist.length {
+            const h = JSON.parse(hist[i])
+            histBlock += (h.role == "user" ? "用户：" : "助手：") + h.text + "\n"
+        }
+    }
+    let taskCtx = ""
+    let tCount = 0
+    let ti = db.ids.length - 1
+    while ti >= 0 && tCount < 5 {
+        const tt = db.tasks[db.ids[ti]]
+        ti -= 1
+        if tt.state == "split" || tt.state == "merged" { continue }
+        taskCtx += "- #" + tt.id + " [" + tt.state + " · " + tt.agent + "] " + excerpt(tt.summary != "" ? tt.summary : tt.text, 50) + "\n"
+        tCount += 1
+    }
+    const taskRule = allowTask
+        ? "如果用户只是闲聊、询问或讨论，直接简明回答，不要输出 TASK:。如果用户明确要求执行某项工作（或通过编号/短语确认执行上轮提到的方案），请简明确认并在全文最后单独一行输出 `TASK: <完整清晰的任务目标>` 以立即启动多角色工作流。"
+        : "这是纯对话模式（不创建任务），请简明直接回答。"
+    let promptText = "你是工作区总管兼对话助手（可读取工作区文件回答）。" + taskRule + histBlock +
+        (taskCtx == "" ? "" : "\n当前工作区最近任务：\n" + taskCtx) +
+        "\n用户最新输入：\n" + parsed.text
+    if parsed.files.length > 0 {
+        const atts = loadAtAttachments(db.cwd, parsed.files)
+        for i in 0..atts.length { promptText += "\n\n" + JSON.parse(atts[i]).text }
+    }
+    appendChatHistory(root, "user", parsed.text)
+    const cid = String(processId()) + "-" + String(monotonicNanos())
+    const base = "runs/chat-" + cid
+    const job = {
+        kind: "chat",
+        id: cid,
+        token: "0",
+        agent: "chat",
+        userText: parsed.text,
+        provider: a.provider,
+        model: a.model,
+        message: promptText,
+        dir: db.cwd,
+        attempt: 0,
+        artifact: base + ".txt",
+        doneFile: base + ".done",
+        pidFile: base + ".pid",
+        began: monotonicNanos(),
+        bytesIn: utf8Length(promptText),
+        bytesOut: 0,
+        fallbackUsed: false,
+        primary: JSON.parse("{}")
+    }
+    spawnBg(root, db, job)
+    jobs.push(JSON.stringify(job))
+    return "[日常会话 · " + a.provider + "] 正在思考中..."
+}
+
+fn roleBusy(db, role: string): bool {
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.agent == role && (t.state == "approved" || t.state == "running") { return true }
+    }
+    return false
+}
+
+fn handleCommand(root: string, line: string, jobs: string[]): string {
+    const db = snapshot(root)
+    refresh(db)
+    const parsed = parseInput(db, line)
+    if parsed.kind == "noop" || parsed.kind == "status" { return "" }
+    if parsed.kind == "help" { return helpText() }
+    if parsed.kind == "config_show" { return "当前配置：" + JSON.stringify(db.config) }
+    if parsed.kind == "config_set" {
+        commit(root, { kind: "config", id: parsed.key, text: parsed.value })
+        return "已更新配置 !" + parsed.key + " = " + parsed.value
+    }
+    if parsed.kind == "res" { return formatResult(root, db, parsed.id) }
+    if parsed.kind == "setup" {
+        const avail = detectProviders()
+        if avail.length == 0 { return "未检测到可用的执行端（claude / agy / codex / pi）。" }
+        let count = 0
+        for i in 0..db.names.length {
+            const role = db.names[i]
+            if db.agents[role].temporary || roleBusy(db, role) { continue }
+            const rec = recommendTarget(role, avail)
+            commit(root, { kind: "bind", id: role, provider: rec.provider, model: rec.model })
+            count += 1
+        }
+        const intakeRec = recommendTarget("intake", avail)
+        commit(root, { kind: "bind", id: "intake", provider: intakeRec.provider, model: intakeRec.model })
+        return "已完成推荐绑定（" + String(count) + " 个角色）"
+    }
+    if parsed.kind == "use" {
+        const mdl = parsed.model != "" ? parsed.model : (parsed.provider == "claude" ? "opus" : "")
+        let count = 0
+        for i in 0..db.names.length {
+            const role = db.names[i]
+            if db.agents[role].temporary || roleBusy(db, role) { continue }
+            commit(root, { kind: "bind", id: role, provider: parsed.provider, model: mdl })
+            count += 1
+        }
+        commit(root, { kind: "bind", id: "intake", provider: parsed.provider, model: mdl })
+        return "已将 " + String(count) + " 个角色绑定到 " + parsed.provider + (mdl == "" ? "" : ":" + mdl)
+    }
+    if parsed.kind == "ok" {
+        const picked = resolveOk(db, parsed.id)
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "approve" { ev.agent = "" } else { ev.note = parsed.note }
+        commit(root, ev)
+        return "✓ 已确认 #" + picked.id
+    }
+    if parsed.kind == "no" {
+        const picked = resolveNo(db, parsed.id)
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "rework" { ev.target = "" }
+        else if picked.kind == "reopen" { ev.token = getTask(db, picked.id).version; ev.note = parsed.note }
+        else { ev.note = parsed.note }
+        commit(root, ev)
+        return "✗ 已退回/取消 #" + picked.id
+    }
+    if parsed.kind == "say" {
+        const wid = resolveSay(db, parsed.id)
+        commit(root, { kind: "answer", id: wid, text: parsed.text })
+        return "已回答 #" + wid
+    }
+    if parsed.kind == "retry" {
+        const t = getTask(db, parsed.id)
+        if t.state == "running" { throw "任务 #" + t.id + " 正在运行中，请先等待结束（可先 /hold #" + t.id + "）" }
+        commit(root, { kind: "reopen", id: t.id, token: t.version, note: parsed.note })
+        return "已重开 #" + t.id + "，等待重新调度"
+    }
+    if parsed.kind == "cancel" {
+        commit(root, { kind: "cancel", id: parsed.id, note: parsed.note })
+        return "已取消 #" + parsed.id
+    }
+    if parsed.kind == "verify" {
+        const cmd = JSON.has(db.config, "verify") ? db.config.verify : ""
+        if cmd == "" { throw "未配置核验命令，请先用 !verify <命令> 设置" }
+        let tid = parsed.id
+        if tid == "" {
+            const cands: string[] = []
+            for i in 0..db.ids.length {
+                const t = db.tasks[db.ids[i]]
+                if t.state == "reported" && (t.agent == "test" || t.agent == "review") { cands.push(t.id) }
+            }
+            if cands.length == 0 { throw "当前没有待实测核验的 test/review 任务" }
+            if cands.length > 1 { throw "有多个待核验任务，请指定编号：/verify #<ID>" }
+            tid = cands[0]
+        }
+        const t = getTask(db, tid)
+        const rel = "runs/verify-" + tid + "-" + t.version + ".txt"
+        const outFile = root + "/" + rel
+        const _, _ = makeDir(root + "/runs")
+        const _, _ = runProcess("/bin/rm", ["-f", outFile])
+        const status = invokeDir(db, ["/bin/sh", "-c", cmd], outFile, db.cwd)
+        const body, readErr = readText(outFile, 65536)
+        commit(root, { kind: "verify", id: tid, token: t.version, command: cmd, exit: status, note: excerpt(readErr == null ? body : "", 2000), artifact: rel })
+        return status == 0 ? "✓ 实测核验通过 #" + tid : "✗ 实测核验失败 #" + tid + " (exit " + String(status) + ")"
+    }
+    if parsed.kind == "chat" { return runChat(root, db, parsed, jobs, false) }
+    if parsed.kind == "hold" {
+        commit(root, { kind: "hold", id: parsed.id, note: parsed.note })
+        if parsed.id == "all" { return "‖ 已暂停全局自动调度（已启动进程会继续到结束）" }
+        const ht = getTask(db, parsed.id)
+        if ht.state == "running" {
+            return "‖ 已暂停 #" + parsed.id + "（进程未终止，会继续到结束；结果保留但不自动验收或触发下游）"
+        }
+        return "‖ 已暂停 #" + parsed.id
+    }
+    if parsed.kind == "resume" {
+        commit(root, { kind: "resume", id: parsed.id })
+        return parsed.id == "all" ? "▶ 已恢复全局自动调度" : "▶ 已恢复 #" + parsed.id
+    }
+    if parsed.kind == "must" {
+        const after = commit(root, { kind: "constrain", scope: parsed.scope, rule: parsed.rule, status: "confirmed", source: "", quote: "" })
+        const last = JSON.parse(after.constraints[after.constraints.length - 1])
+        return "✓ 已登记约束 " + last.id + " (" + last.scope + "): " + last.rule
+    }
+    if parsed.kind == "constraints" {
+        if !JSON.has(db, "constraints") || db.constraints.length == 0 { return "当前暂无约束。" }
+        let out = "── 约束台账 ──\n"
+        for i in 0..db.constraints.length {
+            const c = JSON.parse(db.constraints[i])
+            out += "[" + c.id + "] (" + c.status + " · " + c.scope + ") " + c.rule + "\n"
+        }
+        return out
+    }
+    if parsed.kind == "patterns" {
+        if !JSON.has(db, "patterns") { return "当前暂无错误模式记录。" }
+        const keys = JSON.keys(db.patterns)
+        if keys.length == 0 { return "当前暂无错误模式记录。" }
+        let out = "── 反复错误统计 ──\n"
+        for i in 0..keys.length {
+            const p = db.patterns[keys[i]]
+            const tip = p.count >= 2 ? "  [建议：用 /must 添加约束或检查配置]" : ""
+            let ids = ""
+            for j in 0..p.tasks.length {
+                if j > 0 { ids += ", #" }
+                ids += p.tasks[j]
+            }
+            out += keys[i] + " × " + String(p.count) + " (任务 #" + ids + ")" + tip + "\n"
+        }
+        return out
+    }
+    if parsed.kind == "swap" {
+        const sw = swapTargets(db, parsed.a, parsed.b)
+        commit(root, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
+        commit(root, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel })
+        const lblA = sw.aProvider + (sw.aModel == "" ? "" : ":" + sw.aModel)
+        const lblB = sw.bProvider + (sw.bModel == "" ? "" : ":" + sw.bModel)
+        return "⇄ 已互换角色绑定：" + sw.a + " → " + lblA + " | " + sw.b + " → " + lblB
+    }
+    if parsed.kind == "allow" {
+        const wid = resolveSay(db, parsed.id)
+        const wt = getTask(db, wid)
+        const req = JSON.has(wt, "permRequest") && wt.permRequest != null ? wt.permRequest : { kind: "shell", scope: parsed.scope == "" ? "workspace" : parsed.scope }
+        const grant = JSON.stringify({ kind: req.kind, scope: parsed.scope != "" ? parsed.scope : req.scope })
+        commit(root, { kind: "allow", id: wid, grant, note: req.kind + ":" + (parsed.scope != "" ? parsed.scope : req.scope) })
+        return "✓ 已授权 #" + wid + "，准备重新执行"
+    }
+    if parsed.kind == "deny" {
+        const wid = resolveSay(db, parsed.id)
+        commit(root, { kind: "deny", id: wid, note: parsed.note })
+        return "✗ 已拒绝 #" + wid + " 的权限请求"
+    }
+    if parsed.kind == "confirm" {
+        commit(root, { kind: "confirm", id: parsed.id })
+        return "✓ 已确认约束 " + parsed.id
+    }
+    if parsed.kind == "retire" {
+        commit(root, { kind: "retire", id: parsed.id, note: parsed.note })
+        return "已停用约束 " + parsed.id
+    }
+    if parsed.kind == "free" {
+        let answered = false
+        let wid = ""
+        try {
+            wid = resolveSay(db, "")
+            commit(root, { kind: "answer", id: wid, text: line })
+            answered = true
+        } catch (err) {
+            if String(err) != "当前没有待回答的问题" { throw err }
+        }
+        if answered { return "已回答 #" + wid }
+        // 纯文本会话不列入任务树/plan；仅当显式带 :角色 或 #任务 时按任务创建。
+        if parsed.roles.length == 0 && parsed.tasks.length == 0 {
+            return runChat(root, db, parsed, jobs, true)
+        }
+    }
+    // 创建任务（先校验 #引用与 @文件，再写入事件，避免半成品任务）。
+    for i in 0..parsed.tasks.length {
+        if db.tasks[parsed.tasks[i]] == null { throw "引用任务不存在：#" + parsed.tasks[i] }
+    }
+    const atts = parsed.files.length > 0 ? loadAtAttachments(db.cwd, parsed.files) : []
+    const after = commit(root, { kind: "add", text: parsed.text, raw: line, topic: "", attachments: atts })
+    const newId = after.ids[after.ids.length - 1]
+    for i in 0..parsed.tasks.length {
+        if parsed.tasks[i] != newId { commit(root, { kind: "after", id: newId, source: parsed.tasks[i] }) }
+    }
+    if parsed.roles.length > 0 {
+        const nt = getTask(after, newId)
+        if nt.state == "proposed" {
+            commit(root, { kind: "approve", id: newId, agent: parsed.roles[0] })
+            return "已添加任务 #" + newId + "（指定 :" + parsed.roles[0] + "）"
+        }
+    }
+    return "已添加任务 #" + newId
+}
+
+fn advanceAuto(root: string, jobs: string[]): string {
+    let msg = ""
+    for step in 0..16 {
+        const db = snapshot(root)
+        refresh(db)
+        const busyIds: string[] = []
+        let busyIntake = false
+        for i in 0..jobs.length {
+            const j = JSON.parse(jobs[i])
+            busyIds.push(j.id)
+            if JSON.has(j, "kind") && j.kind == "intake" { busyIntake = true }
+        }
+        const act = nextAutoBusy(db, busyIds, busyIntake)
+        if act == null {
+            const rot = JSON.has(db.config, "rotate") ? db.config.rotate : 0
+            if rot > 0 && jobs.length == 0 {
+                let doneCount = 0
+                let hasActive = false
+                for i in 0..db.ids.length {
+                    const t = db.tasks[db.ids[i]]
+                    if t.state == "done" { doneCount += 1 }
+                    if t.state == "running" || t.state == "approved" || t.rework { hasActive = true }
+                }
+                const lastRot = JSON.has(db, "lastRotateDone") ? db.lastRotateDone : 0
+                if !hasActive && doneCount > 0 && doneCount % rot == 0 && doneCount != lastRot {
+                    try {
+                        const sw = swapTargets(db, "dev", "review")
+                        commit(root, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
+                        commit(root, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel, doneCount })
+                        msg = "⇄ 已按 !rotate=" + String(rot) + " 轮换：" + sw.a + " ↔ " + sw.b
+                    } catch (_) {}
+                }
+            }
+            break
+        }
+        if act.kind == "intake" {
+            msg = startIntakeBg(root, db, act.id, jobs)
+            continue
+        }
+        if act.kind == "run" {
+            const limit = db.config.parallel > 0 ? db.config.parallel : 1
+            if runningCount(db) >= limit { break }
+            msg = startTaskBg(root, db, act.id, jobs)
+            continue
+        }
+        const ev = JSON.parse("{}")
+        ev.kind = act.kind
+        ev.id = act.id
+        if act.kind == "done" { ev.note = act.note }
+        else if act.kind == "reopen" { ev.token = getTask(db, act.id).version; ev.note = act.note }
+        else if act.kind == "rework" { ev.target = "" }
+        else if act.kind == "approve" { ev.agent = "" }
+        commit(root, ev)
+    }
+    return msg
+}
+
+export fn runTui(root: string, title: string): i32 {
+    const tty = isTty()
+    const saved = tty ? saveTty(root) : ""
+    if tty { enterRawTty() }
+    let jobs: string[] = []
+    let inputBuf = ""
+    let linePartial = ""
+    let candIdx = 0
+    let notice = ""
+    let tick = 0
+    let dirty = true
+    let quit = false
+    let cachedSz = tty ? termSize(root) : { rows: 24, cols: 80 }
+    try {
+        notice = recoverJobs(root, jobs)
+        if !tty && notice != "" { print(notice) }
+        while !quit {
+            const polled = pollJobs(root, jobs)
+            jobs = polled.jobs
+            if polled.notice != "" {
+                notice = polled.notice
+                dirty = true
+                if !tty { print(notice) }
+            }
+            try {
+                const autoMsg = advanceAuto(root, jobs)
+                if autoMsg != "" {
+                    notice = autoMsg
+                    dirty = true
+                    if !tty { print(notice) }
+                }
+            } catch (err) {
+                notice = "调度提示：" + String(err)
+                dirty = true
+                if !tty { print(notice) }
+            }
+            const db = snapshot(root)
+            refresh(db)
+            const rc = runningCount(db)
+            const busy = rc > 0 || jobs.length > 0
+            if tty && tick > 0 && tick % 10 == 0 { cachedSz = termSize(root) }
+            if dirty || (tty && busy && tick % 4 == 0) {
+                renderScreen(root, db, title, inputBuf, notice, tick, tty, candIdx, cachedSz)
+                dirty = false
+            }
+            tick += 1
+            if tty {
+                const k = pollKey(root, busy)
+                if k.kind == "quit" || k.kind == "eof" { quit = true }
+                else if k.kind == "up" {
+                    if candIdx > 0 { candIdx -= 1; dirty = true }
+                } else if k.kind == "down" {
+                    candIdx += 1
+                    dirty = true
+                } else if k.kind == "tab" {
+                    const cands = candidatesFor(db, inputBuf, db.cwd)
+                    if cands.length > 0 {
+                        const picked = cands[candIdx % cands.length]
+                        const sep = picked.indexOf("|")
+                        const ins = sep < 0 ? picked : picked.slice(0, sep)
+                        inputBuf = replaceLastToken(inputBuf, ins + " ")
+                        candIdx = 0
+                        dirty = true
+                    }
+                } else if k.kind == "backspace" {
+                    if inputBuf.length > 0 {
+                        inputBuf = inputBuf.slice(0, inputBuf.length - 1)
+                        candIdx = 0
+                        dirty = true
+                    }
+                } else if k.kind == "char" {
+                    inputBuf += k.ch
+                    candIdx = 0
+                    dirty = true
+                } else if k.kind == "enter" {
+                    const line = inputBuf
+                    inputBuf = ""
+                    candIdx = 0
+                    dirty = true
+                    try {
+                        const p = parseInput(db, line)
+                        if p.kind == "exit" { quit = true }
+                        else { notice = handleCommand(root, line, jobs) }
+                    } catch (err) {
+                        notice = "错误：" + String(err)
+                        inputBuf = line
+                    }
+                }
+            } else {
+                const l = pollLine(root, linePartial)
+                linePartial = l.partial
+                if l.kind == "eof" {
+                    if jobs.length == 0 { quit = true }
+                    else { const _, _ = runProcess("/bin/sleep", ["0.1"]) }
+                } else if l.kind == "line" {
+                    const line = l.line
+                    try {
+                        const p = parseInput(db, line)
+                        if p.kind == "exit" { quit = true }
+                        else {
+                            notice = handleCommand(root, line, jobs)
+                            if notice != "" { print(notice) }
+                        }
+                    } catch (err) {
+                        notice = "错误：" + String(err)
+                        print(notice)
+                    }
+                }
+            }
+        }
+    } catch (err) {
+        if tty { restoreTty(saved) }
+        throw err
+    }
+    if tty {
+        restoreTty(saved)
+        print("")
+    } else {
+        const finalDb = snapshot(root)
+        refresh(finalDb)
+        print(renderTree(finalDb, title))
+    }
+    return 0
+}

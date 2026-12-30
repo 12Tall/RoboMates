@@ -1,0 +1,83 @@
+import { makeDir, readDir, readText, writeTextNew } from "std.fs"
+import { split } from "std.string"
+import { fromCode } from "std.ascii"
+import { unixMillis } from "std.time"
+import { utf8Length } from "std.unicode"
+import { apply, check, emptyDb } from "./model"
+
+fn file(db): string { return db.root + "/events/" + String(db.seq) + ".json" }
+
+fn ensureDir(path: string) {
+    const _, err = makeDir(path)
+    if err != null && err != "AlreadyExists" { throw "无法创建目录 " + path + "：" + err }
+}
+
+// 中间缺号时不能继续，否则新事件会填进旧位置。
+fn hasLaterEvent(db): bool {
+    const names, err = readDir(db.root + "/events", 16777216)
+    if err == "NotFound" { return false }
+    if err != null { throw err }
+    const files = split(names, fromCode(0))
+    let count = 0
+    for i in 0..files.length {
+        const name = files[i]
+        const end = name.length - 5
+        if end < 1 || name.slice(end, name.length) != ".json" { continue }
+        let numeric = true
+        for j in 0..end {
+            if "0123456789".indexOf(name[j]) < 0 { numeric = false; break }
+        }
+        if numeric { count += 1 }
+    }
+    return count >= db.seq
+}
+
+// 返回本次新增的事件数。
+export fn refresh(db): i32 {
+    let added = 0
+    while true {
+        const raw, err = readText(file(db), 1048576)
+        if err == "NotFound" {
+            if !hasLaterEvent(db) { return added }
+            // 列目录前可能刚好有新事件写入，再读一次确认。
+            const _, retry = readText(file(db), 1048576)
+            if retry != null { throw "事件缺失，请检查 " + file(db) }
+            continue
+        }
+        if err != null { throw err }
+        const event = JSON.parse(raw)
+        if event.seq != db.seq { throw "事件序号不连续，请检查 " + file(db) }
+        apply(db, event)
+        added += 1
+    }
+    return added
+}
+
+export fn load(v2root: string, cwd: string, title: string) {
+    const db = emptyDb(v2root, cwd, title)
+    refresh(db)
+    return db
+}
+
+// 抢到序号才算写入。被别人抢先时，先重放再重新校验。
+export fn append(v2root: string, cwd: string, title: string, e) {
+    ensureDir(v2root)
+    ensureDir(v2root + "/events")
+    const db = emptyDb(v2root, cwd, title)
+    const event = JSON.parse(JSON.stringify(e))
+    while true {
+        refresh(db)
+        event.seq = db.seq
+        event.at = String(unixMillis())
+        check(db, event)
+        const data = JSON.stringify(event)
+        if utf8Length(data) > 1000000 { throw "事件超过 1 MB，无法写入" }
+        const _, err = writeTextNew(file(db), data)
+        if err == null {
+            apply(db, event)
+            return { db, event }
+        }
+        if err != "AlreadyExists" { throw err }
+    }
+    throw "无法提交"
+}

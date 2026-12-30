@@ -1,0 +1,136 @@
+// 一次性旧数据迁移（幂等、保留依赖与内置角色校验）：只读重放 v1 .robomet/ 导入 v2。
+import { refresh as v1Refresh, snapshot as v1Snapshot } from "../store"
+import { append, load } from "./log"
+
+fn builtinRole(role: string): bool {
+    const allowed: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    for i in 0..allowed.length {
+        if allowed[i] == role { return true }
+    }
+    return false
+}
+
+fn hasConstraint(db, rule: string): bool {
+    for i in 0..db.constraints.length {
+        const c = JSON.parse(db.constraints[i])
+        if c.status == "confirmed" && c.rule == rule { return true }
+    }
+    return false
+}
+
+export fn migrateV1(home: string, v2root: string, cwd: string, title: string): string {
+    const oldDb = v1Snapshot(home)
+    v1Refresh(oldDb)
+    if oldDb.seq <= 1 { return "旧目录中没有可迁移的 v1 记录。" }
+
+    let db = load(v2root, cwd, title)
+    let importedBindings = 0
+    let importedConstraints = 0
+    let importedTasks = 0
+
+    if oldDb.intake.provider != "offline" && db.bindings["intake"].provider == "offline" {
+        db = append(v2root, cwd, title, { kind: "bind", role: "intake", provider: oldDb.intake.provider, model: oldDb.intake.model }).db
+        importedBindings += 1
+    }
+    for i in 0..oldDb.names.length {
+        const role = oldDb.names[i]
+        if !builtinRole(role) { continue }
+        const a = oldDb.agents[role]
+        if a.temporary || a.provider == "offline" || a.provider == "skill" { continue }
+        const cur = db.bindings[role]
+        if cur.provider == a.provider && cur.model == a.model { continue }
+        db = append(v2root, cwd, title, { kind: "bind", role, provider: a.provider, model: a.model }).db
+        importedBindings += 1
+    }
+
+    if oldDb.config.timeout != 300 && db.config.timeout == 0 {
+        db = append(v2root, cwd, title, { kind: "config", key: "timeout", value: String(oldDb.config.timeout) }).db
+    }
+    if oldDb.config.context != 49152 && db.config.context == 49152 {
+        db = append(v2root, cwd, title, { kind: "config", key: "context", value: String(oldDb.config.context) }).db
+    }
+    if oldDb.config.parallel > 0 && db.config.parallel == 2 {
+        db = append(v2root, cwd, title, { kind: "config", key: "parallel", value: String(oldDb.config.parallel) }).db
+    }
+    if JSON.has(oldDb.config, "verify") && oldDb.config.verify != "" && db.config.verify == "" {
+        db = append(v2root, cwd, title, { kind: "config", key: "verify", value: oldDb.config.verify }).db
+    }
+    if JSON.has(oldDb.config, "env") && oldDb.config.env != "" && db.config.env == "" {
+        db = append(v2root, cwd, title, { kind: "config", key: "env", value: oldDb.config.env }).db
+    }
+
+    // 保留拓扑顺序和依赖关系，仅导入尚无目标的 v2 工作区。
+    const stepIdxByOld = JSON.parse("{}")
+    const orderedIds: string[] = []
+    if db.goalIds.length == 0 {
+        const activeOld: string[] = []
+        for i in 0..oldDb.ids.length {
+            const t = oldDb.tasks[oldDb.ids[i]]
+            if t.state == "done" || t.state == "cancelled" || t.state == "merged" || t.state == "split" { continue }
+            if !builtinRole(t.agent) { continue }
+            activeOld.push(t.id)
+        }
+        const added = JSON.parse("{}")
+        for pass in 0..activeOld.length {
+            for i in 0..activeOld.length {
+                const oid = activeOld[i]
+                if JSON.has(added, oid) { continue }
+                const t = oldDb.tasks[oid]
+                let ready = true
+                for j in 0..t.requires.length {
+                    const dep = t.requires[j]
+                    if !JSON.has(added, dep) && JSON.has(oldDb.tasks, dep) {
+                        const dt = oldDb.tasks[dep]
+                        if dt.state != "done" && dt.state != "cancelled" && dt.state != "merged" && dt.state != "split" && builtinRole(dt.agent) {
+                            ready = false; break
+                        }
+                    }
+                }
+                if ready {
+                    added[oid] = true
+                    stepIdxByOld[oid] = orderedIds.length
+                    orderedIds.push(oid)
+                }
+            }
+        }
+        if orderedIds.length > 0 {
+            let stepsJson = "["
+            for i in 0..orderedIds.length {
+                const t = oldDb.tasks[orderedIds[i]]
+                const needs: i32[] = []
+                for j in 0..t.requires.length {
+                    if JSON.has(stepIdxByOld, t.requires[j]) {
+                        needs.push(stepIdxByOld[t.requires[j]])
+                    }
+                }
+                if i > 0 { stepsJson += "," }
+                stepsJson += JSON.stringify({ role: t.agent, text: t.text, needs })
+            }
+            stepsJson += "]"
+            const refs: string[] = []
+            db = append(v2root, cwd, title, {
+                kind: "goal.propose",
+                title: "从 v1 迁移的未完成任务",
+                brief: "由 rbm migrate 从旧版工作区导入，请确认后用 /go 启动。",
+                refs,
+                steps: JSON.parse(stepsJson),
+                autoStart: false
+            }).db
+            importedTasks = orderedIds.length
+        }
+    }
+
+    if JSON.has(oldDb, "constraints") {
+        for i in 0..oldDb.constraints.length {
+            const c = JSON.parse(oldDb.constraints[i])
+            if c.status != "confirmed" { continue }
+            const scope = c.scope == "all" ? "all" : (JSON.has(stepIdxByOld, c.scope) && db.goalIds.length > 0 ? db.goals[db.goalIds[0]].stepIds[stepIdxByOld[c.scope]] : "all")
+            if hasConstraint(db, c.rule) { continue }
+            db = append(v2root, cwd, title, { kind: "constrain", rule: c.rule, scope, quote: c.quote }).db
+            importedConstraints += 1
+        }
+    }
+
+    return "迁移完成：导入角色绑定 " + String(importedBindings) + " 项、已确认约束 " +
+        String(importedConstraints) + " 项、未完成任务 " + String(importedTasks) + " 项（旧 v1 文件保持只读未改）。"
+}

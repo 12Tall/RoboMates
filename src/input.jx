@@ -1,0 +1,452 @@
+import { fromCode } from "std.ascii"
+import { readDir, readText } from "std.fs"
+import { split } from "std.string"
+import { excerpt } from "./text"
+
+fn trim(s: string): string {
+    let start = 0
+    while start < s.length && " \t\r\n".indexOf(s[start]) >= 0 { start += 1 }
+    let end = s.length
+    while end > start && " \t\r\n".indexOf(s[end - 1]) >= 0 { end -= 1 }
+    return s.slice(start, end)
+}
+
+fn isDigits(s: string): bool {
+    if s == "" { return false }
+    for i in 0..s.length {
+        if "0123456789".indexOf(s[i]) < 0 { return false }
+    }
+    return true
+}
+
+fn splitWords(s: string): string[] {
+    const out: string[] = []
+    let cur = ""
+    for i in 0..s.length {
+        const c = s[i]
+        if c == " " || c == "\t" || c == "\n" || c == "\r" {
+            if cur != "" { out.push(cur); cur = "" }
+        } else {
+            cur += c
+        }
+    }
+    if cur != "" { out.push(cur) }
+    return out
+}
+
+fn stripIdPrefix(s: string): string {
+    if s.length >= 1 && s[0] == "#" {
+        const rest = s.slice(1, s.length)
+        if !isDigits(rest) { throw "任务编号无效：" + s }
+        return rest
+    }
+    return isDigits(s) ? s : ""
+}
+
+fn firstWhitespace(s: string): i32 {
+    for i in 0..s.length {
+        if " \t\r\n".indexOf(s[i]) >= 0 { return i }
+    }
+    return -1
+}
+
+fn parseTargetAndRest(rest: string) {
+    const t = trim(rest)
+    if t == "" { return { id: "", body: "" } }
+    const sp = firstWhitespace(t)
+    const first = sp < 0 ? t : t.slice(0, sp)
+    const id = stripIdPrefix(first)
+    if id != "" {
+        return { id, body: sp < 0 ? "" : trim(t.slice(sp + 1, t.length)) }
+    }
+    return { id: "", body: t }
+}
+
+fn knownRole(db, name: string): bool {
+    for i in 0..db.names.length {
+        if db.names[i] == name { return true }
+    }
+    return false
+}
+
+// 解析行内前缀：@文件、:角色（含全角：）、%工具/技能、#任务编号。支持 \ 转义。
+export fn parseSigils(db, text: string) {
+    const tokens = splitWords(text)
+    const kept: string[] = []
+    const files: string[] = []
+    const roles: string[] = []
+    const tools: string[] = []
+    const tasks: string[] = []
+    for i in 0..tokens.length {
+        const tok = tokens[i]
+        if tok.length >= 2 && tok[0] == "\\" {
+            kept.push(tok.slice(1, tok.length))
+            continue
+        }
+        if tok.length >= 2 && tok[0] == "@" {
+            files.push(tok.slice(1, tok.length))
+            kept.push(tok)
+            continue
+        }
+        if tok.length >= 2 && (tok[0] == ":" || tok[0] == "：") {
+            const role = tok.slice(1, tok.length)
+            if knownRole(db, role) {
+                roles.push(role)
+                continue
+            }
+        }
+        if tok.length >= 2 && tok[0] == "%" {
+            const name = tok.slice(1, tok.length)
+            if !isDigits(name) {
+                tools.push(name)
+                kept.push(tok)
+                continue
+            }
+        }
+        if tok.length >= 2 && tok[0] == "#" {
+            const num = tok.slice(1, tok.length)
+            if isDigits(num) {
+                tasks.push(num)
+                kept.push(tok)
+                continue
+            }
+        }
+        kept.push(tok)
+    }
+    let clean = ""
+    for i in 0..kept.length {
+        if i > 0 { clean += " " }
+        clean += kept[i]
+    }
+    return { text: clean, files, roles, tools, tasks }
+}
+
+export fn parseInput(db, raw: string) {
+    const line = trim(raw)
+    if line == "" { return { kind: "noop" } }
+    if line == "?" || line == "/help" || line == "help" { return { kind: "help" } }
+    if line[0] == "!" {
+        const body = trim(line.slice(1, line.length))
+        if body == "" { return { kind: "config_show" } }
+        const sp = body.indexOf(" ")
+        if sp < 0 { return { kind: "config_show", key: body } }
+        return { kind: "config_set", key: body.slice(0, sp), value: trim(body.slice(sp + 1, body.length)) }
+    }
+    if line[0] == "/" {
+        const sp = line.indexOf(" ")
+        const cmd = sp < 0 ? line.slice(1, line.length) : line.slice(1, sp)
+        const rest = sp < 0 ? "" : trim(line.slice(sp + 1, line.length))
+        if cmd == "exit" || cmd == "quit" || cmd == "q" { return { kind: "exit" } }
+        if cmd == "status" || cmd == "ls" || cmd == "tree" { return { kind: "status" } }
+        if cmd == "setup" { return { kind: "setup" } }
+        if cmd == "use" {
+            const parts = splitWords(rest)
+            if parts.length == 0 { throw "用法：/use <claude|agy|codex|pi> [model]" }
+            return { kind: "use", provider: parts[0], model: parts.length > 1 ? parts[1] : "" }
+        }
+        if cmd == "res" || cmd == "result" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "res", id: p.id }
+        }
+        if cmd == "ok" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "ok", id: p.id, note: p.body == "" ? "已验收" : p.body }
+        }
+        if cmd == "no" {
+            const p = parseTargetAndRest(rest)
+            if p.body == "" { throw "请填写退回或取消原因：/no [#ID] <原因>" }
+            return { kind: "no", id: p.id, note: p.body }
+        }
+        if cmd == "say" {
+            const p = parseTargetAndRest(rest)
+            if p.body == "" { throw "请填写回答内容：/say [#ID] <内容>" }
+            return { kind: "say", id: p.id, text: p.body }
+        }
+        if cmd == "retry" || cmd == "reopen" {
+            const p = parseTargetAndRest(rest)
+            if p.id == "" { throw "请指定任务编号：/retry #<ID> [原因]" }
+            return { kind: "retry", id: p.id, note: p.body == "" ? "手动重试" : p.body }
+        }
+        if cmd == "cancel" {
+            const p = parseTargetAndRest(rest)
+            if p.id == "" { throw "请指定任务编号：/cancel #<ID> [原因]" }
+            return { kind: "cancel", id: p.id, note: p.body == "" ? "手动取消" : p.body }
+        }
+        if cmd == "verify" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "verify", id: p.id }
+        }
+        if cmd == "hold" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "hold", id: p.id == "" ? "all" : p.id, note: p.body }
+        }
+        if cmd == "resume" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "resume", id: p.id == "" ? "all" : p.id }
+        }
+        if cmd == "must" {
+            const p = parseTargetAndRest(rest)
+            if p.body == "" { throw "请填写约束内容：/must [#ID] <约束>" }
+            return { kind: "must", scope: p.id == "" ? "all" : p.id, rule: p.body }
+        }
+        if cmd == "constraints" {
+            return { kind: "constraints" }
+        }
+        if cmd == "patterns" {
+            return { kind: "patterns" }
+        }
+        if cmd == "swap" {
+            const parts = splitWords(rest)
+            if parts.length == 0 { return { kind: "swap", a: "", b: "" } }
+            if parts.length != 2 { throw "用法：/swap [角色A 角色B]" }
+            return { kind: "swap", a: parts[0], b: parts[1] }
+        }
+        if cmd == "allow" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "allow", id: p.id, scope: p.body }
+        }
+        if cmd == "deny" {
+            const p = parseTargetAndRest(rest)
+            return { kind: "deny", id: p.id, note: p.body == "" ? "用户拒绝授权" : p.body }
+        }
+        if cmd == "confirm" {
+            if rest == "" { throw "请指定约束编号：/confirm <C编号>" }
+            return { kind: "confirm", id: rest }
+        }
+        if cmd == "retire" {
+            const sp = firstWhitespace(rest)
+            const cid = sp < 0 ? rest : rest.slice(0, sp)
+            const note = sp < 0 ? "" : trim(rest.slice(sp + 1, rest.length))
+            if cid == "" { throw "请指定约束编号：/retire <C编号> [原因]" }
+            return { kind: "retire", id: cid, note }
+        }
+        if cmd == "task" || cmd == "go" {
+            if rest == "" { return { kind: "status" } }
+            const sig = parseSigils(db, rest)
+            if sig.text == "" { throw "请输入任务内容：/task [:角色] <内容>" }
+            return { kind: "task", text: sig.text, files: sig.files, roles: sig.roles, tools: sig.tools, tasks: sig.tasks }
+        }
+        if cmd == "chat" {
+            if rest == "" { throw "请输入对话内容：/chat <内容>" }
+            const sig = parseSigils(db, rest)
+            if sig.text == "" { throw "请输入对话内容：/chat <内容>" }
+            return { kind: "chat", text: sig.text, files: sig.files, roles: sig.roles, tools: sig.tools, tasks: sig.tasks }
+        }
+        throw "未知命令 /" + cmd + "（输入 ? 查看帮助）"
+    }
+    if line == "exit" || line == "quit" || line == "q" { return { kind: "exit" } }
+    if line == "status" || line == "ls" || line == "tree" { return { kind: "status" } }
+    if line == "setup" { return { kind: "setup" } }
+    if line == "res" || line == "result" { return { kind: "res", id: "" } }
+    if line.indexOf("res ") == 0 {
+        const p = parseTargetAndRest(line.slice(4, line.length))
+        return { kind: "res", id: p.id }
+    }
+    if line == "ok" || line.indexOf("ok ") == 0 {
+        const rest = line == "ok" ? "" : line.slice(3, line.length)
+        const p = parseTargetAndRest(rest)
+        return { kind: "ok", id: p.id, note: p.body == "" ? "已验收" : p.body }
+    }
+    if line.indexOf("no ") == 0 {
+        const p = parseTargetAndRest(line.slice(3, line.length))
+        if p.body == "" { throw "请填写原因" }
+        return { kind: "no", id: p.id, note: p.body }
+    }
+    if line.indexOf("say ") == 0 {
+        const p = parseTargetAndRest(line.slice(4, line.length))
+        if p.body == "" { throw "请填写回答内容" }
+        return { kind: "say", id: p.id, text: p.body }
+    }
+    if line.indexOf("reopen ") == 0 || line.indexOf("retry ") == 0 {
+        const sp = line.indexOf(" ")
+        const p = parseTargetAndRest(line.slice(sp + 1, line.length))
+        if p.id == "" { throw "请指定任务编号" }
+        return { kind: "retry", id: p.id, note: p.body == "" ? "手动重试" : p.body }
+    }
+    if line.indexOf("cancel ") == 0 {
+        const p = parseTargetAndRest(line.slice(7, line.length))
+        if p.id == "" { throw "请指定任务编号" }
+        return { kind: "cancel", id: p.id, note: p.body == "" ? "手动取消" : p.body }
+    }
+    if line == "go" { return { kind: "status" } }
+    if line.indexOf("go ") == 0 {
+        const sig = parseSigils(db, line.slice(3, line.length))
+        return { kind: "task", text: sig.text, files: sig.files, roles: sig.roles, tools: sig.tools, tasks: sig.tasks }
+    }
+    const sig = parseSigils(db, line)
+    return { kind: "free", text: sig.text, files: sig.files, roles: sig.roles, tools: sig.tools, tasks: sig.tasks }
+}
+
+fn safeRelativePath(rawPath: string): string {
+    let path = rawPath
+    const colon = path.indexOf(":")
+    if colon > 0 { path = path.slice(0, colon) }
+    while path.indexOf("./") == 0 { path = path.slice(2, path.length) }
+    if path == "" || path[0] == "/" { throw "文件引用仅支持工作区相对路径：" + rawPath }
+    if path.indexOf("..") >= 0 { throw "禁止越界路径：" + rawPath }
+    const lower = path
+    if lower.indexOf(".env") >= 0 || lower.indexOf(".git/") == 0 || lower == ".git" || lower.indexOf(".robomet") == 0 || lower.indexOf("id_rsa") >= 0 {
+        throw "禁止引用敏感文件或内部目录：" + rawPath
+    }
+    return path
+}
+
+export fn loadAtAttachments(cwd: string, files: string[]): string[] {
+    const out: string[] = []
+    for i in 0..files.length {
+        const rel = safeRelativePath(files[i])
+        const full = cwd + "/" + rel
+        const content, err = readText(full, 32768)
+        if err != null { throw "无法读取 @" + files[i] + " (" + String(err) + ")" }
+        out.push(JSON.stringify({ source: "@" + rel, text: "文件 " + rel + ":\n" + excerpt(content, 4000) }))
+    }
+    return out
+}
+
+fn currentToken(buf: string): string {
+    let i = buf.length - 1
+    while i >= 0 {
+        if " \t".indexOf(buf[i]) >= 0 { break }
+        i -= 1
+    }
+    return buf.slice(i + 1, buf.length)
+}
+
+export fn replaceLastToken(buf: string, replacement: string): string {
+    let i = buf.length - 1
+    while i >= 0 {
+        if " \t".indexOf(buf[i]) >= 0 { break }
+        i -= 1
+    }
+    return buf.slice(0, i + 1) + replacement
+}
+
+export fn candidatesFor(db, buf: string, cwd: string) {
+    const list: string[] = []
+    if buf == "" { return list }
+    const tok = currentToken(buf)
+    if buf[0] == "/" && buf.indexOf(" ") < 0 {
+        const cmds: string[] = [
+            "/task|创建并执行任务",
+            "/chat|日常对话（不入任务树）",
+            "/ok|批准或验收当前任务",
+            "/no|退回返工或取消任务",
+            "/say|回答追问（可指定 #ID）",
+            "/retry|重试失败或无返回任务",
+            "/cancel|取消指定任务",
+            "/res|查看任务结果",
+            "/verify|运行实测核验命令",
+            "/hold|暂停自动调度（可指定 #ID）",
+            "/resume|恢复自动调度（可指定 #ID）",
+            "/must|添加必须遵守的约束",
+            "/constraints|查看约束台账",
+            "/patterns|查看反复错误统计",
+            "/swap|互换同水平角色模型绑定",
+            "/allow|批准任务的权限请求",
+            "/deny|拒绝任务的权限请求",
+            "/setup|自动检测并绑定执行端",
+            "/use|绑定全部角色到指定端",
+            "/status|刷新任务树",
+            "/help|查看帮助（或按 ?）",
+            "/exit|退出大循环"
+        ]
+        for i in 0..cmds.length {
+            if cmds[i].indexOf(buf) == 0 {
+                list.push(cmds[i])
+                if list.length >= 6 { break }
+            }
+        }
+        return list
+    }
+    if buf[0] == "!" && buf.indexOf(" ") < 0 {
+        const keys: string[] = [
+            "!timeout|超时秒数 (" + String(db.config.timeout) + ")",
+            "!parallel|后台并发数 (" + String(db.config.parallel) + ")",
+            "!view|视图模式 (" + db.config.view + ")",
+            "!autofallback|自动备用切换 (" + db.config.autofallback + ")",
+            "!fallback|备用执行端 (" + (db.config.fallback == "" ? "无" : db.config.fallback) + ")",
+            "!isolate|任务目录隔离 (" + db.config.isolate + ")",
+            "!maxruns|最大运行次数 (" + String(db.config.maxruns) + ")"
+        ]
+        for i in 0..keys.length {
+            if keys[i].indexOf(buf) == 0 {
+                list.push(keys[i])
+                if list.length >= 6 { break }
+            }
+        }
+        return list
+    }
+    if tok.length >= 1 && (tok[0] == ":" || tok[0] == "：") {
+        const prefix = tok.slice(1, tok.length)
+        for i in 0..db.names.length {
+            const name = db.names[i]
+            if prefix == "" || name.indexOf(prefix) == 0 {
+                const a = db.agents[name]
+                list.push(":" + name + "|" + a.provider + (a.model == "" ? "" : ":" + a.model))
+                if list.length >= 6 { break }
+            }
+        }
+        return list
+    }
+    if tok.length >= 1 && tok[0] == "#" {
+        const prefix = tok.slice(1, tok.length)
+        let i = db.ids.length - 1
+        while i >= 0 {
+            const t = db.tasks[db.ids[i]]
+            if prefix == "" || t.id.indexOf(prefix) == 0 {
+                list.push("#" + t.id + "|[" + t.state + "] " + excerpt(t.text, 24))
+                if list.length >= 6 { break }
+            }
+            i -= 1
+        }
+        return list
+    }
+    if tok.length >= 1 && tok[0] == "%" {
+        const prefix = tok.slice(1, tok.length)
+        if JSON.has(db, "tools") && db.tools != null {
+            for i in 0..db.toolNames.length {
+                const name = db.toolNames[i]
+                if prefix == "" || name.indexOf(prefix) == 0 {
+                    list.push("%" + name + "|技能/工具")
+                    if list.length >= 6 { break }
+                }
+            }
+        }
+        return list
+    }
+    if tok.length >= 1 && tok[0] == "@" {
+        const prefix = tok.slice(1, tok.length)
+        let slash = -1
+        for i in 0..prefix.length {
+            if prefix[i] == "/" { slash = i }
+        }
+        const dir = slash > 0 ? cwd + "/" + prefix.slice(0, slash) : cwd
+        const basePrefix = slash >= 0 ? prefix.slice(slash + 1, prefix.length) : prefix
+        const relDir = slash >= 0 ? prefix.slice(0, slash + 1) : ""
+        const rawEntries, err = readDir(dir, 1048576)
+        if err == null {
+            const entries = split(rawEntries, fromCode(0))
+            for i in 0..entries.length {
+                const name = entries[i]
+                if name == "" || name[0] == "." || name == "dist" || name == "assets" { continue }
+                if basePrefix == "" || name.indexOf(basePrefix) == 0 {
+                    list.push("@" + relDir + name + "|工作区路径")
+                    if list.length >= 6 { break }
+                }
+            }
+        }
+        return list
+    }
+    return list
+}
+
+export fn helpText(): string {
+    return "快捷键与前缀：\n" +
+        "  ?              打开本帮助       Tab       补全当前候选\n" +
+        "  /task <内容>   创建任务         /chat <内容>  日常对话（不入任务树）\n" +
+        "  /ok [#ID]      批准或验收       /no [#ID] <原因>  退回或取消\n" +
+        "  /say [#ID] <词> 回答追问        /retry #<ID>      重试失败/无返回\n" +
+        "  @文件          引用工作区文件   :角色             指定执行角色\n" +
+        "  %工具          调用技能/工具    #编号             引用任务\n" +
+        "  !<键> <值>     查看/修改配置    /exit             退出"
+}

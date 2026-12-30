@@ -1,0 +1,717 @@
+// 待确认卡片、单步汇报与目标汇总。只从 db 推导，不写事件、不带颜色。
+import { fromCode } from "std.ascii"
+import { readText } from "std.fs"
+import { replaceAll, split } from "std.string"
+import { member } from "../roles"
+import { blank, excerpt } from "../text"
+import { grantEffectWith } from "./adapters"
+import { effectiveBinding } from "./model"
+import { effectiveStepBinding, isHeld, openAsks, parseMs, reworkTarget, stallReasons, stepStamp, whole } from "./policy"
+import { parseTail } from "./protocol"
+import { readFileTail } from "./worker"
+
+fn strip(text: string, mark: string): string {
+    if text.indexOf(mark) < 0 { return text }
+    return replaceAll(text, mark, "")
+}
+
+fn codePoint(hex: string): string { return String(JSON.parse("\"\\u" + hex + "\"")) }
+
+// 模型输出进入终端前必须经过这里：去掉 ESC 等控制符和会颠倒显示顺序的字符，防止清屏或伪造卡片。
+export fn plain(text: string): string {
+    let out = replaceAll(replaceAll(text, "\r\n", "\n"), "\r", "\n")
+    for i in 0..32 {
+        if i == 9 || i == 10 { continue }
+        out = strip(out, fromCode(i))
+    }
+    out = strip(out, fromCode(127))
+    const digits = "0123456789abcdef"
+    for i in 0..16 {
+        out = strip(out, codePoint("008" + digits[i]))
+        out = strip(out, codePoint("009" + digits[i]))
+    }
+    const marks: string[] = ["200b", "200e", "200f", "202a", "202b", "202c", "202d", "202e", "2066", "2067", "2068", "2069"]
+    for i in 0..marks.length { out = strip(out, codePoint(marks[i])) }
+    return out
+}
+
+fn trimText(s: string): string {
+    let a = 0
+    while a < s.length && s[a] == "\n" { a += 1 }
+    let b = s.length
+    while b > a && " \t\n".indexOf(s[b - 1]) >= 0 { b -= 1 }
+    return s.slice(a, b)
+}
+
+fn oneLine(text: string, max: i32): string {
+    return excerpt(replaceAll(trimText(plain(text)), "\n", " "), max)
+}
+
+// 授权内容必须完整显示，换行也要看得见。
+fn exact(text: string): string {
+    const shown = replaceAll(plain(text), "\n", " ⏎ ")
+    if plain(text) == text { return shown }
+    return shown + "\n⚠ 原内容含不可见的控制字符，此处已去除，与实际内容不一致，请谨慎处理"
+}
+
+fn clip(text: string, maxLines: i32, maxChars: i32, more: string): string {
+    let t = trimText(plain(text))
+    let cut = false
+    if t.length > maxChars { t = t.slice(0, maxChars); cut = true }
+    const rows = split(t, "\n")
+    let out = ""
+    for i in 0..rows.length {
+        if i >= maxLines { cut = true; break }
+        if i > 0 { out += "\n" }
+        out += rows[i]
+    }
+    return cut ? out + "\n…（内容较长，" + more + "）" : out
+}
+
+fn lastLine(text: string): string {
+    const rows = split(trimText(plain(text)), "\n")
+    return rows.length == 0 ? "" : rows[rows.length - 1]
+}
+
+// 取文本末尾最多 maxLines 行非空内容（适合展示核验/编译失败的实际报错位置）。
+fn tailLines(text: string, maxLines: i32, maxChars: i32): string {
+    const rows = split(trimText(plain(text)), "\n")
+    const kept: string[] = []
+    let i = rows.length - 1
+    while i >= 0 && kept.length < maxLines {
+        const line = trimText(rows[i])
+        if line != "" { kept.push(rows[i]) }
+        i -= 1
+    }
+    let out = ""
+    let j = kept.length - 1
+    while j >= 0 {
+        if out != "" { out += "\n" }
+        out += kept[j]
+        j -= 1
+    }
+    if out.length > maxChars { out = "…" + out.slice(out.length - maxChars, out.length) }
+    return out
+}
+
+fn divFloor64(a: i64, b: i64): i32 {
+    if a <= 0 || b <= 0 { return 0 }
+    return i32(f64(a - (a % b)) / f64(b))
+}
+
+fn divFloor32(a: i32, b: i32): i32 {
+    if a <= 0 || b <= 0 { return 0 }
+    return i32(f64(a - (a % b)) / f64(b))
+}
+
+export fn formatDuration(ms: i64): string {
+    if ms <= 0 { return "" }
+    const sec = divFloor64(ms, 1000)
+    if sec < 1 { return "<1秒" }
+    if sec < 60 { return String(sec) + "秒" }
+    const m = divFloor32(sec, 60)
+    const s = sec - m * 60
+    if m < 60 { return String(m) + "分" + (s < 10 ? "0" : "") + String(s) + "秒" }
+    const h = divFloor32(m, 60)
+    const rm = m - h * 60
+    return String(h) + "小时" + String(rm) + "分"
+}
+
+fn attemptDuration(a): string {
+    const st = parseMs(field(a, "startedAt"))
+    const en = parseMs(field(a, "endedAt"))
+    if st <= 0 || en <= st { return "" }
+    return formatDuration(en - st)
+}
+
+fn errSnippet(errFile: string): string {
+    if errFile == "" { return "" }
+    const raw = readFileTail(errFile, 4096)
+    if blank(raw) { return "" }
+    return tailLines(raw, 6, 600)
+}
+
+fn copy(e) { return JSON.parse(JSON.stringify(e)) }
+
+fn field(e, key: string): string {
+    if e == null { return "" }
+    const obj = copy(e)
+    if !JSON.has(obj, key) || obj[key] == null { return "" }
+    return String(obj[key])
+}
+
+fn writer(role: string): bool { return role == "dev" || role == "automation" }
+
+fn documents(role: string): bool {
+    return role == "plan" || role == "design" || role == "architect" || role == "security" || role == "knowledge"
+}
+
+fn hasChanges(e): bool { return JSON.has(e, "changes") && e.changes != null }
+
+// total 为负数表示无法统计。
+fn unknownTotal(changes): bool { return field(changes, "total").indexOf("-") == 0 }
+
+// 并行步骤共用工作区，只能说明执行期间出现了这些变更。
+fn changeLine(e, role: string): string {
+    if !hasChanges(e) { return "" }
+    const c = e.changes
+    if unknownTotal(c) { return writer(role) ? "文件变更：无法统计（不是 Git 工作区，或缺少快照）" : "" }
+    const total = whole(c.total)
+    if total == 0 { return writer(role) ? "文件变更：执行期间没有检测到变更" : "" }
+    let names = ""
+    let count = 0
+    for i in 0..c.files.length {
+        if count >= 8 { break }
+        if count > 0 { names += "、" }
+        names += oneLine(String(c.files[i]), 200)
+        count += 1
+    }
+    let out = "改动 " + String(total) + " 个文件"
+    const added = JSON.has(c, "added") ? whole(c.added) : 0
+    const deleted = JSON.has(c, "deleted") ? whole(c.deleted) : 0
+    if added > 0 || deleted > 0 { out += "（+" + String(added) + " -" + String(deleted) + "）" }
+    if names != "" { out += "：" + names }
+    if count > 0 && total > count { out += " 等" }
+    return out
+}
+
+// 完成依据。只有命令退出码属于实测，其余是模型或用户的判断。
+export fn basis(step): string {
+    if step.evidence == null { return "缺少完成依据" }
+    const level = String(step.evidence.level)
+    if level == "override" { return "例外放行" }
+    if level == "user" { return "用户验收" }
+    if level == "reported" { return "已提交（待下游审核）" }
+    if step.role == "test" { return "测试通过" }
+    if step.role == "review" { return "审核通过" }
+    if step.role == "release" { return "发布已执行" }
+    return "已完成"
+}
+
+// ---- 待确认卡片 ----
+
+fn choice(label: string, line: string): string { return JSON.stringify({ label, line }) }
+
+fn card(kind: string, id: string, stamp: string, title: string, body: string, choices: string[], hint: string): string {
+    let list = "["
+    for i in 0..choices.length {
+        if i > 0 { list += "," }
+        list += choices[i]
+    }
+    list += "]"
+    const key = kind + ":" + id + ":" + stamp
+    return JSON.stringify({ key, kind, id, stamp, title, body, choices: JSON.parse(list), hint })
+}
+
+fn kindName(kind: string): string {
+    if kind == "shell" { return "执行命令" }
+    if kind == "write" { return "修改文件" }
+    if kind == "network" { return "访问网络" }
+    if kind == "release" { return "发布" }
+    return kind
+}
+
+fn addLine(text: string, line: string): string {
+    if line == "" { return text }
+    return text == "" ? line : text + "\n" + line
+}
+
+fn stepProviderLabel(db, s): string {
+    const b = effectiveStepBinding(db, s)
+    if b.provider != "" && b.provider != "offline" {
+        return b.model == "" ? String(b.provider) : String(b.provider) + ":" + String(b.model)
+    }
+    if s.lastAttemptId != "" && JSON.has(db.attempts, s.lastAttemptId) {
+        const att = db.attempts[s.lastAttemptId]
+        const p = String(att.provider)
+        const m = String(att.model)
+        if p != "" { return m == "" ? p : p + ":" + m }
+    }
+    return ""
+}
+
+export fn agentTag(db, s): string {
+    const role = String(s.role)
+    let cname = role
+    let ctitle = ""
+    try {
+        const m = member(role)
+        cname = String(m.name)
+        ctitle = String(m.role)
+    } catch (_) {}
+    const prov = stepProviderLabel(db, s)
+    let meta = ctitle == "" ? role : ctitle
+    if prov != "" { meta += " · " + prov }
+    return cname + "（" + meta + "）"
+}
+
+fn releaseCard(db, s, stamp: string): string {
+    const none: string[] = []
+    const id = String(s.id)
+    const who = agentTag(db, s)
+    const command = String(db.config.release)
+    let body = "任务：" + oneLine(s.text, 160)
+    if blank(command) {
+        body = addLine(body, "尚未配置发布命令，现在无法自动发布。")
+        return card("release", id, stamp, id + " " + who + " 发布等待处理", body, none,
+            "先用 !release <命令> 配置；若已手工发布，输入 /ok " + id + " <说明>")
+    }
+    body = addLine(body, "发布命令：" + exact(command))
+    body = addLine(body, "工作目录：" + exact(String(db.cwd)))
+    body = addLine(body, "批准后会立即执行，可能无法撤销。")
+    return card("release", id, stamp, id + " " + who + " 等待你授权发布", body, none,
+        "批准 /allow " + id + " · 若已手工发布，输入 /ok " + id + " <说明>")
+}
+
+fn permissionCard(db, s, stamp: string): string {
+    const none: string[] = []
+    const id = String(s.id)
+    const role = String(s.role)
+    const who = agentTag(db, s)
+    const req = s.ask.request
+    let body = "提出成员：" + who
+    body = addLine(body, "任务：" + oneLine(s.text, 160))
+    if req == null {
+        body = addLine(body, "请求内容不完整，无法授权。")
+        return card("permission", id, stamp, id + " " + who + " 权限请求无效", body, none, "拒绝 /deny " + id + " <原因>")
+    }
+    const kind = String(req.kind)
+    const scope = String(req.scope)
+    body = addLine(body, "请求：" + kindName(kind) + " — " + exact(scope))
+    if !blank(String(req.why)) { body = addLine(body, "理由：" + clip(String(req.why), 6, 600, "用 /res " + id + " 查看全文")) }
+    const effB = effectiveStepBinding(db, s)
+    const effect = grantEffectWith(String(effB.provider), role, s.grants, kind, scope)
+    if effect != "" { body = addLine(body, "批准后实际放开：" + plain(effect)) }
+    return card("permission", id, stamp, id + " " + who + " 请求权限", body, none,
+        "批准 /allow " + id + " · 同目标同角色一并批准 /allow " + id + " goal · 拒绝 /deny " + id + " <原因>")
+}
+
+fn askCard(db, s, stamp: string): string {
+    const id = String(s.id)
+    const role = String(s.role)
+    const who = agentTag(db, s)
+    const kind = String(s.ask.kind)
+    if kind == "permission" { return permissionCard(db, s, stamp) }
+    const choices: string[] = []
+    const more = "用 /res " + id + " 查看全文"
+    let body = kind == "question" ? "提出成员：" + who : ""
+    body = addLine(body, "任务：" + oneLine(s.text, 160))
+    body = addLine(body, clip(String(s.ask.text), 12, 1600, more))
+    let title = id + " " + who + " 遇到问题"
+    let hint = ""
+    if s.lastAttemptId != "" && JSON.has(db.attempts, s.lastAttemptId) {
+        const att = copy(db.attempts[s.lastAttemptId])
+        body = addLine(body, changeLine(att, role))
+        if kind == "failure" && field(att, "errFile") != "" {
+            const snippet = errSnippet(field(att, "errFile"))
+            if snippet != "" { body = addLine(body, "报错尾部：\n" + snippet) }
+        }
+    }
+    if kind == "question" {
+        title = id + " " + who + " 向你提问"
+        const askObj = copy(s.ask)
+        if JSON.has(askObj, "options") && askObj.options != null && askObj.options.length > 0 {
+            for oi in 0..askObj.options.length {
+                if choices.length >= 4 { break }
+                const fullOpt = oneLine(String(askObj.options[oi]), 2000)
+                if !blank(fullOpt) {
+                    choices.push(choice(oneLine(fullOpt, 60), "/say " + id + " " + fullOpt))
+                }
+            }
+        }
+        if choices.length > 0 {
+            hint = "也可直接打字回复（想换话题找胡萝卜输入 /chat）"
+        } else {
+            hint = "直接打字回车就能回答（想换话题找胡萝卜输入 /chat）"
+        }
+    } else if kind == "accept" {
+        title = id + " " + who + " 做完了，请你确认"
+        if !blank(String(s.lastResult)) && s.lastResult != s.ask.text {
+            body = addLine(body, "成果摘要：" + clip(String(s.lastResult), 8, 1000, more))
+        }
+        choices.push(choice("确认没问题", "/ok " + id))
+        choices.push(choice("看详细内容", "/res " + id))
+        hint = "要修改请说 /no " + id + " 修改意见"
+    } else if kind == "review_fail" {
+        title = id + " " + who + (role == "test" ? " 测试没通过" : " 发现需要修改")
+        const target = reworkTarget(db, s)
+        if target != "" && db.steps[target].state == "done" {
+            let tname = target
+            try { tname = String(member(String(db.steps[target].role)).name) + "(" + target + ")" } catch (_) {}
+            choices.push(choice("让 " + tname + " 回去修改", "/no " + target + " " + id + " 未通过：" + oneLine(String(s.ask.text), 500)))
+        } else {
+            choices.push(choice("再检查一次", "/retry " + id))
+        }
+        choices.push(choice("看详细意见", "/res " + id))
+        hint = "确定要跳过可输入 /override " + id + " 原因"
+    } else {
+        choices.push(choice("再试一次", "/retry " + id))
+        choices.push(choice("看报错日志", "/log " + id))
+        hint = "想补充说明重做输入 /no " + id + " 说明 · 放弃输入 /cancel " + String(s.goalId)
+    }
+    if role == "release" {
+        // 发布可能已部分生效，不提供快捷重试。
+        const none: string[] = []
+        body = addLine(body, "发布可能已经部分生效，请先核对实际状态。")
+        return card(kind, id, stamp, title, body, none,
+            "再次执行发布 /no " + id + " <原因> · 已确认发布成功 /override " + id + " <原因> · 查看 /res " + id)
+    }
+    return card(kind, id, stamp, title, body, choices, hint)
+}
+
+fn goalCard(db, g): string {
+    const id = String(g.id)
+    let body = clip(String(g.brief), 8, 1000, "完整内容见聊天记录")
+    let releasing = false
+    for i in 0..g.stepIds.length {
+        const s = db.steps[g.stepIds[i]]
+        if s.role == "release" { releasing = true }
+        let who = String(s.role)
+        try { const m = member(String(s.role)); who = String(m.name) + "（" + String(m.role) + "）" } catch (_) {}
+        body = addLine(body, String(i + 1) + ". " + who + "：" + oneLine(s.text, 100))
+    }
+    if releasing { body = addLine(body, "含发布步骤。启动目标不等于授权发布，执行到发布前会再次确认。") }
+    const choices: string[] = [
+        choice("开始做", "/go " + id),
+        choice("暂不开始", "/cancel " + id)
+    ]
+    return card("goal", id, "", id + " 准备开始：" + oneLine(g.title, 80), body, choices, "有想法直接打字告诉我")
+}
+
+export fn cards(db): string[] {
+    const out: string[] = []
+    const asks = openAsks(db)
+    for i in 0..asks.length {
+        const s = db.steps[asks[i]]
+        const stamp = stepStamp(db, asks[i])
+        let raw = ""
+        if s.ask == null {
+            if s.role != "release" { continue }
+            raw = releaseCard(db, s, stamp)
+        } else {
+            raw = askCard(db, s, stamp)
+        }
+        if isHeld(db, asks[i]) {
+            const c = JSON.parse(raw)
+            c.body = String(c.body) + "\n当前已暂停，处理后还需 /resume 才会继续执行。"
+            raw = JSON.stringify(c)
+        }
+        out.push(raw)
+    }
+    for i in 0..db.goalIds.length {
+        const g = db.goals[db.goalIds[i]]
+        if g.state == "proposed" { out.push(goalCard(db, g)) }
+    }
+    const stalls = stallReasons(db)
+    for i in 0..stalls.length {
+        const st = JSON.parse(stalls[i])
+        const gid = String(st.goalId)
+        const rsn = String(st.reason)
+        const holdTarget = JSON.has(st, "holdTarget") ? String(st.holdTarget) : ""
+        const staleStep = JSON.has(st, "staleStep") ? String(st.staleStep) : ""
+        const stChoices: string[] = []
+        if staleStep != "" {
+            stChoices.push(choice("确认按当前最新代码通过", "/override " + staleStep + " 已确认工作区外部改动"))
+            stChoices.push(choice("查看当前进度", "/plan"))
+        } else if holdTarget == "all" {
+            stChoices.push(choice("继续刚才暂停的任务", "/resume"))
+            stChoices.push(choice("查看当前进度", "/plan"))
+        } else if holdTarget != "" {
+            stChoices.push(choice("继续这一步", "/resume " + holdTarget))
+            stChoices.push(choice("查看当前进度", "/plan"))
+        } else if rsn.indexOf("/resume") >= 0 {
+            stChoices.push(choice("继续任务", "/resume"))
+            stChoices.push(choice("查看当前进度", "/plan"))
+        } else if rsn.indexOf("尚未绑定") >= 0 {
+            stChoices.push(choice("自动配置可用模型", "/setup"))
+            stChoices.push(choice("查看当前进度", "/plan"))
+        } else {
+            stChoices.push(choice("查看当前进度", "/plan"))
+            stChoices.push(choice("取消这个任务", "/cancel " + gid))
+        }
+        // 用稳定的停滞原因作 stamp，避免每来一条无关事件就重复刷屏。
+        out.push(card("stall", gid, oneLine(rsn, 80), gid + " 暂时停住了：" + oneLine(String(st.title), 80),
+            rsn, stChoices, "输入 plan 可看详细进度"))
+    }
+    return out
+}
+
+// ---- 单步汇报 ----
+
+// 与 model 的判定一致：内容不完整的权限请求会按失败处理，不能提示 /allow。
+fn validRequest(e): bool {
+    if !JSON.has(e, "permRequest") || e.permRequest == null { return false }
+    const kind = field(e.permRequest, "kind")
+    if kind != "shell" && kind != "write" && kind != "network" && kind != "release" { return false }
+    return !blank(field(e.permRequest, "scope"))
+}
+
+fn doneNote(a, s): string {
+    if s.evidence != null && String(s.evidence.level) == "reported" {
+        return "结果已提交，将由下游继续核实"
+    }
+    if a.kind == "verify" {
+        let command = ""
+        if s.lastAttemptId == a.id && s.evidence != null { command = String(s.evidence.command) }
+        return "自动测试已全部通过" + (command == "" ? "" : "（" + oneLine(command, 120) + "）")
+    }
+    if a.kind == "release" { return "发布命令已执行成功" }
+    if s.role == "review" { return "代码审核通过（由 " + String(a.provider) + " 复核）" }
+    if writer(String(s.role)) {
+        if hasChanges(a) && !unknownTotal(a.changes) && whole(a.changes.total) > 0 {
+            return "已完成代码修改（本步未跑自动测试）"
+        }
+        return "已完成本步处理"
+    }
+    return ""
+}
+
+// 推导当前步骤完成后的紧邻下一步，用大白话告诉用户接下来谁接棒。
+fn nextStepHint(db, s): string {
+    const g = db.goals[s.goalId]
+    if g == null || g.state != "active" { return "" }
+    const nextNames: string[] = []
+    for i in 0..g.stepIds.length {
+        const other = db.steps[g.stepIds[i]]
+        if other.state != "queued" { continue }
+        let depends = false
+        for j in 0..other.needs.length {
+            if other.needs[j] == s.id { depends = true; break }
+        }
+        if !depends { continue }
+        let cname = String(other.role)
+        let ctitle = ""
+        try { const m = member(String(other.role)); cname = String(m.name); ctitle = String(m.role) } catch (_) {}
+        let label = String(other.id) + " " + cname + (ctitle == "" ? "" : "（" + ctitle + "）")
+        if other.role == "test" && db.config.verify != "" { label += " 跑测试" }
+        else if other.role == "release" { label += "（等待你授权发布）" }
+        nextNames.push(label)
+    }
+    if nextNames.length == 0 { return "" }
+    let out = "接下来自动交给："
+    for i in 0..nextNames.length {
+        if i > 0 { out += "、" }
+        out += nextNames[i]
+    }
+    return out + "（你无需操作）"
+}
+
+fn indent(text: string): string { return "   " + replaceAll(text, "\n", "\n   ") + "\n" }
+
+export fn resultBody(a, summary: string): string {
+    if a.outFile != "" {
+        const raw, err = readText(a.outFile, 16777216)
+        if err == null {
+            const parsed = parseTail(raw, String(a.nonce))
+            if !blank(parsed.body) { return parsed.body }
+        }
+    }
+    return summary
+}
+
+export fn stepReport(db, ev): string {
+    const e = copy(ev)
+    const attemptId = field(e, "attemptId")
+    if !JSON.has(db.attempts, attemptId) { return "" }
+    const a = copy(db.attempts[attemptId])
+    const id = field(a, "stepId")
+    if id == "" || !JSON.has(db.steps, id) { return "" }
+    const s = db.steps[id]
+    const role = String(s.role)
+    let cname = role
+    try { cname = String(member(role).name) } catch (_) {}
+    const name = id + " " + cname + "(" + role + ")"
+    if a.state == "aborted" { return "- " + name + " 已取消，执行结果未采用\n" }
+    const outcome = field(e, "outcome")
+    const summary = field(e, "summary")
+    const changed = changeLine(hasChanges(e) ? e : a, role)
+    const dur = attemptDuration(a)
+    const prov = String(a.provider) + (field(a, "model") == "" ? "" : ":" + field(a, "model"))
+    const meta = (dur == "" ? "" : " · " + dur) + (prov == "" ? "" : " · " + prov) + (whole(a.rev) > 1 ? " · 第" + String(a.rev) + "版" : "")
+    let out = ""
+    if outcome == "done" {
+        const isReported = field(e, "level") == "reported" || (s.evidence != null && String(s.evidence.level) == "reported")
+        const badge = isReported ? "◐ " : "✓ "
+        let word = isReported ? "已提交" : "已完成"
+        if a.kind == "verify" { word = "测试通过" }
+        else if a.kind == "release" { word = "发布成功" }
+        else if role == "review" { word = "审核通过" }
+        const brief = a.kind == "verify" || a.kind == "release" ? oneLine(lastLine(summary), 160) : oneLine(summary, 180)
+        const dNote = doneNote(a, s)
+        out = badge + name + " " + word + meta + (brief == "" ? "" : " · " + brief) + "\n" + (dNote == "" ? "" : indent(dNote))
+        if changed != "" { out += indent(changed) }
+        if documents(role) {
+            const body = clip(resultBody(a, summary), 24, 6000, "用 res " + id + " 切入详情查看全文")
+            if body != "" { out += indent(body) }
+        } else if role == "review" || writer(role) {
+            const body = clip(resultBody(a, summary), 6, 800, "用 res " + id + " 切入详情查看全文")
+            if body != "" && oneLine(body, 180) != brief { out += indent(body) }
+        }
+        const next = nextStepHint(db, s)
+        if next != "" { out += indent(next) }
+        return out
+    }
+    let text = field(e, "askText")
+    if blank(text) { text = summary }
+    if blank(text) { text = field(e, "note") }
+    const brief = a.kind == "verify" ? oneLine(tailLines(text, 2, 220), 220) : oneLine(text, 220)
+    if outcome == "permission" && validRequest(e) { out = "🔐 " + name + " 需要授权" + meta + "：" + brief + "\n" }
+    else if outcome == "permission" {
+        out = "✗ " + name + " 执行受阻" + meta + "：权限请求内容不完整，无法授权" + (brief == "" ? "" : "（" + brief + "）") + "\n" +
+            indent("可用 /retry " + id + " 重试")
+    } else if outcome == "question" { out = "? " + name + " 等待回答" + meta + "：" + brief + "\n" }
+    else if outcome == "review_fail" {
+        out = "✗ " + name + (role == "test" ? " 核验未通过" : " 审核未通过") + meta + "：" + brief + "\n"
+        const detailTail = a.kind == "verify" ? tailLines(text, 8, 800) : clip(resultBody(a, text), 8, 800, "用 res " + id + " 查看完整审核意见")
+        if detailTail != "" && oneLine(detailTail, 220) != brief { out += indent(detailTail) }
+    } else if outcome == "accept" { out = "● " + name + " 待验收，尚未算完成" + meta + "：" + brief + "\n" }
+    else if outcome == "blocked" { out = "✗ " + name + " 执行受阻" + meta + "：" + brief + "\n" }
+    else {
+        out = "✗ " + name + " 执行失败" + meta + "：" + brief + "\n"
+        const snippet = errSnippet(field(a, "errFile"))
+        if snippet != "" { out += indent("错误尾部（err.txt）：\n" + snippet) }
+    }
+    if changed != "" { out += indent(changed) }
+    return out
+}
+
+// ---- 目标汇总 ----
+
+// 返工会提高 rev 并更新 version，再次完成时得到新的 key。
+export fn goalDoneKey(db, goalId: string): string {
+    if !JSON.has(db.goals, goalId) { return "" }
+    const g = db.goals[goalId]
+    if g.state != "done" { return "" }
+    let key = goalId
+    for i in 0..g.stepIds.length {
+        const s = db.steps[g.stepIds[i]]
+        key += "|" + String(s.id) + ":" + String(s.rev) + ":" + String(s.version)
+    }
+    return key
+}
+
+export fn goalFiles(db, goalId: string, maxFiles: i32) {
+    const names: string[] = []
+    const seen = JSON.parse("{}")
+    let partial = false
+    let unknown = false
+    for i in 0..db.attemptIds.length {
+        const a = copy(db.attempts[db.attemptIds[i]])
+        const sid = field(a, "stepId")
+        if sid == "" || !hasChanges(a) { continue }
+        const s = db.steps[sid]
+        if s.goalId != goalId { continue }
+        if unknownTotal(a.changes) {
+            if writer(String(s.role)) { unknown = true }
+            continue
+        }
+        if whole(a.changes.total) > a.changes.files.length { partial = true }
+        for j in 0..a.changes.files.length {
+            const file = String(a.changes[ "files" ][j])
+            if JSON.has(seen, file) { continue }
+            seen[file] = true
+            if names.length < maxFiles { names.push(file) }
+            else { partial = true }
+        }
+    }
+    return { names, partial, unknown }
+}
+
+fn filesLine(db, goalId: string): string {
+    const info = goalFiles(db, goalId, 20)
+    if info.names.length == 0 { return info.unknown ? "涉及文件：无法统计（不是 Git 工作区，或缺少快照）" : "" }
+    let out = "涉及文件（" + (info.partial || info.unknown ? "至少 " : "") + String(info.names.length) + " 个，含返工过程）："
+    for i in 0..info.names.length {
+        if i > 0 { out += "、" }
+        out += oneLine(info.names[i], 200)
+    }
+    if info.partial { out += " 等" }
+    return out
+}
+
+export fn goalReport(db, goalId: string): string {
+    if goalDoneKey(db, goalId) == "" { return "" }
+    const g = db.goals[goalId]
+    let warnings = ""
+    let rows = ""
+    let result = ""
+    let fallback = ""
+    let overridden = ""
+    let coding = false
+    let tested = false
+    let reviewed = false
+    let releasing = false
+    let reworkTotal = 0
+    let latestEnded: i64 = 0
+    let mainStepId = ""
+    let lastStepId = ""
+    for i in 0..g.stepIds.length {
+        const s = db.steps[g.stepIds[i]]
+        const id = String(s.id)
+        const role = String(s.role)
+        lastStepId = id
+        const level = s.evidence == null ? "" : String(s.evidence.level)
+        reworkTotal += whole(s.redoCount)
+        if writer(role) { coding = true }
+        if role == "release" { releasing = true }
+        if role == "test" && level == "verified" { tested = true }
+        if role == "review" && level == "verified" { reviewed = true }
+        if level == "override" {
+            if overridden == "" { overridden = id }
+            warnings += "⚠ " + id + " " + role + " 为例外放行，原因：" + oneLine(String(s.evidence.note), 200) + "\n"
+        } else if level == "user" && (role == "test" || role == "review") {
+            warnings += "⚠ " + id + " " + role + " 由用户验收，没有自动核验结论\n"
+        } else if level == "reported" {
+            warnings += "⚠ " + id + " " + role + " 为执行端自报完成，未经独立格式或命令核验\n"
+        }
+        let stepMeta = ""
+        if s.lastAttemptId != "" && JSON.has(db.attempts, s.lastAttemptId) {
+            const att = copy(db.attempts[s.lastAttemptId])
+            const en = parseMs(field(att, "endedAt"))
+            if en > latestEnded { latestEnded = en }
+            const d = attemptDuration(att)
+            const p = field(att, "provider")
+            if p != "" { stepMeta += " · " + p }
+            if d != "" { stepMeta += " · " + d }
+        }
+        const text = String(s.lastResult)
+        const mark = level == "override" ? "!" : (level == "reported" ? "◐" : "✓")
+        rows += "  " + mark + " " + id + " " + role + stepMeta + " · " + basis(s) +
+            (blank(text) ? "" : " · " + oneLine(role == "test" ? lastLine(text) : text, 100)) + "\n"
+        if !blank(text) {
+            fallback = text
+            if role != "test" && role != "review" && role != "release" { result = text; mainStepId = id }
+        }
+    }
+    if mainStepId == "" { mainStepId = lastStepId }
+    if coding && !tested { warnings += "⚠ 代码改动没有经过核验命令验证\n" }
+    if coding && !reviewed { warnings += "⚠ 代码改动没有通过模型审核的记录\n" }
+
+    const startMs = parseMs(field(g, "startedAt") != "" ? field(g, "startedAt") : field(g, "createdAt"))
+    let statsLine = ""
+    if startMs > 0 && latestEnded > startMs { statsLine += "总耗时 " + formatDuration(latestEnded - startMs) }
+    if reworkTotal > 0 { statsLine += (statsLine == "" ? "" : " · ") + "自动返工 " + String(reworkTotal) + " 次" }
+    let out = "🏁 " + goalId + " " + oneLine(g.title, 100) + "：全部步骤已结束" + (statsLine == "" ? "" : "（" + statsLine + "）") + "\n" + warnings + rows
+    const files = filesLine(db, goalId)
+    if files != "" { out += files + "\n" }
+    if result == "" { result = fallback }
+    if result != "" { out += "最终成果：\n" + indent(clip(result, 16, 2000, "输入 res " + mainStepId + " 切入详情查看全文")) }
+
+    let next = ""
+    next += "  · 继续下一项或接着优化：直接输入文字告诉宫廷胡萝卜（会自动承接本次成果）\n"
+    if mainStepId != "" {
+        next += "  · 查看完整产出详情：输入 res " + mainStepId + "（全屏查看，按 Esc 返回）\n"
+    }
+    if overridden != "" {
+        next += "  · 若需返工处理放行项：输入 /no " + overridden + " <修改原因>\n"
+    }
+    if coding && !tested && db.config.verify == "" {
+        next += "  · 开启后续自动测试核验：输入 /verify <测试命令>\n"
+    }
+    if coding && !releasing {
+        next += "  · 检查代码并提交：确认 git diff 无误后按需提交；结束本次会话输入 q 或 Ctrl+D\n"
+    } else {
+        next += "  · 结束本次会话：输入 q 或按 Ctrl+D 退出\n"
+    }
+    return out + "接下来可以这样操作：\n" + next
+}

@@ -1,0 +1,79 @@
+import { replaceAll } from "std.string"
+import { bytes } from "./text"
+
+export fn validScope(s) {
+    return s == "preference" || s == "project" || s == "decision" || s == "task"
+}
+
+export fn findMemory(db, id) {
+    for i in 0..db.memories.length {
+        const m = JSON.parse(db.memories[i])
+        if m.id == id { return i }
+    }
+    return -1
+}
+
+export fn getMemory(db, id) {
+    const idx = findMemory(db, id)
+    if idx < 0 { throw "记忆不存在 #" + id }
+    return JSON.parse(db.memories[idx])
+}
+
+export fn memorySummary(db, nowMs, scopeFilter) {
+    if scopeFilter != "" && !validScope(scopeFilter) { throw "记忆分层可用 preference、project、decision、task" }
+    const items: string[] = []
+    let hiddenExpired = 0
+    let hiddenStale = 0
+    let hiddenInactive = 0
+    for i in 0..db.memories.length {
+        const m = JSON.parse(db.memories[i])
+        if scopeFilter != "" && m.scope != scopeFilter { continue }
+        if !m.active { hiddenInactive += 1; continue }
+        if m.expiresAt > 0 && nowMs >= m.expiresAt { hiddenExpired += 1; continue }
+        if m.source != "" {
+            if !JSON.has(db.tasks, m.source) { hiddenStale += 1; continue }
+            const src = db.tasks[m.source]
+            const rev = JSON.has(src, "rev") ? src.rev : 0
+            if src.state == "cancelled" || src.state == "merged" || rev != m.sourceRev { hiddenStale += 1; continue }
+        }
+        items.push(db.memories[i])
+    }
+    const parsed: string[] = []
+    const order: string[] = ["preference", "decision", "project", "task"]
+    for s in 0..order.length {
+        let j = items.length - 1
+        while j >= 0 {
+            const m = JSON.parse(items[j])
+            if m.scope == order[s] { parsed.push(items[j]) }
+            j -= 1
+        }
+    }
+    return { items: parsed, hiddenExpired, hiddenStale, hiddenInactive }
+}
+
+fn singleLine(text) {
+    return replaceAll(replaceAll(replaceAll(text, "\r", " "), "\n", " "), "\t", " ")
+}
+
+export fn memoryBlock(db, nowMs, relevantIds, maxBytes) {
+    if maxBytes <= 0 || db.memories.length == 0 { return "" }
+    const summary = memorySummary(db, nowMs, "")
+    if summary.items.length == 0 { return "" }
+    const rel = JSON.parse("{}")
+    for i in 0..relevantIds.length { rel[relevantIds[i]] = true }
+    const header = "## 工作区记忆（仅供参考，与当前任务冲突时以任务为准）\n"
+    let used = bytes(header)
+    if used >= maxBytes { return "" }
+    let body = ""
+    for i in 0..summary.items.length {
+        const m = JSON.parse(summary.items[i])
+        if m.scope == "task" && relevantIds.length > 0 && (m.source == "" || !JSON.has(rel, m.source)) { continue }
+        const srcTag = m.source == "" ? "" : " (来源 #" + m.source + ")"
+        const line = "- [" + m.scope + "] " + singleLine(m.key) + ": " + singleLine(m.content) + srcTag + "\n"
+        const cost = bytes(line)
+        if used + cost > maxBytes { continue }
+        used += cost
+        body += line
+    }
+    return body == "" ? "" : header + body
+}

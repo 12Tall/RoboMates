@@ -45,7 +45,7 @@ fn card(db, key, n) {
 }
 
 fn stateNames() {
-    return JSON.parse('{"waiting":"待答复","proposed":"待分派","approved":"已批准","running":"执行中","reported":"待验收","failed":"失败","merged":"已合并","done":"已验收","unverified":"待核实","cancelled":"已取消"}')
+    return JSON.parse('{"waiting":"待答复","proposed":"待分派","approved":"已批准","running":"执行中","reported":"待验收","failed":"失败","merged":"已合并","done":"已验收","unverified":"待核实","cancelled":"已取消","split":"已拆分"}')
 }
 
 fn two(n) { return n < 10 ? "0" + String(n) : String(n) }
@@ -136,7 +136,7 @@ fn members(db) {
 // 分享版只含数量，不写入原话、名称、模型和路径。
 fn shared(db) {
     const states = stateNames()
-    const keys: string[] = ["waiting", "proposed", "approved", "running", "reported", "unverified", "failed", "done", "merged", "cancelled"]
+    const keys: string[] = ["waiting", "proposed", "approved", "running", "reported", "unverified", "failed", "done", "merged", "cancelled", "split"]
     let rows = ""
     for i in 0..keys.length {
         let count = 0

@@ -1,0 +1,232 @@
+import { rejected } from "./agents"
+import { getTask } from "./store"
+
+fn pickOne(db, ids: string[], label) {
+    if ids.length == 1 { return ids[0] }
+    if db.focus != "" {
+        for i in 0..ids.length {
+            if ids[i] == db.focus { return db.focus }
+        }
+    }
+    let list = ""
+    for i in 0..ids.length {
+        if i > 0 { list += "、" }
+        list += "#" + ids[i]
+    }
+    throw "有多个" + label + "，请指定编号：" + list
+}
+
+export fn intakeAgent(db) {
+    if JSON.has(db, "intake") && db.intake.provider != "offline" { return db.intake }
+    if JSON.has(db.agents, "plan") && db.agents["plan"].provider != "offline" { return db.agents["plan"] }
+    return db.intake
+}
+
+export fn resolveSay(db, targetId: string) {
+    if targetId != "" {
+        const t = getTask(db, targetId)
+        if t.state != "waiting" { throw "任务 #" + targetId + " 当前没有待回答的问题" }
+        return targetId
+    }
+    const hits: string[] = []
+    for i in 0..db.ids.length {
+        if db.tasks[db.ids[i]].state == "waiting" { hits.push(db.ids[i]) }
+    }
+    if hits.length == 0 { throw "当前没有待回答的问题" }
+    return pickOne(db, hits, "待回答问题")
+}
+
+export fn resolveOk(db, targetId: string) {
+    if targetId != "" {
+        const t = getTask(db, targetId)
+        if t.state == "reported" { return { id: targetId, kind: rejected(t) ? "override" : "done" } }
+        if t.state == "proposed" { return { id: targetId, kind: "approve" } }
+        if t.state == "waiting" && t.question.indexOf("自动需求分析失败") == 0 { return { id: targetId, kind: "waive" } }
+        throw "任务 #" + targetId + " 当前无需 ok 确认"
+    }
+    const reported: string[] = []
+    const proposed: string[] = []
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "reported" { reported.push(t.id) }
+        else if t.state == "proposed" { proposed.push(t.id) }
+    }
+    if reported.length > 0 {
+        const id = pickOne(db, reported, "待验收任务")
+        return { id, kind: rejected(getTask(db, id)) ? "override" : "done" }
+    }
+    if proposed.length > 0 {
+        return { id: pickOne(db, proposed, "待批准任务"), kind: "approve" }
+    }
+    throw "当前没有需要 ok 的任务"
+}
+
+export fn resolveNo(db, targetId: string) {
+    if targetId != "" {
+        const t = getTask(db, targetId)
+        if t.state == "reported" && rejected(t) { return { id: targetId, kind: "rework" } }
+        if t.state == "reported" { return { id: targetId, kind: "reopen" } }
+        if t.state == "proposed" || t.state == "waiting" { return { id: targetId, kind: "cancel" } }
+        throw "任务 #" + targetId + " 当前无法执行 no"
+    }
+    const rejectedList: string[] = []
+    const reported: string[] = []
+    const pending: string[] = []
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "reported" && rejected(t) { rejectedList.push(t.id) }
+        else if t.state == "reported" { reported.push(t.id) }
+        else if t.state == "proposed" || t.state == "waiting" { pending.push(t.id) }
+    }
+    if rejectedList.length > 0 {
+        return { id: pickOne(db, rejectedList, "未通过审核"), kind: "rework" }
+    }
+    if reported.length > 0 {
+        return { id: pickOne(db, reported, "待处理成果"), kind: "reopen" }
+    }
+    if pending.length > 0 {
+        return { id: pickOne(db, pending, "待取消任务"), kind: "cancel" }
+    }
+    throw "当前没有需要 no 的任务"
+}
+
+fn hasId(list: string[], id: string): bool {
+    for i in 0..list.length {
+        if list[i] == id { return true }
+    }
+    return false
+}
+
+fn overlapPath(a: string, b: string): bool {
+    return a == b || a.indexOf(b + "/") == 0 || b.indexOf(a + "/") == 0
+}
+
+export fn isDone(db, t): bool {
+    if JSON.has(t, "stale") && t.stale { return false }
+    if t.state == "done" || t.state == "merged" { return true }
+    if t.state != "split" || !JSON.has(t, "children") || t.children.length == 0 { return false }
+    for i in 0..t.children.length {
+        if !isDone(db, getTask(db, t.children[i])) { return false }
+    }
+    return true
+}
+
+fn depsDone(db, t) {
+    for i in 0..t.requires.length {
+        if !isDone(db, getTask(db, t.requires[i])) { return false }
+    }
+    return true
+}
+
+fn canRun(db, t): bool {
+    let active = 0
+    for i in 0..db.ids.length {
+        const other = db.tasks[db.ids[i]]
+        if other.state != "running" { continue }
+        active += 1
+        const sameQuality = (t.agent == "test" || t.agent == "review") && (other.agent == "test" || other.agent == "review")
+        if sameQuality || other.agent == t.agent || (t.topic != "" && t.topic == other.topic) { return false }
+        for m in 0..t.files.length {
+            for n in 0..other.files.length {
+                if overlapPath(t.files[m], other.files[n]) { return false }
+            }
+        }
+    }
+    if db.config.parallel > 0 && active >= db.config.parallel { return false }
+    if db.config.maxruns > 0 && db.metrics.total + active >= db.config.maxruns { return false }
+    return true
+}
+
+fn depRunning(db, sourceId: string, excludeId: string): bool {
+    for i in 0..db.ids.length {
+        const other = db.tasks[db.ids[i]]
+        if other.id == excludeId || other.state != "running" { continue }
+        for j in 0..other.requires.length {
+            if other.requires[j] == sourceId { return true }
+        }
+    }
+    return false
+}
+
+fn autoReworkSource(db, t) {
+    if t.requires.length != 1 { return null }
+    let cur = t.requires[0]
+    for step in 0..8 {
+        const prev = getTask(db, cur)
+        if prev.agent != "test" && prev.agent != "review" { return prev }
+        if prev.requires.length != 1 { break }
+        cur = prev.requires[0]
+    }
+    return getTask(db, t.requires[0])
+}
+
+fn isHeld(db, t): bool {
+    if JSON.has(db, "held") && db.held != null { return true }
+    if JSON.has(t, "held") && t.held != null { return true }
+    if JSON.has(t, "source") && t.source != "" && JSON.has(db.tasks, t.source) {
+        const p = db.tasks[t.source]
+        if JSON.has(p, "held") && p.held != null { return true }
+    }
+    return false
+}
+
+// 返回下一步可自动推进的动作；需要人工拍板时返回 null。
+export fn nextAutoBusy(db, busyIds: string[], busyIntake: bool) {
+    const verifyCmd = JSON.has(db.config, "verify") ? db.config.verify : ""
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if isHeld(db, t) { continue }
+        const isStale = JSON.has(t, "stale") && t.stale
+        const needVerify = verifyCmd != "" && t.agent == "test" && (!JSON.has(t, "evidence") || t.evidence == null || t.evidence.exit != 0)
+        const onlineRun = t.run != null && t.run.provider != "offline" && t.run.provider != "skill"
+        const statusDone = !onlineRun || (JSON.has(t, "runStatus") && t.runStatus == "done")
+        if t.state == "reported" && !isStale && !needVerify && statusDone && !rejected(t) && t.agent != "release" {
+            return { kind: "done", id: t.id, note: "自动验收通过" }
+        }
+        if t.state == "reported" && t.verdict == "fail" && t.requires.length == 1 {
+            const src = autoReworkSource(db, t)
+            if src != null {
+                const rev = JSON.has(src, "rev") ? src.rev : 0
+                if rev < 2 && !depRunning(db, src.id, t.id) { return { kind: "rework", id: t.id, note: "" } }
+            }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if isHeld(db, t) { continue }
+        if (t.agent == "test" || t.agent == "review") && t.state == "done" && JSON.has(t, "stale") && t.stale && depsDone(db, t) {
+            return { kind: "reopen", id: t.id, note: "前置已更新，自动重开复核" }
+        }
+    }
+    const onlineIntake = intakeAgent(db).provider != "offline"
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if isHeld(db, t) { continue }
+        const isRoot = !JSON.has(t, "source") || t.source == ""
+        if onlineIntake && t.state == "proposed" && t.pending && isRoot && !busyIntake && !hasId(busyIds, t.id) {
+            return { kind: "intake", id: t.id, note: "" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if isHeld(db, t) { continue }
+        const isRoot = !JSON.has(t, "source") || t.source == ""
+        const needWaitIntake = onlineIntake && t.pending && isRoot
+        if t.state == "proposed" && t.question == "" && !needWaitIntake && t.agent != "release" {
+            return { kind: "approve", id: t.id, note: "" }
+        }
+    }
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if isHeld(db, t) { continue }
+        if t.state == "approved" && depsDone(db, t) && canRun(db, t) {
+            return { kind: "run", id: t.id, note: "" }
+        }
+    }
+    return null
+}
+
+export fn nextAuto(db) {
+    const empty: string[] = []
+    return nextAutoBusy(db, empty, false)
+}

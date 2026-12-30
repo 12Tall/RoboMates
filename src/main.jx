@@ -1,17 +1,30 @@
 import { argCount, arg, setExitCode } from "std.process"
+import { runProcess } from "std.os"
 import { makeDir, readText } from "std.fs"
 import { readStdin, writeStderr } from "std.io"
+import { utf8Length } from "std.unicode"
 import { getTask, snapshot, refresh, commit } from "./store"
-import { argumentsFor, invoke, rejected, reviewing, verdictOf, workerPrompt } from "./agents"
-import { prompt } from "./carrot"
-import { collect, parseAdvice } from "./collector"
-import { toolCommand, step, skillResult } from "./tools"
+import { argumentsFor, argumentsForRole, argumentsForTask, fallbackTarget, invoke, invokeDir, permissionOf, rejected, reviewing, statusOf, verdictOf, workdir, workerPrompt } from "./agents"
+import { prompt, token } from "./carrot"
+import { collect, completeIntake, parseAdvice } from "./collector"
+import { toolCommand, step, skillResult, skillCommand } from "./tools"
+import { getMemory, memorySummary } from "./memory"
 import { createSpace, space, listSpaces } from "./workspace"
 import { member } from "./roles"
 import { board } from "./board"
-import { doctor } from "./doctor"
+import { doctor, metrics, detectProviders, allOffline, recommendTarget, swapTargets } from "./doctor"
+import { renderTree } from "./view"
+import { runTui } from "./tui"
+import { autoSetupV2, executeInput as v2Exec, fileExists as v2FileExists } from "./v2/command"
+import { pump as v2Pump } from "./v2/engine"
+import { load as v2Load } from "./v2/log"
+import { migrateV1 } from "./v2/migrate"
+import { cards as v2Cards, goalDoneKey as v2GoalDoneKey } from "./v2/notice"
+import { renderCard as v2RenderCard, renderGoalReport as v2RenderGoalReport, renderStatus as v2RenderStatus } from "./v2/render"
+import { runLoop as v2RunLoop } from "./v2/ui"
+import { intakeAgent, nextAuto, resolveNo, resolveOk, resolveSay } from "./pilot"
 import { blank, excerpt, quotient } from "./text"
-import { monotonicNanos } from "std.time"
+import { monotonicNanos, unixMillis } from "std.time"
 
 fn optional(n) {
     if n >= argCount() { return "" }
@@ -35,23 +48,22 @@ fn input() {
 
 fn output(t) { print(JSON.stringify(t)) }
 
-// 全文留在 runs 目录，事件只记摘录。读不出文本时仍保留文件供人工核对。
-fn collectResult(root, artifact) {
-    const text, err = readText(root + "/" + artifact, 1048576)
-    if err == "NotFound" { return "" }
-    if err != null { return "成果未能读入（" + err + "），请查看 " + artifact }
-    if blank(text) { return "" }
-    return excerpt(text, 4000)
-}
-
-fn execute(root, db, id) {
+fn executeTask(root, db, id, emitJson: bool) {
     const t = getTask(db, id)
     const a = db.agents[t.agent]
+    let provider = a.provider
+    let model = a.model
     let status = 1
     let note = ""
     let artifact = ""
     let empty = false
     let verdict = ""
+    let runStatus = ""
+    let permRequest = null
+    let bytesIn = 0
+    let bytesOut = 0
+    let fallbackUsed = false
+    let primary = JSON.parse("{}")
     const began = monotonicNanos()
     try {
         if a.provider == "skill" {
@@ -59,29 +71,56 @@ fn execute(root, db, id) {
             for i in 0..t.attachments.length {
                 content += "\n" + JSON.parse(t.attachments[i]).text
             }
+            bytesIn = utf8Length(content)
             note = skillResult(root, a.model, content)
+            bytesOut = utf8Length(note)
             status = 0
             empty = blank(note)
         } else if a.provider == "offline" {
             note = "离线任务单，未调用模型：" + workerPrompt(db, a, t, 200000)
             status = 0
         } else {
-            const args = argumentsFor(a.provider, a.model, workerPrompt(db, a, t, db.config.context))
+            const message = workerPrompt(db, a, t, db.config.context)
+            const dir = workdir(db, t)
             const _, dirError = makeDir(root + "/runs")
             if dirError != null && dirError != "AlreadyExists" { throw dirError }
-            artifact = "runs/" + id + "-" + t.version + ".txt"
-            status = invoke(db, args, root + "/" + artifact)
-            note = collectResult(root, artifact)
-            empty = note == ""
-            if status == 0 && !empty && reviewing(t) {
-                const full, unread = readText(root + "/" + artifact, 1048576)
-                verdict = unread == null ? verdictOf(full) : "unknown"
+            const base = "runs/" + id + "-" + t.version
+            const grants: string[] = JSON.has(t, "grants") ? t.grants : []
+            for attempt in 0..2 {
+                artifact = base + (attempt == 0 ? ".txt" : "-fallback.txt")
+                const args = argumentsForTask(provider, model, message, t.agent, grants)
+                status = 1
+                status = invokeDir(db, args, root + "/" + artifact, dir)
+                bytesIn += utf8Length(message)
+                const full, err = readText(root + "/" + artifact, 16777216)
+                if status == 0 && err != null && err != "NotFound" { throw err }
+                const raw = err == null ? full : ""
+                bytesOut += utf8Length(raw)
+                empty = blank(raw)
+                note = empty ? "" : excerpt(raw, 4000)
+                if attempt == 0 && (status != 0 || empty) && db.config.autofallback == "on" && db.config.fallback != "" {
+                    primary = { provider, model, exit: status, empty, artifact }
+                    const f = fallbackTarget(db.config.fallback)
+                    provider = f.provider
+                    model = f.model
+                    fallbackUsed = true
+                    continue
+                }
+                if status == 0 && !empty {
+                    if reviewing(t) { verdict = verdictOf(raw) }
+                    runStatus = statusOf(raw)
+                    if runStatus == "need_permission" { permRequest = permissionOf(raw) }
+                }
+                break
             }
             if status == 124 { note = "超过 " + String(db.config.timeout) + " 秒，已停止。" + note }
             else if status != 0 { note = "CLI exit " + String(status) + "。" + note }
             else if empty { note = "CLI exit 0，没有返回内容" }
         }
-    } catch (err) { note = String(err) }
+    } catch (err) {
+        status = 1
+        note = String(err)
+    }
     if JSON.stringify(note).length > 230000 {
         note = "结果超过单条事件上限，请拆分任务"
         status = 1
@@ -94,10 +133,35 @@ fn execute(root, db, id) {
     end.note = note
     end.empty = empty
     end.verdict = verdict
-    end.run = { provider: a.provider, model: a.model, exit: status, ms: String(quotient(monotonicNanos() - began, 1000000)), artifact }
+    end.runStatus = runStatus
+    end.permRequest = permRequest
+    end.run = { provider, model, exit: status, ms: String(quotient(monotonicNanos() - began, 1000000)), artifact, bytesIn, bytesOut, fallbackUsed, primary }
     const after = commit(root, end)
-    output(getTask(after, id))
+    if emitJson { output(getTask(after, id)) }
     return status
+}
+
+fn execute(root, db, id) {
+    return executeTask(root, db, id, true)
+}
+
+fn cleanTaskDir(root, id, reason) {
+    if blank(reason) { throw "请填写清理原因" }
+    const db = snapshot(root)
+    refresh(db)
+    const t = getTask(db, id)
+    if t.state == "running" { throw "任务执行中，不能清理工作目录" }
+    const work = root + "/work"
+    const s1, e1 = runProcess("/usr/bin/test", ["-L", work])
+    if e1 != null { throw e1 }
+    if s1 == 0 { throw "工作目录不能是符号链接" }
+    const target = work + "/task-" + t.id
+    const s2, e2 = runProcess("/usr/bin/test", ["-L", target])
+    if e2 != null { throw e2 }
+    if s2 == 0 { throw "任务目录不能是符号链接" }
+    const s3, e3 = runProcess("/bin/rm", ["-rf", target])
+    if e3 != null { throw e3 }
+    if s3 != 0 { throw "清理目录失败" }
 }
 
 // 领取前检查长度。超限时任务仍是 approved，可调整后再执行。
@@ -109,6 +173,168 @@ fn preflight(root, id) {
     if t.state == "approved" && a.provider != "skill" && a.provider != "offline" { workerPrompt(db, a, t, db.config.context) }
 }
 
+fn roleBusy(db, role: string): bool {
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.agent == role && (t.state == "approved" || t.state == "running") { return true }
+    }
+    return false
+}
+
+fn printResult(root, db, id: string) {
+    let targetId = id
+    if targetId == "" {
+        let i = db.ids.length - 1
+        while i >= 0 {
+            const candidate = getTask(db, db.ids[i])
+            if candidate.run != null || candidate.result != "" {
+                targetId = candidate.id
+                break
+            }
+            i -= 1
+        }
+    }
+    if targetId == "" {
+        print("暂无执行结果。")
+        return
+    }
+    const t = getTask(db, targetId)
+    let prov = ""
+    let ms = ""
+    let artifact = ""
+    if t.run != null {
+        prov = t.run.provider + (t.run.model == "" ? "" : ":" + t.run.model)
+        ms = t.run.ms + "ms"
+        artifact = t.run.artifact
+    }
+    print("── #" + t.id + " [" + t.state + "] " + t.agent + (prov == "" ? "" : " · " + prov) + (ms == "" ? "" : " · " + ms) + " ──")
+    print("需求：" + excerpt(t.text, 80))
+    if artifact != "" { print("输出文件：" + root + "/" + artifact) }
+    if t.result != "" { print(excerpt(t.result, 1200)) }
+    else { print("（暂无输出内容）") }
+}
+
+fn runSetup(root, mode: string) {
+    const available = detectProviders()
+    const db = snapshot(root)
+    refresh(db)
+    const offline = allOffline(db)
+    const roles: string[] = []
+    const providers: string[] = []
+    const models: string[] = []
+    for i in 0..db.names.length {
+        const role = db.names[i]
+        const a = db.agents[role]
+        if a.temporary { continue }
+        const rec = recommendTarget(role, available)
+        roles.push(role)
+        providers.push(rec.provider)
+        models.push(rec.model)
+    }
+    if mode == "--check" {
+        let planJson = "["
+        for i in 0..roles.length {
+            if i > 0 { planJson += "," }
+            planJson += JSON.stringify({ role: roles[i], provider: providers[i], model: models[i] })
+        }
+        planJson += "]"
+        print("{\"available\":" + JSON.stringify(available) + ",\"allOffline\":" + JSON.stringify(offline) + ",\"plan\":" + planJson + "}")
+        return 0
+    }
+    if available.length == 0 {
+        print("未检测到可用的执行端（claude / agy / codex / pi）。")
+        return 1
+    }
+    let boundCount = 0
+    for i in 0..roles.length {
+        if roleBusy(db, roles[i]) { continue }
+        commit(root, { kind: "bind", id: roles[i], provider: providers[i], model: models[i] })
+        boundCount += 1
+    }
+    const intakeRec = recommendTarget("intake", available)
+    commit(root, { kind: "bind", id: "intake", provider: intakeRec.provider, model: intakeRec.model })
+    print("已完成推荐绑定（" + String(boundCount) + " 个角色）：")
+    for i in 0..roles.length {
+        const m = models[i] == "" ? "" : ":" + models[i]
+        print("  " + roles[i] + " → " + providers[i] + m)
+    }
+    return 0
+}
+
+fn runUse(root, provider: string, model: string) {
+    const db = snapshot(root)
+    refresh(db)
+    const actualModel = (provider == "claude" && model == "") ? "opus" : model
+    let boundCount = 0
+    for i in 0..db.names.length {
+        const role = db.names[i]
+        const a = db.agents[role]
+        if a.temporary || roleBusy(db, role) { continue }
+        commit(root, { kind: "bind", id: role, provider, model: actualModel })
+        boundCount += 1
+    }
+    commit(root, { kind: "bind", id: "intake", provider, model: actualModel })
+    const label = provider + (actualModel == "" ? "" : ":" + actualModel)
+    print("已将 " + String(boundCount) + " 个常设角色绑定到 " + label)
+    return 0
+}
+
+fn pilotLoop(root, title) {
+    let lastRan = ""
+    let modelCalls = 0
+    for step in 0..128 {
+        const db = snapshot(root)
+        refresh(db)
+        const act = nextAuto(db)
+        if act == null {
+            print(renderTree(db, title))
+            if lastRan != "" { printResult(root, db, lastRan) }
+            return 0
+        }
+        if act.kind == "intake" {
+            if modelCalls >= 32 { break }
+            modelCalls += 1
+            const t = getTask(db, act.id)
+            const a = intakeAgent(db)
+            const label = a.provider + (a.model == "" ? "" : ":" + a.model)
+            print("⠹ #" + act.id + " intake 需求分析中 [" + label + "]...")
+            const _, dirErr = makeDir(root + "/runs")
+            if dirErr != null && dirErr != "AlreadyExists" { throw dirErr }
+            const outPath = root + "/runs/intake-" + act.id + "-" + t.version + (db.focusVersion == "" ? "" : "-f" + db.focusVersion) + ".txt"
+            const args = argumentsFor(a.provider, a.model, prompt(db, t))
+            const status = invokeDir(db, args, outPath, db.cwd)
+            const full, err = readText(outPath, 1048576)
+            const raw = err == null ? full : ""
+            completeIntake(root, act.id, token(db, t), db.focusVersion, status, raw)
+        } else if act.kind == "run" {
+            if modelCalls >= 32 { break }
+            modelCalls += 1
+            preflight(root, act.id)
+            const t = getTask(db, act.id)
+            const a = db.agents[t.agent]
+            const label = a.provider + (a.model == "" ? "" : ":" + a.model)
+            print("⠹ #" + act.id + " " + t.agent + " 执行中 [" + label + "]...")
+            const res = commit(root, { kind: "run", id: act.id })
+            executeTask(root, res, act.id, false)
+            lastRan = act.id
+        } else {
+            const ev = JSON.parse("{}")
+            ev.kind = act.kind
+            ev.id = act.id
+            if act.kind == "done" { ev.note = act.note }
+            else if act.kind == "reopen" { ev.token = getTask(db, act.id).version; ev.note = act.note }
+            else if act.kind == "rework" { ev.target = "" }
+            else if act.kind == "approve" { ev.agent = "" }
+            commit(root, ev)
+        }
+    }
+    const finalDb = snapshot(root)
+    refresh(finalDb)
+    print(renderTree(finalDb, title))
+    if lastRan != "" { printResult(root, finalDb, lastRan) }
+    return 0
+}
+
 fn main() {
     let root = ".robomet"
     let n = 0
@@ -117,19 +343,34 @@ fn main() {
     if optional(n) == "--workspace" { workspace = need(n + 1); n += 2 }
     const op = optional(n)
     if op == "" || op == "help" {
-        print("🥕 RoboMates · 群英荟萃 · 宫廷胡萝卜   [--home DIR] COMMAND")
-        print("workspace create ID TITLE | workspace list | --workspace ID COMMAND | workspace show")
-        print("board FILE.html [team|tasks] [light] [share]")
-        print("config [KEY VALUE] | doctor | cancel ID REASON | unafter ID PREREQUISITE | waive ID REASON")
-        print("rework REVIEW_ID [SOURCE_ID] | override REVIEW_ID REASON")
-        print("expert NAME SPECIALTY [PROVIDER] [MODEL] | bind ROLE PROVIDER [MODEL] | after ID PREREQUISITE")
-        print("init | add TEXT|- [TOPIC] | list | show ID | focus ID | agents")
-        print("ask ID QUESTION | answer ID TEXT | merge ID TARGET | priority ID P0..P3")
-        print("agent NAME PROVIDER ROLE [MODEL] | approve ID [NAME] | run ID | reopen ID VERSION NOTE")
-        print("prompt ID | preview ID PROVIDER [MODEL] | advise ID PROVIDER [MODEL] | suggest ID [FILE]")
-        print("collect|watch PROVIDER [MODEL] > FILE | rethink ID | done ID EVIDENCE")
-        print("tools | call CHAIN TEXT | fuse NAME CHAIN | export NAME FILE.jx")
-        print("step SESSION FUNCTION [INITIAL_TEXT] | agent NAME skill ROLE TOOL")
+        if optional(n + 1) == "all" {
+            print("🥕 RoboMates · 群英荟萃 · 宫廷胡萝卜   [--home DIR] COMMAND")
+            print("workspace create ID TITLE | workspace list | --workspace ID COMMAND | workspace show")
+            print("board FILE.html [team|tasks] [light] [share]")
+            print("config [KEY VALUE] | doctor | metrics | cancel ID REASON | unafter ID PREREQUISITE | waive ID REASON")
+            print("split ID ROLE,ROLE,... | files ID PATH,PATH,... | clean ID REASON")
+            print("rework REVIEW_ID [SOURCE_ID] | override REVIEW_ID REASON")
+            print("expert NAME SPECIALTY [PROVIDER] [MODEL] | bind ROLE PROVIDER [MODEL] | after ID PREREQUISITE")
+            print("init | add TEXT|- [TOPIC] | list | show ID | focus ID | agents")
+            print("ask ID QUESTION | answer ID TEXT | merge ID TARGET | priority ID P0..P3")
+            print("agent NAME PROVIDER ROLE [MODEL] | approve ID [NAME] | run ID | reopen ID VERSION NOTE")
+            print("prompt ID | preview ID PROVIDER [MODEL] | advise ID PROVIDER [MODEL] | suggest ID [FILE]")
+            print("collect|watch PROVIDER [MODEL] > FILE | rethink ID | done ID EVIDENCE")
+            print("tools | call CHAIN TEXT | fuse NAME CHAIN | export NAME FILE.jx")
+            print("skill info NAME | skill disable NAME REASON | skill enable NAME")
+            print("remember SCOPE KEY CONTENT [SOURCE|-] [TTL_HOURS] | memories [SCOPE] | forget ID REASON")
+            print("step SESSION FUNCTION [INITIAL_TEXT] | agent NAME skill ROLE TOOL")
+            return 0
+        }
+        print("🥕 RoboMates (rbm) · 直接运行 rbm 进入 TUI 大循环（底部常驻输入，后台不中断）")
+        print("  status | ls          查看任务树与进度（无需序号）")
+        print("  go [需求文本]        创建或自动推进全部就绪任务")
+        print("  ok [备注]            批准或验收当前待处理任务")
+        print("  no <原因>            打回返工或取消当前任务")
+        print("  say <内容>           回答当前待追问的问题")
+        print("  res [ID]             查看最近（或指定）任务的执行结果")
+        print("  setup | use <端>     自动检测并按推荐绑定 / 一键绑定执行端")
+        print("  doctor | help all    环境检查 / 查看全部底层命令")
         return 0
     }
     const _, err = makeDir(root)
@@ -165,13 +406,185 @@ fn main() {
         toolCommand(root, op, id, value)
         return 0
     }
-    if op == "doctor" || (op == "config" && id == "") || op == "agents" || op == "list" || op == "show" || op == "prompt" || op == "preview" || op == "advise" {
+    if op == "skill" {
+        skillCommand(root, need(n + 1), need(n + 2), optional(n + 3))
+        return 0
+    }
+    if op == "v2" {
+        const v2root = root + "/v2"
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        if !v2FileExists(v2root + "/events/1.json") && v2FileExists(root + "/1.json") {
+            print(migrateV1(root, v2root, wsCwd, ws.title))
+        }
+        return v2RunLoop(v2root, wsCwd, ws.title)
+    }
+    if op == "v2-engine-dir" {
+        v2Pump(need(n + 1), need(n + 2), need(n + 3), false)
+        return 0
+    }
+    if op == "v2-engine" {
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        v2Pump(root + "/v2", wsCwd, ws.title, false)
+        return 0
+    }
+    if op == "migrate" {
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        print(migrateV1(root, root + "/v2", wsCwd, ws.title))
+        return 0
+    }
+    if op == "v2-status" {
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        print(v2RenderStatus(v2Load(root + "/v2", wsCwd, ws.title), false))
+        return 0
+    }
+    if op == "v2-go" {
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        const before = v2Load(root + "/v2", wsCwd, ws.title)
+        const reported = JSON.parse("{}")
+        for i in 0..before.goalIds.length {
+            const key = v2GoalDoneKey(before, String(before.goalIds[i]))
+            if key != "" { reported[key] = true }
+        }
+        v2Pump(root + "/v2", wsCwd, ws.title, true)
+        const after = v2Load(root + "/v2", wsCwd, ws.title)
+        print(v2RenderStatus(after, false))
+        for i in 0..after.goalIds.length {
+            const gid = String(after.goalIds[i])
+            const key = v2GoalDoneKey(after, gid)
+            if key != "" && !JSON.has(reported, key) { print(v2RenderGoalReport(after, gid, false)) }
+        }
+        const pending = v2Cards(after)
+        for i in 0..pending.length { print(v2RenderCard(pending[i], false, false)) }
+        return 0
+    }
+    if op == "v2-cmd" {
+        const wsCwd = workspace == "" ? "." : root + "/work"
+        let cmdLine = ""
+        for i in (n + 1)..argCount() {
+            if i > n + 1 { cmdLine += " " }
+            cmdLine += need(i)
+        }
+        const res = v2Exec(root + "/v2", wsCwd, ws.title, cmdLine)
+        for i in 0..res.lines.length { print(res.lines[i]) }
+        return 0
+    }
+    if op == "tui" || op == "loop" {
+        return runTui(root, ws.title)
+    }
+    if op == "status" || op == "ls" {
+        if v2FileExists(root + "/v2/events/1.json") {
+            const wsCwd = workspace == "" ? "." : root + "/work"
+            print(v2RenderStatus(v2Load(root + "/v2", wsCwd, ws.title), false))
+            return 0
+        }
+        const db = snapshot(root)
+        refresh(db)
+        print(renderTree(db, ws.title))
+        return 0
+    }
+    if op == "setup" {
+        if id != "--check" && v2FileExists(root + "/v2/events/1.json") {
+            const wsCwd = workspace == "" ? "." : root + "/work"
+            print(autoSetupV2(root + "/v2", wsCwd, ws.title, true))
+            return 0
+        }
+        return runSetup(root, id)
+    }
+    if op == "use" {
+        if v2FileExists(root + "/v2/events/1.json") {
+            const wsCwd = workspace == "" ? "." : root + "/work"
+            const res = v2Exec(root + "/v2", wsCwd, ws.title, "/use " + need(n + 1) + (optional(n + 2) == "" ? "" : " " + optional(n + 2)))
+            for i in 0..res.lines.length { print(res.lines[i]) }
+            return 0
+        }
+        return runUse(root, need(n + 1), optional(n + 2))
+    }
+    if op == "swap" {
+        const a = optional(n + 1)
+        const b = optional(n + 2)
+        const db = snapshot(root)
+        refresh(db)
+        const sw = swapTargets(db, a, b)
+        commit(root, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
+        commit(root, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel })
+        const lblA = sw.aProvider + (sw.aModel == "" ? "" : ":" + sw.aModel)
+        const lblB = sw.bProvider + (sw.bModel == "" ? "" : ":" + sw.bModel)
+        print("⇄ 已互换角色绑定：" + sw.a + " → " + lblA + " | " + sw.b + " → " + lblB)
+        return 0
+    }
+    if op == "res" {
+        const db = snapshot(root)
+        refresh(db)
+        printResult(root, db, id)
+        return 0
+    }
+    if op == "go" {
+        if id != "" { commit(root, { kind: "add", text: id, topic: value }) }
+        return pilotLoop(root, ws.title)
+    }
+    if op == "_input" {
+        const line = need(n + 1)
+        const db = snapshot(root)
+        refresh(db)
+        let answered = false
+        try {
+            const wid = resolveSay(db, "")
+            commit(root, { kind: "answer", id: wid, text: line })
+            answered = true
+        } catch (err) {
+            if String(err) != "当前没有待回答的问题" { throw err }
+        }
+        if !answered { commit(root, { kind: "add", text: line, topic: "" }) }
+        return pilotLoop(root, ws.title)
+    }
+    if op == "ok" {
+        const db = snapshot(root)
+        refresh(db)
+        const picked = resolveOk(db, "")
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "approve" { ev.agent = "" }
+        else { ev.note = id == "" ? "已验收" : id }
+        commit(root, ev)
+        return pilotLoop(root, ws.title)
+    }
+    if op == "no" {
+        const reason = need(n + 1)
+        const db = snapshot(root)
+        refresh(db)
+        const picked = resolveNo(db, "")
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "rework" { ev.target = "" }
+        else if picked.kind == "reopen" { ev.token = getTask(db, picked.id).version; ev.note = reason }
+        else { ev.note = reason }
+        commit(root, ev)
+        return pilotLoop(root, ws.title)
+    }
+    if op == "say" {
+        const text = need(n + 1)
+        const db = snapshot(root)
+        refresh(db)
+        const wid = resolveSay(db, "")
+        commit(root, { kind: "answer", id: wid, text })
+        return pilotLoop(root, ws.title)
+    }
+    if op == "memories" {
+        const db = snapshot(root)
+        refresh(db)
+        output(memorySummary(db, unixMillis(), id))
+        return 0
+    }
+    if op == "doctor" || op == "metrics" || (op == "config" && id == "") || op == "agents" || op == "list" || op == "show" || op == "prompt" || op == "preview" || op == "advise" {
         const db = snapshot(root)
         refresh(db)
         if op == "doctor" { return doctor(root, db) }
+        if op == "metrics" { metrics(db); return 0 }
         if op == "config" { output(db.config); return 0 }
         if op == "agents" {
-            output({ workspace: ws.title, collector: member("intake"), workers: db.agents })
+            output({ workspace: ws.title, collector: db.intake, workers: db.agents })
             return 0
         }
         if op == "list" {
@@ -209,7 +622,6 @@ fn main() {
         e.role = need(n + 2)
         e.provider = optional(n + 3) == "" ? "offline" : optional(n + 3)
         e.model = optional(n + 4)
-        if e.provider == "skill" { skillResult(root, e.model, "") }
     } else if op == "bind" {
         e.provider = need(n + 2)
         e.model = optional(n + 3)
@@ -219,8 +631,26 @@ fn main() {
         e.provider = need(n + 2)
         e.role = need(n + 3)
         e.model = optional(n + 4)
-        if e.provider == "skill" { skillResult(root, e.model, "") }
-    } else if op == "ask" || op == "answer" || op == "priority" || op == "config" { e.text = need(n + 2) }
+    } else if op == "remember" {
+        e.scope = need(n + 1)
+        e.key = need(n + 2)
+        e.text = need(n + 3)
+        const src = optional(n + 4)
+        e.source = (src == "" || src == "-") ? "" : src
+        const ttlRaw = optional(n + 5)
+        let ttlHours = 0
+        if ttlRaw != "" {
+            if ttlRaw.length > 5 { throw "有效期小时数须在 0..87600" }
+            for i in 0..ttlRaw.length {
+                if "0123456789".indexOf(ttlRaw[i]) < 0 { throw "有效期小时数须在 0..87600" }
+            }
+            for i in 0..ttlRaw.length { ttlHours = ttlHours * 10 + "0123456789".indexOf(ttlRaw[i]) }
+            if ttlHours > 87600 { throw "有效期小时数须在 0..87600" }
+        }
+        e.expiresAt = ttlHours == 0 ? 0 : unixMillis() + i64(ttlHours) * 3600000
+    } else if op == "forget" {
+        e.note = need(n + 2)
+    } else if op == "ask" || op == "answer" || op == "priority" || op == "config" || op == "split" || op == "files" { e.text = need(n + 2) }
     else if op == "merge" { e.target = need(n + 2) }
     else if op == "suggest" {
         if value == "" { e.advice = parseAdvice(input()) }
@@ -232,13 +662,15 @@ fn main() {
     } else if op == "rework" { e.target = value }
     else if op == "approve" { e.agent = value }
     else if op == "reopen" { e.token = need(n + 2); e.note = need(n + 3) }
-    else if op == "done" || op == "cancel" || op == "waive" || op == "override" { e.note = need(n + 2) }
+    else if op == "done" || op == "cancel" || op == "waive" || op == "override" || op == "clean" { e.note = need(n + 2) }
     else if op != "focus" && op != "run" && op != "rethink" { throw "未知命令" }
     if op == "run" { preflight(root, id) }
+    if op == "clean" { cleanTaskDir(root, id, e.note) }
     const result = commit(root, e)
     if op == "run" { return execute(root, result, id) }
     if op == "config" { output(result.config); return 0 }
     if op == "agent" || op == "expert" || op == "bind" { output(result.agents[id]) }
+    else if op == "remember" || op == "forget" { output(getMemory(result, e.id)) }
     else { output(getTask(result, e.id)) }
     return 0
 }

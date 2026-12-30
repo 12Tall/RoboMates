@@ -1,0 +1,436 @@
+// v2 提示词构造：总管多轮对话上下文与角色步骤任务单。
+import { readText } from "std.fs"
+import { member } from "../roles"
+import { blank, bytes, ends, excerpt } from "../text"
+import { diffExcerpt } from "./evidence"
+import { envPromptBlock } from "./env"
+import { goalFiles, resultBody } from "./notice"
+import { activeConstraints, openAsks, whole } from "./policy"
+import { readFileTail } from "./worker"
+
+fn stepOutput(db, step): string {
+    if step.lastAttemptId != "" && JSON.has(db.attempts, step.lastAttemptId) {
+        const att = db.attempts[step.lastAttemptId]
+        if att.outFile != "" {
+            const raw, err = readText(att.outFile, 1048576)
+            if err == null {
+                if !blank(raw) { return raw }
+            }
+        }
+    }
+    return step.lastResult
+}
+
+fn collectAncestors(db, step): string[] {
+    const out: string[] = []
+    const seen = JSON.parse("{}")
+    for i in 0..step.needs.length {
+        const nid = step.needs[i]
+        if !JSON.has(seen, nid) { seen[nid] = true; out.push(nid) }
+    }
+    let pos = 0
+    while pos < out.length {
+        const cur = db.steps[out[pos]]
+        pos += 1
+        if cur == null { continue }
+        for i in 0..cur.needs.length {
+            const nid = cur.needs[i]
+            if !JSON.has(seen, nid) { seen[nid] = true; out.push(nid) }
+        }
+    }
+    return out
+}
+
+fn goalSummaryText(db, g, maxChars: i32): string {
+    let best = ""
+    let fallback = ""
+    for i in 0..g.stepIds.length {
+        const s = db.steps[g.stepIds[i]]
+        if s == null || blank(String(s.lastResult)) { continue }
+        fallback = String(s.lastResult)
+        if s.role != "test" && s.role != "review" && s.role != "release" { best = String(s.lastResult) }
+    }
+    const chosen = best != "" ? best : fallback
+    return chosen == "" ? "" : excerpt(chosen, maxChars)
+}
+
+fn formatFilesBrief(db, goalId: string, maxFiles: i32): string {
+    const info = goalFiles(db, goalId, maxFiles)
+    if info.names.length == 0 { return "" }
+    let out = ""
+    for i in 0..info.names.length {
+        if i > 0 { out += "、" }
+        out += info.names[i]
+    }
+    if info.partial { out += " 等" }
+    return out
+}
+
+export fn buildTurnPrompt(db, msgIds: string[], nonce: string): string {
+    const limit = db.config.context >= 4096 ? db.config.context : 49152
+    // 收集进行中/待启动目标 + 最近 3 个已完成目标（带成果摘要与变更文件），更早目标折叠为单行，防止失忆又避免膨胀。
+    const doneIndices: i32[] = []
+    for i in 0..db.goalIds.length {
+        if db.goals[db.goalIds[i]].state == "done" { doneIndices.push(i) }
+    }
+    const recentDoneStart = doneIndices.length > 3 ? doneIndices[doneIndices.length - 3] : 0
+    let goalBlock = ""
+    for i in 0..db.goalIds.length {
+        const g = db.goals[db.goalIds[i]]
+        if g.state == "cancelled" { continue }
+        if g.state == "done" && i < recentDoneStart {
+            if bytes(goalBlock) < 7600 { goalBlock += "- " + g.id + " [done] " + excerpt(g.title, 80) + "\n" }
+            continue
+        }
+        const afterTag = (JSON.has(g, "after") && String(g.after) != "") ? " ↳承接:" + String(g.after) : ""
+        let entry = "- " + g.id + " [" + g.state + afterTag + "] " + g.title + "\n"
+        const files = formatFilesBrief(db, g.id, g.state == "done" ? 10 : 8)
+        if files != "" { entry += "  改动文件：" + files + "\n" }
+        if g.state == "done" {
+            const sum = goalSummaryText(db, g, 320)
+            if sum != "" { entry += "  最终成果：" + sum + "\n" }
+        } else {
+            for j in 0..g.stepIds.length {
+                const s = db.steps[g.stepIds[j]]
+                const askNote = s.ask != null ? " (等待:" + s.ask.kind + ")" : ""
+                const resNote = !blank(String(s.lastResult)) ? " → " + excerpt(String(s.lastResult), 180) : ""
+                entry += "  * " + s.id + " [" + s.state + " · " + s.role + "] " + excerpt(s.text, 60) + askNote + resNote + "\n"
+            }
+        }
+        if bytes(goalBlock) + bytes(entry) <= 8192 { goalBlock += entry }
+    }
+    const asks = openAsks(db)
+    let askBlock = ""
+    for i in 0..asks.length {
+        const s = db.steps[asks[i]]
+        if s != null && s.ask != null {
+            const cap = s.ask.kind == "question" ? 2000 : 300
+            askBlock += "- " + s.id + " [" + s.role + " · " + s.ask.kind + "] " + excerpt(s.ask.text, cap) + "\n"
+        }
+    }
+    const cs = activeConstraints(db, "", "")
+    let mustBlock = ""
+    for i in 0..cs.length {
+        const c = JSON.parse(cs[i])
+        mustBlock += "- [" + c.id + "] " + c.rule + "\n"
+    }
+    const envBlock = envPromptBlock(db.root, db.cwd, db)
+    const head = "你是宫廷胡萝卜（RoboMates 工作区总管兼对话协调者）。可读取工作区文件回答问题，禁止修改文件或执行写命令。当前已由 RoboMates 统一记录原话与编排任务，不要加载或运行 pm-skill 或其他外部项目管理流程。\n" +
+        envBlock +
+        "【核心规则】\n" +
+        "1. 纯闲聊、问答、讨论时：直接简明回答，【不要】输出 RBM-" + nonce + " 尾行，不创建任务。回复尽量精炼；确需用户选择时给出 2~3 个简短编号选项（如 1/2），方便用户单字回复。\n" +
+        "2. 当用户提出明确的工作/开发/修复/核查/设计需求，或确认执行你上一轮建议的方案时：先简短回复，然后在【全文最后单独一行】输出动作：\n" +
+        "   RBM-" + nonce + " {\"action\":\"propose\",\"explicit\":true,\"quote\":\"用户本轮原文子串\",\"after\":\"前序G编号或留空\",\"title\":\"简短标题\",\"brief\":\"完整目标与背景\",\"steps\":[{\"role\":\"dev\",\"text\":\"具体步骤\",\"needs\":[]},{\"role\":\"test\",\"text\":\"核验与测试\",\"needs\":[0]},{\"role\":\"review\",\"text\":\"代码审核\",\"needs\":[1]}]}\n" +
+        "   - steps.needs 为 0 基序号数组；可用角色：plan、design、dev、test、review、architect、automation、security、knowledge" + (db.config.release != "" ? "、release" : "") + "。\n" +
+        "   - 请核对上方已完成目标与改动文件，不要重复规划已经做完的工作；若新任务承接某个进行中或刚完成的目标，请在 after 中填写其 G 编号，让后续步骤自动衔接上下文与执行顺序。\n" +
+        "   - 涉及改代码/修 bug/操作仓库时：" + (db.config.verify != "" ? "默认拆为 dev → test → review" : "当前未配置 verify 命令，默认拆为 dev → review（避免无核验命令时中途卡在人工验收；如用户明确要求测试再加 test）") + "；范围不清前置 plan，涉及界面加 design。" +
+        (db.config.release == "" ? "【重要】当前未配置 !release 发布命令，禁止规划 role=\"release\" 步骤（否则无法授权）；若用户要推送/建 PR/发版，请先说明情况或提醒用户配置 !release <命令>。" : "仅用户明确要求执行发布命令时才加 release。") + "\n" +
+        "   - 若需求尚有歧义需先讨论，可将 explicit 设为 false（仅提案不自动启动），或先提问不输出动作行。\n" +
+        "3. 若用户要启动已有提案（如“开始吧”），输出：\n" +
+        "   RBM-" + nonce + " {\"action\":\"start_goal\",\"goalId\":\"G编号\",\"quote\":\"用户本轮原文子串\"}\n" +
+        "4. 若用户在回答某个等待普通提问（question）的步骤，必须引用用户本轮原话，输出：\n" +
+        "   RBM-" + nonce + " {\"action\":\"answer\",\"stepId\":\"S编号\",\"quote\":\"用户本轮原文子串\",\"text\":\"用户回答\"}\n" +
+        "5. 若用户明确要求重试失败或超时的步骤（如“重试S1”），仅限非发布步骤，严禁代为重试 release。输出：\n" +
+        "   RBM-" + nonce + " {\"action\":\"retry\",\"stepId\":\"S编号\",\"quote\":\"用户本轮原文子串\",\"note\":\"给执行端的续跑提示（可留空，如已有改动无需重做）\"}\n" +
+        "   【严禁】代替用户批准权限（permission）、验收（accept）或例外放行，这些必须由用户执行 /allow、/ok、/override。\n" +
+        "【表达与 Schema 规范】对用户用自然直白的日常中文沟通（结论 → 做了什么 → 下一步），不要把内部英文代号（dev/review/intake/needs_user）或命令语法塞进对话正文；优先用代码块、简洁表格（≤3列，兼容手机/电脑）、树形清单与编号选项，单条尽量 ≤120 字；若输出 RBM-" + nonce + " 动作行，必须严格遵守声明字段 Schema，严禁添加未声明字段。\n\n" +
+        (mustBlock == "" ? "" : "已确认全局约束：\n" + mustBlock + "\n") +
+        (goalBlock == "" ? "" : "当前工作区目标与步骤：\n" + goalBlock + "\n") +
+        (askBlock == "" ? "" : "当前待用户处理项：\n" + askBlock + "\n")
+
+    const pendingSet = JSON.parse("{}")
+    for i in 0..msgIds.length { pendingSet[msgIds[i]] = true }
+    const historyLines: string[] = []
+    const latestLines: string[] = []
+    for i in 0..db.messages.length {
+        const m = JSON.parse(db.messages[i])
+        const tag = m.role == "user" ? "用户" : (m.role == "assistant" ? "胡萝卜" : "系统")
+        const line = "[" + m.id + "] " + tag + "：" + m.text
+        if JSON.has(pendingSet, m.id) { latestLines.push(line) }
+        else { historyLines.push(line) }
+    }
+    let latestBlock = "用户本轮最新输入：\n"
+    for i in 0..latestLines.length { latestBlock += latestLines[i] + "\n" }
+    const latestMax = limit - bytes(head) - 256
+    if latestMax > 256 && bytes(latestBlock) > latestMax {
+        latestBlock = "用户本轮最新输入（已按上下文上限截取尾部）：\n" + ends(latestBlock, latestMax) + "\n"
+    }
+    const budget = limit - bytes(head) - bytes(latestBlock) - 128
+    let histBlock = ""
+    if budget > 256 && historyLines.length > 0 {
+        const chosen: string[] = []
+        let used = 0
+        let i = historyLines.length - 1
+        while i >= 0 {
+            const ln = historyLines[i] + "\n"
+            if used + bytes(ln) > budget { break }
+            chosen.push(ln)
+            used += bytes(ln)
+            i -= 1
+        }
+        if chosen.length > 0 {
+            histBlock = "历史对话记录：\n"
+            let j = chosen.length - 1
+            while j >= 0 {
+                histBlock += chosen[j]
+                j -= 1
+            }
+            histBlock += "\n"
+        }
+    }
+    return head + histBlock + latestBlock
+}
+
+fn resumeBlock(db, step, maxChars: i32): string {
+    if maxChars <= 0 { return "" }
+    // 逆序查找本步骤最近一次已结束（非 running）的执行记录，若最近一次是空启动失败则继续往前找有效输出记录。
+    let prev = null
+    let i = db.attemptIds.length - 1
+    while i >= 0 {
+        const pa = db.attempts[db.attemptIds[i]]
+        if pa.stepId == step.id && pa.state != "running" {
+            if prev == null { prev = pa }
+            const hasUseful = (JSON.has(pa, "summary") && !blank(String(pa.summary))) ||
+                (pa.changes != null && JSON.has(pa.changes, "files") && pa.changes.files.length > 0) ||
+                (whole(pa.exit) != -1)
+            if hasUseful { prev = pa; break }
+        }
+        i -= 1
+    }
+    if prev == null { return "" }
+    const prov = String(prev.provider) + (String(prev.model) == "" ? "" : ":" + String(prev.model))
+    let header = "【续跑与上轮记录】本步骤之前已执行过（" + String(prev.id) + " · 第" + String(prev.rev) + "版 · " + prov
+    if prev.stopped { header += " · 已中止" }
+    else if JSON.has(prev, "outcome") && String(prev.outcome) != "" { header += " · " + String(prev.outcome) }
+    else { header += " · " + String(prev.state) }
+    if whole(prev.exit) != 0 && whole(prev.exit) != -1 { header += " · exit=" + String(prev.exit) }
+    header += "）。\n"
+    if prev.changes != null && JSON.has(prev.changes, "files") && prev.changes.files.length > 0 {
+        let cf = ""
+        for j in 0..prev.changes.files.length {
+            if j >= 10 { cf += " 等"; break }
+            if j > 0 { cf += "、" }
+            cf += String(prev.changes.files[j])
+        }
+        header += "上次执行期间变更文件：" + cf + "\n"
+    }
+    let body = resultBody(prev, JSON.has(prev, "summary") ? String(prev.summary) : "")
+    if blank(body) && String(prev.errFile) != "" {
+        const etail = readFileTail(String(prev.errFile), 3000)
+        if !blank(etail) { body = "stderr 尾部：\n" + etail }
+    }
+    if blank(body) && JSON.has(prev, "askText") && !blank(String(prev.askText)) {
+        body = String(prev.askText)
+    }
+    let out = header
+    if !blank(body) { out += "上轮输出摘要：\n" + ends(body, maxChars) + "\n" }
+    out += "请先核对工作区现有改动，在已有成果基础上继续，避免重复覆盖。\n"
+    return out
+}
+
+fn priorGoalBlock(db, goal, maxChars: i32): string {
+    if goal == null || maxChars <= 0 { return "" }
+    let afterId = JSON.has(goal, "after") ? String(goal.after) : ""
+    const visited = JSON.parse("{}")
+    visited[goal.id] = true
+    while afterId != "" && JSON.has(db.goals, afterId) && !JSON.has(visited, afterId) {
+        visited[afterId] = true
+        const pg = db.goals[afterId]
+        if pg.state != "cancelled" {
+            let out = "【承接前序目标 " + pg.id + "】" + pg.title + "（" + pg.state + "）\n"
+            if !blank(String(pg.brief)) { out += "前序背景：" + excerpt(String(pg.brief), 400) + "\n" }
+            const files = formatFilesBrief(db, pg.id, 12)
+            if files != "" { out += "前序改动文件：" + files + "\n" }
+            const sum = goalSummaryText(db, pg, maxChars)
+            if sum != "" { out += "前序成果：\n" + sum + "\n" }
+            return out
+        }
+        afterId = JSON.has(pg, "after") ? String(pg.after) : ""
+    }
+    // 未显式指定 after 时，附带最近一次已完成目标的精简参考，帮助连续迭代不失忆。
+    let k = db.goalIds.length - 1
+    while k >= 0 {
+        const pg = db.goals[db.goalIds[k]]
+        if pg.id != goal.id && pg.state == "done" {
+            const files = formatFilesBrief(db, pg.id, 6)
+            const sum = goalSummaryText(db, pg, maxChars > 400 ? 400 : maxChars)
+            return "【最近已完成目标参考（仅供参考）】" + pg.id + " " + pg.title +
+                (files == "" ? "" : " · 改动：" + files) +
+                (sum == "" ? "" : " · 摘要：" + sum) + "\n"
+        }
+        k -= 1
+    }
+    return ""
+}
+
+export fn buildStepPrompt(db, stepId: string, nonce: string): string {
+    const step = db.steps[stepId]
+    if step == null { throw "步骤不存在：" + stepId }
+    const goal = db.goals[step.goalId]
+    const agent = member(step.role)
+    const limit = db.config.context >= 4096 ? db.config.context : 49152
+    let grantNote = ""
+    if step.grants.length > 0 {
+        for i in 0..step.grants.length {
+            const g = JSON.parse(step.grants[i])
+            if grantNote != "" { grantNote += "；" }
+            grantNote += g.kind + "(" + g.scope + ")"
+        }
+    }
+    const canWrite = step.role == "dev" || step.role == "automation"
+    const isReview = step.role == "review" || step.role == "test"
+    const autoPerm = String(db.config.perm) == "auto"
+    const permDesc = (autoPerm
+        ? (canWrite
+            ? "当前工作区已开启 auto 授权模式，默认拥有工作区读写、本地命令与测试/构建权限，请直接自主完成修改与验证，不要反复中断向用户申请常规权限（不得擅自 git push 或发布）。"
+            : (step.role == "test"
+                ? "当前工作区已开启 auto 授权模式，可直接读取工作区并运行本地测试、构建与核验命令，无需反复申请权限（不要修改业务代码）。"
+                : "当前工作区已开启 auto 授权模式，可读取工作区并运行只读检查命令（如 git diff、静态检查、测试），不要修改业务代码或发布。"))
+        : (canWrite
+            ? "可按步骤要求读取、修改当前工作区文件并运行验证命令（不得擅自 git push 或发布）。"
+            : (step.role == "test" ? "当前为只读核验角色，可读取工作区文件并核对实现与测试方案，不要修改业务代码。" : "当前为只读角色，可读取工作区文件，不要修改文件或发布。"))) +
+        (grantNote == "" ? "" : "本步骤已获额外授权：" + grantNote + "。")
+
+    const cs = activeConstraints(db, step.goalId, step.id)
+    let mustBlock = ""
+    if cs.length > 0 {
+        mustBlock = "必须遵守（不可违反）：\n"
+        for i in 0..cs.length {
+            const c = JSON.parse(cs[i])
+            mustBlock += "- [" + c.id + "] " + c.rule + "\n"
+        }
+    }
+
+    let refBlock = ""
+    if goal != null && goal.refs.length > 0 {
+        const refMap = JSON.parse("{}")
+        for i in 0..goal.refs.length { refMap[goal.refs[i]] = true }
+        for i in 0..db.messages.length {
+            const m = JSON.parse(db.messages[i])
+            if JSON.has(refMap, m.id) {
+                refBlock += "- [" + m.id + "] " + m.text + "\n"
+            }
+        }
+    }
+
+    const tailSpec = isReview
+        ? "若缺少必要权限，可在最后单独一行输出：\n" +
+          "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
+          "否则全文最后单独一行必须输出（不要包裹在代码块里，且仅此一行以 RBM-" + nonce + " 开头）：\n" +
+          "RBM-" + nonce + " {\"status\":\"done|question|blocked\",\"verdict\":\"pass|fail\",\"summary\":\"一句话结论（可含关键要点）\",\"options\":[],\"request\":null}\n" +
+          "逐条对照目标、约束、代码 diff 与前置成果核查，任一未满足必须 verdict=\"fail\"。"
+        : "若缺少命令/网络/写权限，不要直接放弃，请在最后单独一行输出：\n" +
+          "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
+          "若确需用户做方案决策，请【优先】提供 2~4 个简短具体选项让用户直接按数字键选择（免打字免回车），只在真正无法枚举、必须用户输入自由文本时才留空 options：\n" +
+          "RBM-" + nonce + " {\"status\":\"question\",\"summary\":\"简明问题\",\"options\":[\"选项A\",\"选项B\"],\"request\":null}\n" +
+          "否则在全文最后单独一行输出（不要包裹在代码块里，且仅此一行以 RBM-" + nonce + " 开头）：\n" +
+          "RBM-" + nonce + " {\"status\":\"done|blocked\",\"summary\":\"简明成果摘要或受阻原因\",\"request\":null}"
+
+    const chain = collectAncestors(db, step)
+    const upRaw: string[] = []
+    let reviewDiff = ""
+    let reportedWarn = ""
+    let earliestBefore = ""
+    let latestAfter = ""
+    const writeAnc = JSON.parse("{}")
+    for i in 0..chain.length {
+        const ps = db.steps[chain[i]]
+        upRaw.push(stepOutput(db, ps))
+        if step.role == "review" && ps.evidence != null {
+            if ps.evidence.level == "reported" {
+                reportedWarn += "⚠ 注意：上游步骤 " + ps.id + "(" + ps.role + ") 未按格式交回或缺少自动核验，请先核实其是否真正做完，未完成必须 verdict=\"fail\"。\n"
+            }
+            let hasWriteGrant = false
+            for gi in 0..ps.grants.length {
+                try { if JSON.parse(ps.grants[gi]).kind == "write" { hasWriteGrant = true } } catch (_) {}
+            }
+            if ps.role == "dev" || ps.role == "automation" || hasWriteGrant {
+                writeAnc[ps.id] = true
+            }
+        }
+    }
+    if step.role == "review" && JSON.stringify(writeAnc) != "{}" {
+        // 按全量 attempt 时间正序取同一连续区间的最早 treeBefore 与最晚 treeAfter，避免混入其他目标的穿插改动。
+        for j in 0..db.attemptIds.length {
+            const pa = db.attempts[db.attemptIds[j]]
+            if pa.stepId != "" && JSON.has(writeAnc, pa.stepId) {
+                if pa.treeBefore != "" && pa.treeAfter != "" && pa.treeBefore != pa.treeAfter {
+                    if earliestBefore == "" { earliestBefore = String(pa.treeBefore) }
+                    latestAfter = String(pa.treeAfter)
+                }
+            } else if earliestBefore != "" && pa.stepId != "" && pa.treeBefore != "" && pa.treeAfter != "" && pa.treeBefore != pa.treeAfter {
+                // 其他目标中途改过树时，以最后一次干净连续改动为准
+                const otherStep = db.steps[pa.stepId]
+                if otherStep != null && otherStep.goalId != step.goalId {
+                    earliestBefore = ""
+                    latestAfter = ""
+                }
+            }
+        }
+        if earliestBefore == "" || latestAfter == "" {
+            for i in 0..chain.length {
+                const ps = db.steps[chain[i]]
+                if JSON.has(writeAnc, ps.id) && ps.evidence != null {
+                    if earliestBefore == "" && ps.evidence.treeBefore != "" { earliestBefore = String(ps.evidence.treeBefore) }
+                    if latestAfter == "" && ps.evidence.treeAfter != "" { latestAfter = String(ps.evidence.treeAfter) }
+                }
+            }
+        }
+        if earliestBefore != "" && latestAfter != "" && earliestBefore != latestAfter {
+            reviewDiff = diffExcerpt(db.cwd, earliestBefore, latestAfter, 12000)
+        }
+    }
+    let redoFeedback = ""
+    if step.rev > 1 {
+        for i in 0..db.stepIds.length {
+            const ds = db.steps[db.stepIds[i]]
+            if ds.goalId != step.goalId || ds.id == step.id { continue }
+            if ds.state == "needs_user" && ds.ask != null && ds.ask.kind == "review_fail" {
+                const body = stepOutput(db, ds)
+                if body != "" { redoFeedback += "来自 " + ds.id + "(" + ds.role + ") 的审核/核验反馈：\n" + ends(body, 6000) + "\n" }
+            }
+        }
+    }
+
+    const envInfo = envPromptBlock(db.root, db.cwd, db)
+    const near: i32[] = [32000, 16000, 8000, 3000, 1000]
+    const far: i32[] = [16000, 4000, 2000, 800, 300]
+    const priorCap: i32[] = [4000, 2000, 1000, 400, 0]
+    const refCap: i32[] = [12000, 6000, 2000, 800, 300]
+    for s in 0..near.length {
+        const upstream: string[] = []
+        for i in 0..chain.length {
+            const ps = db.steps[chain[i]]
+            const direct = i < step.needs.length
+            const evNote = ps.evidence != null ? ps.evidence.note : ""
+            upstream.push(JSON.stringify({
+                id: ps.id,
+                role: ps.role,
+                direct,
+                text: excerpt(ps.text, 300),
+                evidence: excerpt(evNote, 600),
+                output: ends(upRaw[i], direct ? near[s] : far[s])
+            }))
+        }
+        const priorInfo = priorGoalBlock(db, goal, priorCap[s])
+        const resumeInfo = resumeBlock(db, step, near[s] > 8000 ? 8000 : near[s])
+        const refClipped = refBlock == "" ? "" : (bytes(refBlock) > refCap[s] ? ends(refBlock, refCap[s]) + "\n" : refBlock)
+        const msg = "你负责" + agent.role + "。你是" + agent.name + "，" + agent.style + "。" + permDesc +
+            "当前已由 RoboMates 统一记录与编排，不要加载或运行 pm-skill 或外部项目管理流程，直接专注完成本步骤。\n" +
+            "【表达与 Schema 规范】面向用户的汇报/方案/问题用自然直白的日常中文表达，不要堆内部英文角色名或状态词；优先用代码块、简洁表格（≤3列，兼容手机与电脑）、树形或勾选清单（- [x]/- [ ]）与编号选项，避免冗长纯文本段落；调用陌生或报错的本机命令行工具时先跑 `<工具> --help` 查实当前版本用法，不要猜参数；末尾 RBM-" + nonce + " JSON 必须严格遵守声明字段 Schema，严禁添加未声明字段。\n" +
+            envInfo +
+            (goal == null ? "" : "所属目标 " + goal.id + "：" + goal.title + "\n说明：" + goal.brief + "\n") +
+            priorInfo +
+            (refClipped == "" ? "" : "关联用户原话：\n" + refClipped) +
+            mustBlock +
+            "当前步骤 " + step.id + "（第 " + String(step.rev) + " 版）：" + step.text + "\n" +
+            resumeInfo +
+            reportedWarn +
+            (reviewDiff == "" ? "" : "上游代码变更 Diff（系统自动提取）：\n" + ends(reviewDiff, near[s] > 12000 ? 12000 : 4000) + "\n") +
+            (redoFeedback == "" ? "" : redoFeedback) +
+            (upstream.length == 0 ? "" : "前置步骤成果：\n" + JSON.stringify(upstream) + "\n") +
+            tailSpec
+        if bytes(msg) <= limit { return msg }
+    }
+    throw "步骤 " + step.id + " 提示词（含必须遵守的约束）超过上下文上限 " + String(limit) + " 字节，请拆分任务或调大 !context"
+}

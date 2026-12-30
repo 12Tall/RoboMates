@@ -1,0 +1,369 @@
+import { makeDir, readText } from "std.fs"
+import { getEnv, processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { blank } from "../text"
+
+export fn capabilities(provider: string) {
+    if provider == "claude" { return { granularity: "exact", canWrite: true, canRead: true } }
+    if provider == "pi" || provider == "codex" || provider == "agy" {
+        return { granularity: "coarse", canWrite: true, canRead: true }
+    }
+    return { granularity: "none", canWrite: false, canRead: false }
+}
+
+// --allowedTools 接受模式和多个规则，单项授权不能扩展成通配规则。
+fn bashRule(scope: string): string {
+    if scope == "" { throw "缺少授权命令" }
+    for i in 0..scope.length {
+        if "()*\\,\r\n".indexOf(scope[i]) >= 0 { throw "该命令无法表示为单项 Bash 授权" }
+    }
+    return "Bash(" + scope + ")"
+}
+
+fn writesByDefault(role: string): bool { return role == "dev" || role == "automation" }
+
+// 与 buildArgs 的实际参数保持一致，并计入已有授权的组合效应（例如先 network 后 write 在 codex 上会同时激活联网写）。
+export fn grantEffectWith(provider: string, role: string, existingGrants: string[], kind: string, scope: string): string {
+    if blank(scope) { return "授权范围为空，授权不生效" }
+    if role == "release" && kind == "release" { return "执行当前配置的整条发布命令" }
+    if !capabilities(provider).canRead { return "执行端离线或不支持，授权不生效" }
+    let hadWrite = writesByDefault(role)
+    let hadNetwork = false
+    for i in 0..existingGrants.length {
+        try {
+            const g = JSON.parse(existingGrants[i])
+            if g.kind == "write" { hadWrite = true }
+            if g.kind == "network" { hadNetwork = true }
+        } catch (_) {}
+    }
+    if kind == "write" {
+        if provider == "pi" { return "开放整个工作区的编辑、写入和 Bash 工具，未限制到指定路径" }
+        const needFull = hadWrite || scope.indexOf(".git") >= 0 || scope.indexOf("只读") >= 0 || scope.indexOf("挂载") >= 0
+        if needFull && (provider == "codex" || provider == "agy" || provider == "claude") {
+            return "解除工作区只读挂载与沙箱限制，开放 .git 及宿主可写权限"
+        }
+        if provider == "codex" && hadNetwork {
+            return "开放整个工作区写权限，并会同时激活之前已批准的全部网络访问（不限路径与域名）"
+        }
+        return "开放整个工作区写权限，未限制到指定路径"
+    }
+    if kind == "shell" && provider == "claude" {
+        try { return "仅精确授权单条命令 " + bashRule(scope) + "，不增加文件写权限" }
+        catch (_) { return "命令无法表示为单项 Bash 规则，授权不生效" }
+    }
+    if kind == "network" && provider == "codex" {
+        if hadWrite { return "整个工作区沙箱可联网，不限指定域名" }
+        return "只读沙箱下网络授权不生效，仅在工作区可写时开放全部网络"
+    }
+    if kind == "shell" {
+        if provider == "pi" && hadWrite { return "pi 已可使用 Bash，不支持限制到单条命令" }
+        return provider + " 不支持单条命令授权，原有" + (hadWrite ? "工作区写权限" : "只读权限") + "不变"
+    }
+    return provider + " 不支持此授权，指定范围不生效"
+}
+
+export fn grantEffect(provider: string, role: string, kind: string, scope: string): string {
+    const empty: string[] = []
+    return grantEffectWith(provider, role, empty, kind, scope)
+}
+
+export fn buildArgs(provider: string, model: string, role: string, grants: string[], promptFile: string) {
+    return buildArgsWithMode(provider, model, role, grants, promptFile, "strict")
+}
+
+fn defaultCaps() {
+    return {
+        probed: false, fp: "",
+        strictMcp: true, noSession: true, noExt: true, tools: true,
+        permMode: true, bypassPerm: true, permAuto: true, acceptEdits: true, dangerSkip: true, allowedTools: true,
+        ephemeral: true, skipGit: true, sandbox: true, configFlag: true, fullAuto: false, approveForMe: true,
+        dangerBypass: true, dangerFullAccess: true,
+        modeFlag: true, modePlan: true, printFlag: true, modelFlag: true
+    }
+}
+
+fn hasFlag(helpText: string, needle: string): bool {
+    return helpText.indexOf(needle) >= 0
+}
+
+fn parseHelpCaps(provider: string, fp: string, helpText: string) {
+    if helpText.indexOf("--") < 0 { return defaultCaps() }
+    return {
+        probed: true,
+        fp,
+        strictMcp: hasFlag(helpText, "--strict-mcp-config"),
+        noSession: provider == "pi" ? hasFlag(helpText, "--no-session") : hasFlag(helpText, "--no-session-persistence"),
+        noExt: hasFlag(helpText, "--no-extensions"),
+        tools: hasFlag(helpText, "--tools"),
+        permMode: hasFlag(helpText, "--permission-mode"),
+        bypassPerm: hasFlag(helpText, "bypassPermissions"),
+        permAuto: provider == "agy" ? (hasFlag(helpText, "--mode") && hasFlag(helpText, "auto")) : hasFlag(helpText, "\"auto\""),
+        acceptEdits: hasFlag(helpText, "acceptEdits"),
+        dangerSkip: hasFlag(helpText, "--dangerously-skip-permissions"),
+        allowedTools: hasFlag(helpText, "--allowedTools") || hasFlag(helpText, "--allowed-tools"),
+        ephemeral: hasFlag(helpText, "--ephemeral"),
+        skipGit: hasFlag(helpText, "--skip-git-repo-check"),
+        sandbox: hasFlag(helpText, "--sandbox"),
+        configFlag: hasFlag(helpText, "--config") || hasFlag(helpText, "-c,"),
+        fullAuto: hasFlag(helpText, "--full-auto"),
+        approveForMe: hasFlag(helpText, "--approve-for-me"),
+        dangerBypass: hasFlag(helpText, "--dangerously-bypass-approvals-and-sandbox"),
+        dangerFullAccess: hasFlag(helpText, "danger-full-access"),
+        modeFlag: hasFlag(helpText, "--mode"),
+        modePlan: hasFlag(helpText, "plan"),
+        printFlag: hasFlag(helpText, "--print") || hasFlag(helpText, "-p"),
+        modelFlag: hasFlag(helpText, "--model")
+    }
+}
+
+// 首次或工具版本变化时自动调用 `<工具> --help` 探测真实支持的参数并缓存到 cacheDir，绝不写死版本参数。
+// 注意：JX 的 runProcess 使用空环境，必须显式透传 PATH 与 HOME，否则 ~/.local/bin 中的 CLI 会找不到。
+export fn probeProviderCaps(provider: string, cacheDir: string) {
+    if cacheDir == "" || !capabilities(provider).canRead { return defaultCaps() }
+    const rawPath, pathErr = getEnv("PATH")
+    const pathVal = pathErr == null ? rawPath : "/usr/local/bin:/usr/bin:/bin"
+    const rawHome, homeErr = getEnv("HOME")
+    const homeVal = homeErr == null ? rawHome : ""
+    const _, _ = makeDir(cacheDir)
+    const cacheFile = cacheDir + "/cli-caps-" + provider + ".json"
+    const fpFile = cacheDir + "/cli-fp-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
+    const fpScript =
+        "umask 077\n" +
+        "export PATH=\"$3\" HOME=\"$4\"\n" +
+        "bin=$(command -v \"$1\" 2>/dev/null || true)\n" +
+        "[ -n \"$bin\" ] && [ -x \"$bin\" ] || exit 2\n" +
+        "real=$(/usr/bin/readlink -f \"$bin\" 2>/dev/null || printf '%s' \"$bin\")\n" +
+        "st=$(/usr/bin/stat -c '%Y:%s' \"$real\" 2>/dev/null || printf '0:0')\n" +
+        "printf '%s|%s' \"$real\" \"$st\" > \"$2\"\n"
+    const fpCode, fpErr = runProcess("/bin/bash", ["-c", fpScript, "cli-fp", provider, fpFile, pathVal, homeVal])
+    if fpErr != null {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", fpFile])
+        return defaultCaps()
+    }
+    if fpCode != 0 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", fpFile])
+        return defaultCaps()
+    }
+    const fp, fpReadErr = readText(fpFile, 2048)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", fpFile])
+    if fpReadErr != null { return defaultCaps() }
+    if blank(fp) { return defaultCaps() }
+
+    // 命中本地缓存且二进制路径+mtime+大小未变，直接复用。
+    const cachedRaw, cerr = readText(cacheFile, 16384)
+    if cerr == null {
+        try {
+            const cached = JSON.parse(cachedRaw)
+            if JSON.has(cached, "fp") && String(cached.fp) == fp && JSON.has(cached, "probed") && cached.probed == true &&
+               JSON.has(cached, "dangerBypass") && JSON.has(cached, "dangerFullAccess") {
+                return cached
+            }
+        } catch (_) {}
+    }
+
+    // 首次或工具升级后自动执行 --help 获取真实用法。
+    const helpFile = cacheDir + "/cli-help-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
+    const helpScript =
+        "umask 077\n" +
+        "export PATH=\"$3\" HOME=\"$4\"\n" +
+        "TO=/usr/bin/timeout; [ -x \"$TO\" ] || TO=timeout\n" +
+        "HD=/usr/bin/head; [ -x \"$HD\" ] || HD=head\n" +
+        "prov=$1; out=$2\n" +
+        "if [ \"$prov\" = \"codex\" ]; then\n" +
+        "  \"$TO\" 3 codex exec --help 2>&1 | \"$HD\" -c 65536 > \"$out\" || true\n" +
+        "else\n" +
+        "  \"$TO\" 3 \"$prov\" --help 2>&1 | \"$HD\" -c 65536 > \"$out\" || true\n" +
+        "fi\n"
+    const _, _ = runProcess("/bin/bash", ["-c", helpScript, "cli-help", provider, helpFile, pathVal, homeVal])
+    const helpRaw, herr = readText(helpFile, 65536)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", helpFile])
+    if herr != null { return defaultCaps() }
+    if blank(helpRaw) { return defaultCaps() }
+    const caps = parseHelpCaps(provider, fp, helpRaw)
+    if caps.probed {
+        const saveScript = "umask 077; tmp=\"$1.tmp.$$\"; printf '%s' \"$2\" > \"$tmp\" && /bin/mv -f -- \"$tmp\" \"$1\" || /bin/rm -f -- \"$tmp\""
+        const _, _ = runProcess("/bin/bash", ["-c", saveScript, "cli-save", cacheFile, JSON.stringify(caps)])
+    }
+    return caps
+}
+
+// 当执行端返回参数错误（如 exit 2）时清除缓存，下一轮自动重探 --help。
+export fn invalidateProviderCaps(provider: string, cacheDir: string) {
+    if cacheDir == "" || provider == "" { return }
+    const _, _ = runProcess("/bin/rm", ["-f", "--", cacheDir + "/cli-caps-" + provider + ".json"])
+}
+
+fn capOn(caps, key: string): bool {
+    const obj = JSON.parse(JSON.stringify(caps))
+    if !JSON.has(obj, key) { return false }
+    return obj[key] == true
+}
+
+export fn buildArgsWithMode(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string) {
+    return buildArgsWithCaps(provider, model, role, grants, promptFile, permMode, defaultCaps())
+}
+
+export fn buildArgsAuto(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, cacheDir: string) {
+    const caps = probeProviderCaps(provider, cacheDir)
+    return buildArgsWithCaps(provider, model, role, grants, promptFile, permMode, caps)
+}
+
+// 根据实测 --help 能力与权限模式动态组装参数：
+// permMode="auto" 时为工作区非发布执行角色默认授予较大权限；intake 保持只读，release 仍须显式授权。
+export fn buildArgsWithCaps(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, caps) {
+    if !capabilities(provider).canRead { throw "无法启动执行端 " + provider }
+    if model != "" && model[0] == "-" { throw "模型名称无效" }
+    const autoMode = permMode == "auto" && role != "intake" && role != "release"
+    let write = writesByDefault(role) || (autoMode && role == "test")
+    let network = autoMode && write
+    let writeGrants = 0
+    let needUnrestrictedWrite = autoMode && write
+    const rules: string[] = []
+    for i in 0..grants.length {
+        const g = JSON.parse(grants[i])
+        if g.kind == "write" {
+            write = true
+            writeGrants += 1
+            const sc = JSON.has(g, "scope") ? String(g.scope) : ""
+            if writesByDefault(role) || writeGrants >= 2 || sc.indexOf(".git") >= 0 || sc.indexOf("只读") >= 0 || sc.indexOf("挂载") >= 0 {
+                needUnrestrictedWrite = true
+            }
+        }
+        if g.kind == "network" { network = true }
+        if !autoMode && provider == "claude" && g.kind == "shell" {
+            rules.push(bashRule(g.scope))
+        }
+    }
+    let actualScope = needUnrestrictedWrite ? (autoMode ? "auto-full-access" : "full-access") : (write ? "workspace-write" : (autoMode ? "auto-readonly-shell" : "read-only"))
+    const argv: string[] = [provider]
+    if provider == "pi" {
+        if capOn(caps, "noExt") { argv.push("--no-extensions") }
+        if capOn(caps, "noSession") { argv.push("--no-session") }
+        argv.push("-p")
+        if capOn(caps, "tools") {
+            argv.push("--tools")
+            if write { argv.push("read,grep,find,ls,edit,write,bash") }
+            else if autoMode { argv.push("read,grep,find,ls,bash") }
+            else { argv.push("read,grep,find,ls") }
+        }
+    } else if provider == "claude" {
+        argv.push("-p")
+        if capOn(caps, "noSession") { argv.push("--no-session-persistence") }
+        if capOn(caps, "strictMcp") { argv.push("--strict-mcp-config") }
+        if capOn(caps, "tools") {
+            argv.push("--tools")
+            if autoMode {
+                argv.push(write ? "Read,Edit,Write,Glob,Grep,Bash" : "Read,Glob,Grep,Bash")
+            } else if write {
+                argv.push("Read,Edit,Write,Glob,Grep,Bash")
+            } else {
+                argv.push(rules.length > 0 ? "Read,Glob,Grep,Bash" : "Read,Glob,Grep")
+            }
+        }
+        if autoMode || needUnrestrictedWrite {
+            if capOn(caps, "permMode") && capOn(caps, "bypassPerm") {
+                argv.push("--permission-mode"); argv.push("bypassPermissions")
+            } else if capOn(caps, "dangerSkip") {
+                argv.push("--dangerously-skip-permissions")
+            } else if capOn(caps, "permMode") && capOn(caps, "permAuto") {
+                argv.push("--permission-mode"); argv.push("auto")
+            } else if capOn(caps, "permMode") && capOn(caps, "acceptEdits") {
+                argv.push("--permission-mode"); argv.push("acceptEdits")
+            }
+            actualScope = write ? "auto-workspace-write" : "auto-readonly-shell"
+        } else if write {
+            if capOn(caps, "permMode") && capOn(caps, "acceptEdits") {
+                argv.push("--permission-mode"); argv.push("acceptEdits")
+            }
+        }
+        if !autoMode && !needUnrestrictedWrite && rules.length > 0 && capOn(caps, "allowedTools") {
+            argv.push("--allowedTools")
+            for i in 0..rules.length { argv.push(rules[i]); actualScope += " " + rules[i] }
+        }
+    } else if provider == "codex" {
+        argv.push("exec")
+        if capOn(caps, "ephemeral") { argv.push("--ephemeral") }
+        if capOn(caps, "skipGit") { argv.push("--skip-git-repo-check") }
+        if needUnrestrictedWrite {
+            // 解除 workspace-write 对 .git 和宿主工具链目录（~/.cargo 等）的只读挂载限制。
+            if capOn(caps, "dangerBypass") {
+                argv.push("--dangerously-bypass-approvals-and-sandbox")
+                actualScope = autoMode ? "auto-full-access" : "full-access"
+            } else if capOn(caps, "sandbox") && capOn(caps, "dangerFullAccess") {
+                argv.push("--sandbox"); argv.push("danger-full-access")
+                if capOn(caps, "configFlag") { argv.push("-c"); argv.push("approval_policy=\"never\"") }
+                actualScope = autoMode ? "auto-full-access" : "full-access"
+            } else {
+                if capOn(caps, "sandbox") { argv.push("--sandbox"); argv.push("workspace-write") }
+                if capOn(caps, "configFlag") {
+                    argv.push("-c"); argv.push("approval_policy=\"never\"")
+                    if network { argv.push("-c"); argv.push("sandbox_workspace_write.network_access=true") }
+                } else if capOn(caps, "fullAuto") {
+                    argv.push("--full-auto")
+                } else if capOn(caps, "approveForMe") {
+                    argv.push("--approve-for-me")
+                }
+                actualScope = "workspace-write"
+            }
+        } else {
+            const sandbox = write ? "workspace-write" : "read-only"
+            actualScope = sandbox
+            if capOn(caps, "sandbox") { argv.push("--sandbox"); argv.push(sandbox) }
+            if autoMode {
+                if capOn(caps, "configFlag") {
+                    argv.push("-c"); argv.push("approval_policy=\"never\"")
+                } else if write && capOn(caps, "fullAuto") {
+                    argv.push("--full-auto")
+                } else if write && capOn(caps, "approveForMe") {
+                    argv.push("--approve-for-me")
+                }
+            }
+            if network && capOn(caps, "configFlag") {
+                argv.push("-c"); argv.push("sandbox_workspace_write.network_access=true")
+                if sandbox == "workspace-write" { actualScope += " network" }
+            }
+        }
+    } else {
+        if needUnrestrictedWrite {
+            // auto 模式写角色或显式解除写限制时不再加 --sandbox，避免宿主与 .git 被只读挂载。
+            if capOn(caps, "modeFlag") && capOn(caps, "permAuto") {
+                argv.push("--mode"); argv.push("auto")
+            }
+            if capOn(caps, "dangerSkip") { argv.push("--dangerously-skip-permissions") }
+            actualScope = autoMode ? "auto-full-access" : "full-access"
+        } else if autoMode {
+            if capOn(caps, "modeFlag") && capOn(caps, "modePlan") {
+                argv.push("--mode"); argv.push("plan")
+            }
+            if capOn(caps, "dangerSkip") { argv.push("--dangerously-skip-permissions") }
+            actualScope = "auto-readonly-plan"
+        } else {
+            if !write && capOn(caps, "modeFlag") && capOn(caps, "modePlan") {
+                argv.push("--mode"); argv.push("plan")
+            }
+            if capOn(caps, "sandbox") { argv.push("--sandbox") }
+        }
+    }
+    if model != "" && capOn(caps, "modelFlag") { argv.push("--model"); argv.push(model) }
+
+    // 短提示作为独立参数，兼容按最后一项读提示的离线执行端。
+    // 长提示保留在文件中，避免超过 JX runProcess 的 64 KiB 上限；agy 的 --print 必须带参数值。
+    let stdinFile = promptFile
+    const prompt, err = readText(promptFile, 49152)
+    if err == null {
+        if prompt != "" && prompt[0] != "-" {
+            if provider == "agy" { argv.push("--print") }
+            else if provider == "claude" { argv.push("--") }
+            argv.push(prompt)
+            stdinFile = ""
+        }
+    }
+    if stdinFile != "" {
+        if provider == "codex" { argv.push("-") }
+        else if provider == "agy" {
+            argv.push("--print")
+            argv.push("请先读取并严格执行文件 " + promptFile + " 中的完整任务说明，不要省略任何规则。")
+        }
+    }
+    return { argv, stdinFile, actualScope }
+}

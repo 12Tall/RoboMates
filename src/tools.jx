@@ -1,4 +1,4 @@
-import { readText, writeTextNew, makeDir, readDir } from "std.fs"
+import { readText, writeTextNew, replaceTextIfUnchanged, makeDir, readDir } from "std.fs"
 import { fromCode } from "std.ascii"
 import { split, replaceAll } from "std.string"
 import { runProcess } from "std.os"
@@ -33,6 +33,49 @@ fn ensure(path, data) {
     } else if err != null { throw err }
 }
 
+fn meta(dir, name, op, reason) {
+    checkName(name)
+    if builtin(name) { throw "内建函数没有技能元数据" }
+    const path = dir + "/" + name
+    const file = path + "/meta.json"
+    if op == "enable" {
+        const _, missing = readText(file, 1048576)
+        if missing == "NotFound" { register(dir, name, read(path + "/chain")) }
+    }
+    const raw = read(file)
+    const m = JSON.parse(raw)
+    if m.name != name || m.version != 1 || m.chain != read(path + "/chain") { throw "技能元数据不匹配 " + name }
+    if op == "info" { return m }
+    if op == "disable" {
+        if trim(reason) == "" { throw "请填写停用原因" }
+        m.disabled = true
+        m.reason = reason
+    } else {
+        if m.verified != true { throw "技能未验证 " + name }
+        if op == "enable" { m.disabled = false; m.reason = "" }
+        if m.disabled != false { throw "技能已停用 " + name }
+        if split(m.chain, ",").length > 10 || read(path + "/main.jx") != program(m.chain) { throw "技能代码不匹配 " + name }
+        if op == "check" { return m }
+        if op == "count" { m.calls += 1 }
+        else if op != "enable" { throw "未知技能操作" }
+    }
+    const _, err = replaceTextIfUnchanged(file, raw, JSON.stringify(m))
+    if err != null { throw err }
+    return m
+}
+
+export fn isSkillEnabled(root, name) {
+    if builtin(name) { return true }
+    try { meta(root + "/skills", name, "check", "") }
+    catch (err) { return false }
+    return true
+}
+
+export fn skillCommand(root, op, name, reason) {
+    if op != "info" && op != "disable" && op != "enable" { throw "未知技能操作" }
+    print(JSON.stringify(meta(root + "/skills", name, op, reason)))
+}
+
 fn expand(dir, chain) {
     const parts = split(chain, ",")
     let result = ""
@@ -41,7 +84,7 @@ fn expand(dir, chain) {
         checkName(part)
         if i > 0 { result += "," }
         if builtin(part) { result += part }
-        else { result += read(dir + "/" + part + "/chain") }
+        else { result += meta(dir, part, "check", "").chain }
     }
     const steps = split(result, ",")
     if steps.length > 10 { throw "最多组合 10 步" }
@@ -78,6 +121,10 @@ fn register(dir, name, chain) {
     generated(dir, name, chain, args)
     ensure(path + "/SKILL.md", "---\nname: " + name + "\ndescription: 纯文本处理 " + chain + "\n---\n\n使用 jx run 本目录/main.jx -- 输入文本。按顺序执行 " + chain + "，输出转换结果。\n")
     ensure(path + "/chain", chain)
+    const source = name.indexOf("auto-") == 0 ? "auto" : "fuse"
+    const m = { name, chain, version: 1, source, calls: 0, disabled: false, reason: "", verified: true }
+    const _, err = writeTextNew(path + "/meta.json", JSON.stringify(m))
+    if err != null && err != "AlreadyExists" { throw err }
 }
 
 fn evalChain(chain, text) {
@@ -129,7 +176,10 @@ fn observe(dir, chain) {
 
 export fn skillResult(root, name, text) {
     checkName(name)
-    return evalChain(expand(root + "/skills", name), text)
+    const dir = root + "/skills"
+    const result = evalChain(expand(dir, name), text)
+    if !builtin(name) { meta(dir, name, "count", "") }
+    return result
 }
 
 // 每个会话只记录一条连续调用链。不同会话共享函数复用记录。
@@ -217,7 +267,10 @@ export fn toolCommand(root, op, id, value) {
     }
     const _, e = readText(dir + "/" + name + "/chain", 1024)
     if e == null {
+        if meta(dir, name, "check", "").chain != chain { throw "技能链不匹配" }
         const args: string[] = [value]
         generated(dir, name, chain, args)
-    } else { print(evalChain(chain, value)) }
+        meta(dir, name, "count", "")
+    } else if e == "NotFound" { print(evalChain(chain, value)) }
+    else { throw e }
 }

@@ -1,0 +1,244 @@
+// 在项目根目录执行 jx run tests/pm_features.jx -- /absolute/path/to/jx
+// 覆盖核验失效与返工定位、hold/resume、原话与约束台账、verify 证据绑定、反复错误沉淀。
+import { makeDir, readText } from "std.fs"
+import { currentDir, processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+import { argumentsForRole, argumentsForTask, permissionOf, statusOf, workerPrompt } from "../src/agents"
+import { route } from "../src/carrot"
+import { swapTargets } from "../src/doctor"
+import { intakeAgent, nextAuto } from "../src/pilot"
+import { commit, getTask, refresh, snapshot } from "../src/store"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const here, cwdError = currentDir()
+if cwdError != null { throw cwdError }
+const temp = "/tmp/robomates-pm-" + String(processId()) + "-" + String(monotonicNanos())
+let checks = 0
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null && err != "AlreadyExists" { throw path + " " + err }
+}
+
+fn check(cond: bool, msg: string) {
+    checks += 1
+    if !cond { throw msg }
+}
+
+mkdir(temp)
+
+// 1. 返工定位（dev -> test -> review，review 失败自动退回 dev）+ 下游 test 失效 + gate 门禁
+const ws1 = temp + "/ws1"
+mkdir(ws1)
+commit(ws1, { kind: "config", id: "gate", text: "on" })
+const d = commit(ws1, { kind: "add", text: "实现功能", topic: "" }).ids[0]
+const t = commit(ws1, { kind: "add", text: "执行测试", topic: "" }).ids[1]
+const r = commit(ws1, { kind: "add", text: "代码审核", topic: "" }).ids[2]
+const rel = commit(ws1, { kind: "add", text: "发布上线", topic: "" }).ids[3]
+commit(ws1, { kind: "after", id: t, source: d })
+commit(ws1, { kind: "after", id: r, source: t })
+commit(ws1, { kind: "after", id: rel, source: r })
+
+// 推进 dev 和 test 到 done
+commit(ws1, { kind: "approve", id: d, agent: "dev" })
+let db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "run", id: d })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: d, token: getTask(db, d).version, success: true, empty: false, verdict: "", note: "dev ok", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: d, note: "ok" })
+
+commit(ws1, { kind: "approve", id: t, agent: "test" })
+commit(ws1, { kind: "run", id: t })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: t, token: getTask(db, t).version, success: true, empty: false, verdict: "pass", note: "VERDICT: PASS", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: t, note: "ok" })
+
+// review 报 FAIL -> 自动返工应退回 dev（非 test），并将 test 标为 stale
+commit(ws1, { kind: "approve", id: r, agent: "review" })
+commit(ws1, { kind: "run", id: r })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: r, token: getTask(db, r).version, success: true, empty: false, verdict: "fail", note: "VERDICT: FAIL", run: { provider: "offline" } })
+db = snapshot(ws1); refresh(db)
+const auto1 = nextAuto(db)
+check(auto1 != null && auto1.kind == "rework" && auto1.id == r, "review 失败应触发自动 rework")
+commit(ws1, { kind: "rework", id: r, target: "" })
+db = snapshot(ws1); refresh(db)
+check(getTask(db, d).state == "proposed" && getTask(db, d).rework, "rework 应退回 dev 而非 test")
+check(getTask(db, t).stale, "dev 返工后原 test 应失效 (stale=true)")
+
+// 即使强行把 dev 和 review 过掉，失效的 test 不能满足 releaseGate
+commit(ws1, { kind: "approve", id: d, agent: "dev" })
+commit(ws1, { kind: "run", id: d })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: d, token: getTask(db, d).version, success: true, empty: false, verdict: "", note: "dev v2", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: d, note: "ok" })
+commit(ws1, { kind: "approve", id: r, agent: "review" })
+commit(ws1, { kind: "run", id: r })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: r, token: getTask(db, r).version, success: true, empty: false, verdict: "pass", note: "VERDICT: PASS", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: r, note: "ok" })
+commit(ws1, { kind: "approve", id: rel, agent: "release" })
+let threwRel = false
+try { commit(ws1, { kind: "run", id: rel }) } catch (_) { threwRel = true }
+check(threwRel, "stale test 不得放行 release")
+
+// 重新核验 test 与 review 后，releaseGate 恢复放行
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "reopen", id: t, token: getTask(db, t).version, note: "重测" })
+commit(ws1, { kind: "approve", id: t, agent: "test" })
+commit(ws1, { kind: "run", id: t })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: t, token: getTask(db, t).version, success: true, empty: false, verdict: "pass", note: "VERDICT: PASS", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: t, note: "ok" })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "reopen", id: r, token: getTask(db, r).version, note: "复审" })
+commit(ws1, { kind: "approve", id: r, agent: "review" })
+commit(ws1, { kind: "run", id: r })
+db = snapshot(ws1); refresh(db)
+commit(ws1, { kind: "finish", id: r, token: getTask(db, r).version, success: true, empty: false, verdict: "pass", note: "VERDICT: PASS", run: { provider: "offline" } })
+commit(ws1, { kind: "done", id: r, note: "ok" })
+commit(ws1, { kind: "run", id: rel })
+
+// 2. hold / resume（不改 running 任务 version，不阻塞迟到的 finish）
+const ws2 = temp + "/ws2"
+mkdir(ws2)
+const h1 = commit(ws2, { kind: "add", text: "运行中任务", topic: "" }).ids[0]
+commit(ws2, { kind: "approve", id: h1, agent: "dev" })
+commit(ws2, { kind: "run", id: h1 })
+db = snapshot(ws2); refresh(db)
+const runTok = getTask(db, h1).version
+commit(ws2, { kind: "hold", id: h1, note: "人工检查" })
+db = snapshot(ws2); refresh(db)
+check(getTask(db, h1).version == runTok, "hold 不得改变运行中任务的 version")
+commit(ws2, { kind: "finish", id: h1, token: runTok, success: true, empty: false, verdict: "", note: "late result", run: { provider: "offline" } })
+db = snapshot(ws2); refresh(db)
+check(getTask(db, h1).state == "reported", "hold 后迟到的 finish 应正常落库")
+check(nextAuto(db) == null, "held 任务不得自动 done")
+commit(ws2, { kind: "resume", id: h1 })
+db = snapshot(ws2); refresh(db)
+const afterResume = nextAuto(db)
+check(afterResume != null && afterResume.kind == "done" && afterResume.id == h1, "resume 后恢复自动验收")
+
+// 3. 原话与约束台账（must / confirm / retire / 超限报错不截断）
+const ws3 = temp + "/ws3"
+mkdir(ws3)
+const cTask = commit(ws3, { kind: "add", text: "开发接口", raw: "  开发接口 :dev   保持兼容  ", topic: "" }).ids[0]
+db = snapshot(ws3); refresh(db)
+check(getTask(db, cTask).raw == "  开发接口 :dev   保持兼容  ", "应保留未经改写的原话 raw")
+commit(ws3, { kind: "constrain", scope: "all", rule: "禁止删除公开接口", status: "confirmed", source: cTask, quote: "保持兼容" })
+let threwQuote = false
+try {
+    commit(ws3, { kind: "constrain", scope: "all", rule: "假原话", status: "confirmed", source: cTask, quote: "不存在的原话" })
+} catch (_) { threwQuote = true }
+check(threwQuote, "quote 不匹配原话时应拒绝")
+db = snapshot(ws3); refresh(db)
+const promptStr = workerPrompt(db, db.agents["dev"], getTask(db, cTask), 49152)
+check(promptStr.indexOf("必须遵守：\n- [") >= 0 && promptStr.indexOf("禁止删除公开接口") >= 0, "workerPrompt 应注入必须遵守约束")
+let threwLimit = false
+try {
+    workerPrompt(db, db.agents["dev"], getTask(db, cTask), 100)
+} catch (_) { threwLimit = true }
+check(threwLimit, "约束和任务超过上下文上限时应报错而非截断")
+
+// 4. 反复错误沉淀 + TUI /verify /must /patterns 集成
+const ws4 = temp + "/ws4"
+mkdir(ws4)
+commit(ws4, { kind: "config", id: "verify", text: "false" })
+const v1 = commit(ws4, { kind: "add", text: "测试验证", topic: "" }).ids[0]
+commit(ws4, { kind: "approve", id: v1, agent: "test" })
+commit(ws4, { kind: "run", id: v1 })
+db = snapshot(ws4); refresh(db)
+commit(ws4, { kind: "finish", id: v1, token: getTask(db, v1).version, success: true, empty: false, verdict: "pass", note: "VERDICT: PASS", run: { provider: "offline" } })
+db = snapshot(ws4); refresh(db)
+check(nextAuto(db) == null, "配置 verify 后 test 报 PASS 也应等待 /verify")
+let threwVerify = false
+try { commit(ws4, { kind: "done", id: v1, note: "ok" }) } catch (_) { threwVerify = true }
+check(threwVerify, "未执行 verify 前不得 done")
+commit(ws4, { kind: "verify", id: v1, token: getTask(db, v1).version, command: "false", exit: 1, note: "test failed", artifact: "" })
+db = snapshot(ws4); refresh(db)
+check(getTask(db, v1).verdict == "fail", "verify 非 0 退出应记为 fail")
+check(JSON.has(db.patterns, "verify:false") && db.patterns["verify:false"].count == 1, "verify 失败应记入 patterns")
+
+// 5. 同水平角色模型互换（swapTargets + rotate 配置）
+const ws5 = temp + "/ws5"
+mkdir(ws5)
+commit(ws5, { kind: "config", id: "rotate", text: "2" })
+commit(ws5, { kind: "bind", id: "dev", provider: "codex", model: "" })
+commit(ws5, { kind: "bind", id: "review", provider: "claude", model: "opus" })
+db = snapshot(ws5); refresh(db)
+check(db.config.rotate == 2, "rotate 配置应生效")
+const sw = swapTargets(db, "", "")
+check(sw.a == "dev" && sw.b == "review", "默认应优先挑选 dev ↔ review 互换")
+check(sw.aProvider == "claude" && sw.aModel == "opus" && sw.bProvider == "codex", "互换目标应正确")
+commit(ws5, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
+commit(ws5, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel, doneCount: 2 })
+db = snapshot(ws5); refresh(db)
+check(db.agents["dev"].provider == "claude" && db.agents["review"].provider == "codex", "互换后绑定应更新")
+check(db.lastRotateDone == 2, "doneCount 应记录上次轮换节点")
+
+// 6. 角色分级权限 + 防假完成（BLOCKED / 无 STATUS 不得自动 done）
+const devArgs = argumentsForRole("claude", "opus", "msg", "dev")
+check(devArgs[5] == "Read,Edit,Write,Glob,Grep,Bash", "dev 应开放读写与命令工具")
+const revArgs = argumentsForRole("claude", "opus", "msg", "review")
+check(revArgs[5] == "Read,Glob,Grep", "review 应仅开放只读工具")
+const chatArgs = argumentsForRole("claude", "opus", "msg", "chat")
+check(chatArgs[5] == "Read,Glob,Grep", "chat 应开放只读工具")
+check(route("检查issues 并封闭") == "dev", "issue/关闭类任务应路由到 dev")
+check(statusOf("完成\nSTATUS: DONE") == "done", "statusOf 应识别 DONE")
+check(statusOf("缺工具\nSTATUS: BLOCKED") == "blocked", "statusOf 应识别 BLOCKED")
+check(statusOf("需确认\nSTATUS: NEED_INPUT") == "need_input", "statusOf 应识别 NEED_INPUT")
+
+const ws6 = temp + "/ws6"
+mkdir(ws6)
+const b1 = commit(ws6, { kind: "add", text: "阻塞任务", topic: "" }).ids[0]
+commit(ws6, { kind: "approve", id: b1, agent: "dev" })
+commit(ws6, { kind: "run", id: b1 })
+db = snapshot(ws6); refresh(db)
+commit(ws6, { kind: "finish", id: b1, token: getTask(db, b1).version, success: true, empty: false, verdict: "", runStatus: "blocked", note: "无权限", run: { provider: "codex" } })
+db = snapshot(ws6); refresh(db)
+check(getTask(db, b1).state == "waiting", "format>=5 BLOCKED 应进入 waiting 询问用户")
+check(nextAuto(db) == null, "BLOCKED 不得自动 done")
+
+const b2 = commit(ws6, { kind: "add", text: "无状态任务", topic: "" }).ids[1]
+commit(ws6, { kind: "approve", id: b2, agent: "dev" })
+commit(ws6, { kind: "run", id: b2 })
+db = snapshot(ws6); refresh(db)
+commit(ws6, { kind: "finish", id: b2, token: getTask(db, b2).version, success: true, empty: false, verdict: "", runStatus: "", note: "说了点话", run: { provider: "claude" } })
+db = snapshot(ws6); refresh(db)
+check(nextAuto(db) == null, "在线任务未声明 STATUS: DONE 不得自动 done")
+
+// 7. intake 自动兜底 plan + stale 返工自动重开 + NEED_PERMISSION /allow /deny
+const ws7 = temp + "/ws7"
+mkdir(ws7)
+commit(ws7, { kind: "bind", id: "plan", provider: "claude", model: "opus" })
+commit(ws7, { kind: "bind", id: "dev", provider: "codex", model: "" })
+db = snapshot(ws7); refresh(db)
+check(intakeAgent(db).provider == "claude", "intake 离线时应自动兜底到在线 plan")
+
+const pMsg = "需要联网\nSTATUS: NEED_PERMISSION\nPERMISSION: {\"kind\":\"network\",\"scope\":\"gh issue list\",\"why\":\"查询 GitHub issues\"}"
+check(statusOf(pMsg) == "need_permission", "statusOf 应识别 NEED_PERMISSION")
+const perm = permissionOf(pMsg)
+check(perm != null && perm.kind == "network" && perm.scope == "gh issue list", "permissionOf 应解析权限请求")
+
+const p1 = commit(ws7, { kind: "add", text: "查询 issues", topic: "" }).ids[0]
+commit(ws7, { kind: "approve", id: p1, agent: "dev" })
+commit(ws7, { kind: "run", id: p1 })
+db = snapshot(ws7); refresh(db)
+commit(ws7, { kind: "finish", id: p1, token: getTask(db, p1).version, success: true, empty: false, verdict: "", runStatus: "need_permission", permRequest: perm, note: pMsg, run: { provider: "codex" } })
+db = snapshot(ws7); refresh(db)
+check(getTask(db, p1).state == "waiting" && getTask(db, p1).question.indexOf("[需要授权]") == 0, "NEED_PERMISSION 应进入 waiting 并提示授权")
+let threwPlain = false
+try { commit(ws7, { kind: "answer", id: p1, text: "同意" }) } catch (_) { threwPlain = true }
+check(threwPlain, "普通文本不得冒充权限授权")
+commit(ws7, { kind: "allow", id: p1, grant: JSON.stringify({ kind: "network", scope: "gh issue list" }), note: "network:gh issue list" })
+db = snapshot(ws7); refresh(db)
+check(getTask(db, p1).state == "approved" && getTask(db, p1).grants.length == 1, "/allow 后应变为 approved 并记录 grants")
+const grantedArgs = argumentsForTask("codex", "", "msg", "dev", getTask(db, p1).grants)
+check(grantedArgs.length >= 8 && grantedArgs[7] == "sandbox_workspace_write.network_access=true", "codex 授权网络后应附带 network_access=true")
+
+print("PM 借鉴特性全部通过，检查数 " + String(checks))

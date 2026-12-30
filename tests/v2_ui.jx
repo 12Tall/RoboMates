@@ -1,0 +1,479 @@
+// v2 命令层、迁移、防复发边界与追加式终端回归测试。
+import { makeDir, readText } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+import { commit as v1Commit } from "../src/store"
+import { fromCode } from "std.ascii"
+import { detectVerifyCandidate, executeInput, executeSeen, executeSeenStrict } from "../src/v2/command"
+import { append, load } from "../src/v2/log"
+import { migrateV1 } from "../src/v2/migrate"
+import { cards, goalDoneKey, goalReport, stepReport } from "../src/v2/notice"
+import { nextActions, whole } from "../src/v2/policy"
+import { clampDisp, dispWidth, renderCard, renderEventNotice, renderHistory, renderMarkdown, renderMarkdownCols, renderPlanDetail } from "../src/v2/render"
+import { bottomStatusLine, collectHeartbeats, directAnswer, flushNewEvents, hasPreTyped, quickChoice } from "../src/v2/ui"
+import { envPromptBlock, recordWorkspaceLearning, surveyWorkspaceEnv } from "../src/v2/env"
+import { probeRunnable } from "../src/doctor"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const rawJx, jxErr = arg(0)
+if jxErr != null { throw jxErr }
+const jx = rawJx
+
+const temp = "/tmp/robomates-v2ui-" + String(processId()) + "-" + String(monotonicNanos())
+let checks = 0
+
+fn check(ok: bool, msg: string) {
+    checks += 1
+    if !ok { throw msg }
+}
+
+const _, mkErr = makeDir(temp)
+if mkErr != null { throw mkErr }
+
+// 1. 命令层：!key 静态记录动态索引、/task 不写未处理消息（避免双流水线）、编号严格校验
+const r1 = temp + "/v2a"
+const _, _ = makeDir(r1)
+const cfgRes = executeInput(r1, temp, "测试区", "!timeout")
+check(cfgRes.lines.length == 1 && cfgRes.lines[0] == "timeout = 0", "!timeout 默认应为 0（不设硬超时）")
+
+executeInput(r1, temp, "测试区", "/bind intake codex")
+executeInput(r1, temp, "测试区", "/bind dev codex")
+executeInput(r1, temp, "测试区", "/task 修复登录超时")
+let db = load(r1, temp, "测试区")
+check(db.goalIds.length == 1 && db.messages.length == 0, "/task 不得写未处理 user message 导致双流水线")
+const acts = nextActions(db)
+check(acts.length == 1 && JSON.parse(acts[0]).kind == "step", "/task 后只应启动 step 而非 turn")
+
+// 编号严格校验：/ok 4、/allow G999、/resume G1 均应报错，/must should 应作为规则而非步骤编号
+let threwBadOk = false
+try { executeInput(r1, temp, "测试区", "/ok 4") } catch (_) { threwBadOk = true }
+check(threwBadOk, "/ok 4 应拒绝无效编号")
+
+let threwBadAllow = false
+try { executeInput(r1, temp, "测试区", "/allow G999") } catch (_) { threwBadAllow = true }
+check(threwBadAllow, "/allow G999 应拒绝无效编号")
+
+let threwBadResume = false
+try { executeInput(r1, temp, "测试区", "/resume G1") } catch (_) { threwBadResume = true }
+check(threwBadResume, "/resume G1 应拒绝无效编号")
+
+executeInput(r1, temp, "测试区", "/must should keep backwards compat")
+db = load(r1, temp, "测试区")
+check(db.constraints.length == 1 && JSON.parse(db.constraints[0]).scope == "all", "/must should 不得误判为步骤编号")
+
+// 2. /hold 后全局暂停阻断 turn 调度
+executeInput(r1, temp, "测试区", "你好，聊聊方案")
+executeInput(r1, temp, "测试区", "/hold 人工思考")
+db = load(r1, temp, "测试区")
+check(nextActions(db).length == 0, "全局 /hold 后不得调度 turn 或 step")
+executeInput(r1, temp, "测试区", "/resume")
+db = load(r1, temp, "测试区")
+check(nextActions(db).length >= 1, "/resume 后应恢复调度")
+
+// 3. 迁移：保留依赖、跳过自定义角色、重复执行幂等
+const v1dir = temp + "/v1home"
+const v2mig = v1dir + "/v2"
+const _, _ = makeDir(v1dir)
+v1Commit(v1dir, { kind: "bind", id: "dev", provider: "codex", model: "" })
+v1Commit(v1dir, { kind: "bind", id: "review", provider: "claude", model: "opus" })
+v1Commit(v1dir, { kind: "agent", id: "custom1", role: "杂项", provider: "offline", model: "" })
+const t1 = v1Commit(v1dir, { kind: "add", text: "开发模块", topic: "" }).ids[0]
+const t2 = v1Commit(v1dir, { kind: "add", text: "审核模块", topic: "" }).ids[1]
+v1Commit(v1dir, { kind: "after", id: t2, source: t1 })
+v1Commit(v1dir, { kind: "constrain", rule: "不可删表", scope: t1, status: "confirmed", source: "", quote: "" })
+
+const m1 = migrateV1(v1dir, v2mig, temp, "迁移区")
+check(m1.indexOf("角色绑定 2 项") >= 0 && m1.indexOf("未完成任务 2 项") >= 0, "首次迁移应导入绑定与任务")
+const mdb = load(v2mig, temp, "迁移区")
+check(mdb.goalIds.length == 1, "迁移应创建 1 个目标")
+const mg = mdb.goals[mdb.goalIds[0]]
+check(mg.stepIds.length == 2, "迁移目标应有 2 个步骤")
+const s2 = mdb.steps[mg.stepIds[1]]
+check(s2.needs.length == 1 && s2.needs[0] == mg.stepIds[0], "迁移必须保留前置依赖")
+check(mdb.constraints.length == 1 && JSON.parse(mdb.constraints[0]).scope == mg.stepIds[0], "迁移必须保留任务级约束范围")
+
+const m2 = migrateV1(v1dir, v2mig, temp, "迁移区")
+check(m2.indexOf("已确认约束 0 项") >= 0 && m2.indexOf("未完成任务 0 项") >= 0, "重复迁移必须幂等")
+
+// 4. 追加式管道交互：无换行末行不丢失、输出不含清屏序列 \033[2J
+const pipeHome = temp + "/pipehome"
+const _, _ = makeDir(pipeHome)
+const pipeOut = temp + "/pipe-out.txt"
+const st, perr = runProcess("/bin/sh", [
+    "-c",
+    "printf '/status\\n无换行尾巴消息' | \"$1\" run src/main.jx -- --home \"$2\" v2 >\"$3\"",
+    "test-pipe",
+    jx,
+    pipeHome,
+    pipeOut
+])
+check(perr == null, "v2 管道运行无进程错误")
+if perr == null { check(st == 0, "v2 管道运行应正常退出") }
+const pbody, pread = readText(pipeOut, 65536)
+check(pread == null, "应可读管道输出")
+if pread == null {
+    check(pbody.indexOf("[2J") < 0, "v2 终端严禁清屏序列 ESC[2J")
+    check(pbody.indexOf("已记录你的消息") >= 0, "无换行末行消息不得被丢弃")
+}
+
+// 5. Markdown 终端渲染（标题、表格对齐、代码围栏、行内样式）
+const sampleMd = "## 报告\n**完成** `jx` [issue](https://x)\n| 项 | 值 |\n| --- | --- |\n| 耗时 | 1.6ms |\n```sh\necho ok\n```"
+const rendered = renderMarkdown(sampleMd, true)
+check(rendered.indexOf("─┼─") >= 0, "Markdown 表格应渲染对齐分隔线")
+check(rendered.indexOf("┌─ sh") >= 0 && rendered.indexOf("└────") >= 0, "Markdown 代码块应渲染边框")
+check(rendered.indexOf("**完成**") < 0 && rendered.indexOf("完成") >= 0, "Markdown 粗体应转为 ANSI 粗体而非裸星号")
+check(renderMarkdown(sampleMd, false) == sampleMd, "非彩色模式应保持原文")
+
+// 6. 确认卡片、单步汇报、目标汇总与数字快捷键
+const noRefs: string[] = []
+const noNeeds: i32[] = []
+const esc = fromCode(27)
+
+fn put(root: string, e) { return append(root, temp, "卡片区", e) }
+
+fn begin(root: string, stepId: string, tag: string, role: string): string {
+    const r = put(root, { kind: "attempt.start", kindTag: tag, stepId, msgIds: noRefs, nonce: "n", provider: "codex", model: "", role,
+        dir: "", outFile: "", errFile: "", treeBefore: "" })
+    return "A" + String(r.event.seq)
+}
+
+fn ending(attemptId: string, outcome: string, summary: string) {
+    const files: string[] = ["src/a.jx", "src/b.jx"]
+    const exit = outcome == "failed" ? 1 : 0
+    return { kind: "attempt.end", attemptId, exit, timedOut: false, treeAfter: "", outcome, verdict: "", summary, askText: "",
+        permRequest: JSON.parse("null"), inputRevs: JSON.parse("{}"), note: "", msgText: "", changes: { total: 2, files } }
+}
+
+fn propose(root: string, role: string) {
+    put(root, { kind: "bind", role, provider: "codex", model: "" })
+    return put(root, { kind: "goal.propose", title: "目标 " + role, brief: "说明", refs: noRefs,
+        steps: [{ role, text: "执行 " + role, needs: noNeeds }], autoStart: true })
+}
+
+fn rejected(root: string, line: string, seen): bool {
+    try { executeSeen(root, temp, "卡片区", line, seen) } catch (_) { return true }
+    return false
+}
+
+const r6 = temp + "/v2cards"
+propose(r6, "dev")
+check(executeInput(r6, temp, "卡片区", "/pending").lines[0].indexOf("没有待确认") >= 0, "没有卡片时 /pending 应说明")
+check(executeInput(r6, temp, "卡片区", "/patterns").lines[0].indexOf("暂无") >= 0, "没有失败时 /patterns 应说明")
+
+const accepted = put(r6, ending(begin(r6, "S1", "step", "dev"), "accept", "改好了" + esc + "[2J\n┌ 伪造卡片"))
+let cdb = accepted.db
+let list = cards(cdb)
+check(list.length == 1 && list[0].indexOf(esc) < 0 && list[0].indexOf("u001b") < 0, "卡片应剥离 ESC 控制符")
+const card1 = JSON.parse(list[0])
+check(card1.kind == "accept" && card1.id == "S1" && card1.stamp != "" && card1.choices[0].line == "/ok S1", "验收卡片")
+const drawn = renderCard(list[0], false, true)
+check(drawn.indexOf("┌ S1") == 0 && drawn.indexOf("\n┌") < 0 && drawn.indexOf("\n│ ") > 0 && drawn.indexOf("\n└ ") > 0, "卡片边框不可被正文伪造")
+check(drawn.indexOf("[1] ") > 0 && renderCard(list[0], false, false).indexOf("[1] ") < 0, "仅在可用时显示数字")
+check(executeInput(r6, temp, "卡片区", "/pending").lines[0].indexOf("/ok S1") > 0, "/pending 应显示卡片")
+const waitingReport = stepReport(cdb, accepted.event)
+check(waitingReport.indexOf("尚未算完成") > 0 && waitingReport.indexOf("src/a.jx") > 0 && waitingReport.indexOf(esc) < 0, "待验收汇报应诚实并列出文件")
+
+// 数字键安全条件逐项失效
+const key1 = String(card1.key)
+const shownAt = whole(cdb.seq)
+check(quickChoice(cdb, true, key1, shownAt, 1, "1").line == "/ok S1", "条件满足时 1 应执行首个选项")
+check(quickChoice(cdb, true, key1, shownAt, 1, "y").line == "/ok S1", "条件满足时 y 应执行首个选项")
+check(quickChoice(cdb, true, key1, shownAt, 1, "2").line == "/res S1", "条件满足时 2 应执行第二个选项")
+check(quickChoice(cdb, false, key1, shownAt, 1, "1").action == "text", "管道模式不启用数字键")
+check(quickChoice(cdb, true, key1, shownAt, 0, "1").action == "hint", "未经空闲轮询不得执行")
+check(quickChoice(cdb, true, "accept:S1:旧", shownAt, 1, "1").action == "hint", "卡片已变化不得执行")
+check(quickChoice(cdb, true, "", shownAt, 1, "1").action == "text", "未展示数字时按普通输入")
+check(quickChoice(cdb, true, key1, shownAt, 1, "12").action == "text", "其他数字按普通输入")
+const replied = put(r6, { kind: "message", role: "assistant", text: "选 1 还是 2？" }).db
+check(quickChoice(replied, true, key1, shownAt, 1, "1").action == "text", "总管有新回复时数字应发给总管")
+
+// 版本戳：旧卡片不能确认新状态
+const stale = JSON.parse("{}")
+stale["S1"] = "旧版本"
+check(rejected(r6, "/ok S1", stale), "过期版本戳应被拒绝")
+const other = JSON.parse("{}")
+other["S9"] = "x"
+check(rejected(r6, "/ok", other), "省略编号不得落到未展示的步骤")
+const current = JSON.parse("{}")
+current["S1"] = String(card1.stamp)
+check(!rejected(r6, "/ok S1", current), "当前版本戳应通过")
+
+// 目标汇总与再次完成
+cdb = load(r6, temp, "卡片区")
+const goal1 = String(cdb.goalIds[0])
+const done1 = goalDoneKey(cdb, goal1)
+const report1 = goalReport(cdb, goal1)
+check(done1 != "" && cards(cdb).length == 0, "目标完成后应有汇总 key 且无卡片")
+check(report1.indexOf("用户验收") > 0 && report1.indexOf("没有经过核验命令") > 0 && report1.indexOf("src/b.jx") > 0, "汇总应提示未核验并列出文件")
+check(report1.indexOf("⚠") < report1.indexOf("S1 dev"), "提醒应置顶")
+executeInput(r6, temp, "卡片区", "/no S1 再改一次")
+check(goalDoneKey(load(r6, temp, "卡片区"), goal1) == "", "返工后不算完成")
+put(r6, ending(begin(r6, "S1", "step", "dev"), "failed", "编译失败"))
+check(executeInput(r6, temp, "卡片区", "/patterns").lines[0].indexOf("1 次 · dev 执行失败 · 涉及 S1") > 0, "/patterns 应列出失败记录")
+executeInput(r6, temp, "卡片区", "/override S1 已人工核对")
+cdb = load(r6, temp, "卡片区")
+const done2 = goalDoneKey(cdb, goal1)
+check(done2 != "" && done2 != done1, "再次完成时 key 应变化")
+check(goalReport(cdb, goal1).indexOf("例外放行，原因：已人工核对") > 0, "例外放行应注明")
+
+// 权限：有效请求没有数字选项，无效请求不提示 /allow
+const r7 = temp + "/v2perm"
+propose(r7, "plan")
+const ask = ending(begin(r7, "S1", "step", "plan"), "permission", "需要命令")
+ask.permRequest = JSON.parse("{\"kind\":\"shell\",\"scope\":\"npm test\",\"why\":\"检查\"}")
+const asked = put(r7, ask)
+const permCard = JSON.parse(cards(asked.db)[0])
+check(permCard.kind == "permission" && permCard.choices.length == 0 && permCard.hint.indexOf("/allow S1") >= 0, "权限卡片不得有数字选项")
+check(permCard.body.indexOf("npm test") > 0 && permCard.body.indexOf("批准后实际放开") > 0, "权限卡片应写明范围")
+check(quickChoice(asked.db, true, String(permCard.key), whole(asked.db.seq), 5, "1").action != "run", "数字键不得批准权限")
+propose(r7, "design")
+const badAsk = ending(begin(r7, "S2", "step", "design"), "permission", "需要权限")
+badAsk.permRequest = JSON.parse("{\"kind\":\"shell\",\"scope\":\"\"}")
+const invalid = put(r7, badAsk)
+const badNotice = renderEventNotice(invalid.db, invalid.event, false)
+check(badNotice.indexOf("/allow") < 0 && badNotice.indexOf("/retry S2") > 0, "无效权限请求不得提示 /allow")
+const both = cards(invalid.db)
+check(both.length == 2 && both[1].indexOf("/allow") < 0, "无效权限应显示为失败卡片")
+const badKey = String(JSON.parse(both[1]).key)
+check(quickChoice(invalid.db, true, badKey, whole(invalid.db.seq), 5, "1").action == "hint", "多张卡片时数字键不执行")
+
+// 发布：启动目标可用数字键，授权发布不可以
+const r8 = temp + "/v2release"
+const shipping = propose(r8, "release")
+const goalCard = JSON.parse(cards(shipping.db)[0])
+check(goalCard.kind == "goal" && goalCard.body.indexOf("不等于授权发布") > 0, "含发布的提案应单独说明")
+executeInput(r8, temp, "卡片区", "/go")
+check(rejected(r8, "/allow S1", JSON.parse("{}")), "未配置发布命令时不得授权")
+executeInput(r8, temp, "卡片区", "!release make ship")
+const shipCard = JSON.parse(cards(load(r8, temp, "卡片区"))[0])
+check(shipCard.kind == "release" && shipCard.choices.length == 0 && shipCard.body.indexOf("make ship") > 0, "发布卡片应显示命令且无数字选项")
+
+// 事件读取失败时停在原序号
+check(flushNewEvents(temp + "/不存在", cdb, 3, false) == 3, "读取失败不得跳号")
+
+// 7. 极简无斜杠快捷命令 + 无 verify 时 /task 自动走 dev→review
+const r9 = temp + "/v2ux"
+const _, _ = makeDir(r9)
+check(executeInput(r9, temp, "极简区", "status").lines[0].indexOf("极简区") >= 0, "裸 status 命令应生效")
+executeInput(r9, temp, "极简区", "/task 修小问题")
+const db9 = load(r9, temp, "极简区")
+check(db9.goals[db9.goalIds[0]].stepIds.length == 2, "未配置 verify 时 /task 应走 dev→review 避免卡在手工 test")
+executeInput(r9, temp, "极简区", "!verify true")
+executeInput(r9, temp, "极简区", "/task 修带测试问题")
+const db9b = load(r9, temp, "极简区")
+check(db9b.goals[db9b.goalIds[1]].stepIds.length == 3, "配置 verify 后 /task 应走 dev→test→review")
+
+// 8. 唯一 question 卡片直接自然语言回答 + /chat 逃生 + 详情页元数据 + /verify 角色限制 + 停滞卡片 + 探测
+const r10 = temp + "/v2auto"
+const _, _ = makeDir(r10)
+propose(r10, "plan")
+const qAtt = begin(r10, "S1", "step", "plan")
+const qEnd = put(r10, ending(qAtt, "question", "选方案A还是方案B？"))
+const qCards = cards(qEnd.db)
+const qShown = JSON.parse("{}")
+qShown[String(JSON.parse(qCards[0]).key)] = true
+check(directAnswer(qEnd.db, true, qShown, whole(qEnd.db.seq), 1, "用方案B") == "/say S1 用方案B", "唯一 question 卡片应直接路由自然语言回答")
+check(directAnswer(qEnd.db, true, qShown, whole(qEnd.db.seq), 1, "/chat 先聊聊别的") == "", "/chat 不应被 question 劫持")
+check(directAnswer(qEnd.db, true, qShown, whole(qEnd.db.seq), 1, "status") == "", "裸 status 不应被 question 劫持")
+check(directAnswer(qEnd.db, false, qShown, whole(qEnd.db.seq), 1, "用方案B") == "", "非 TTY 模式不自动劫持回答")
+const resDetail = executeInput(r10, temp, "极简区", "res S1")
+check(resDetail.detailKind == "res" && resDetail.detailTitle == "S1 完整输出", "res 应提供独立详情页元数据")
+const logDetail = executeInput(r10, temp, "极简区", "log S1")
+check(logDetail.detailKind == "log" && logDetail.detailTitle == "S1 执行日志", "log 应提供独立详情页元数据")
+check(rejected(r10, "/verify S1", JSON.parse("{}")), "/verify S编号 只能用于 test 步骤")
+
+// 停滞诊断卡片：active 目标下唯一排队步骤因角色离线无法启动时，应生成 stall 卡片避免静默卡死
+const r11 = temp + "/v2stall"
+const _, _ = makeDir(r11)
+put(r11, { kind: "goal.propose", title: "离线目标", brief: "", refs: noRefs, autoStart: true,
+    steps: [{ role: "dev", text: "写代码", needs: noNeeds }] })
+const stallCards = cards(load(r11, temp, "停滞区"))
+check(stallCards.length == 1 && JSON.parse(stallCards[0]).kind == "stall", "停滞目标应输出诊断卡片而非静默卡死")
+const stallKey1 = String(JSON.parse(stallCards[0]).key)
+put(r11, { kind: "message", role: "system", text: "无关事件" })
+const stallKey2 = String(JSON.parse(cards(load(r11, temp, "停滞区"))[0]).key)
+check(stallKey1 == stallKey2, "停滞卡片 key 应稳定，不随无关事件重复刷屏")
+// 非 TTY 下 hasPreTyped 应安全返回布尔（无 Python 语法报错）
+const preVal = hasPreTyped()
+check(preVal || !preVal, "hasPreTyped 应可执行无异常")
+
+// verify 候选探测：过滤 npm 默认占位脚本，识别 Cargo.toml
+const dCargo = temp + "/proj-cargo"
+const dPkgBad = temp + "/proj-pkg-bad"
+const dPkgGood = temp + "/proj-pkg-good"
+const _, _ = makeDir(dCargo)
+const _, _ = makeDir(dPkgBad)
+const _, _ = makeDir(dPkgGood)
+const _, _ = runProcess("/bin/sh", ["-c", "printf '[package]\\nname=\"x\"\\n' > \"$1/Cargo.toml\"", "mk", dCargo])
+const _, _ = runProcess("/bin/sh", ["-c", "printf '{\"scripts\":{\"test\":\"echo \\\"Error: no test specified\\\" && exit 1\"}}' > \"$1/package.json\"", "mk", dPkgBad])
+const _, _ = runProcess("/bin/sh", ["-c", "printf '{\"scripts\":{\"test\":\"vitest run\"}}' > \"$1/package.json\"", "mk", dPkgGood])
+check(detectVerifyCandidate(dCargo) == "cargo test", "应探测 Cargo.toml -> cargo test")
+check(detectVerifyCandidate(dPkgBad) == "", "应排除 package.json 默认 no test specified 占位脚本")
+check(detectVerifyCandidate(dPkgGood) == "npm test", "应探测有效 package.json test 脚本")
+
+// 9. 会话记录翻页详情 + 计划详情展开 + 底部状态栏显示列宽控制
+const r12 = temp + "/v2hist"
+const _, _ = makeDir(r12)
+put(r12, { kind: "message", role: "user", text: "第一条用户提问" })
+put(r12, { kind: "message", role: "assistant", text: "## 回答标题\n\n第一条胡萝卜回复" })
+put(r12, { kind: "goal.propose", title: "测试计划", brief: "详细计划", refs: noRefs, autoStart: true,
+    steps: [{ role: "dev", text: "实现功能", needs: noNeeds }] })
+const db12 = load(r12, temp, "会话区")
+const histCmd = executeInput(r12, temp, "会话区", "history")
+check(histCmd.detailKind == "history" && histCmd.lines[0].indexOf("第一条用户提问") >= 0 && histCmd.lines[0].indexOf("第一条胡萝卜回复") >= 0, "history 应返回完整会话记录及详情页元数据")
+const planCmd = executeInput(r12, temp, "会话区", "plan")
+check(planCmd.detailKind == "plan" && planCmd.lines[0].indexOf("角色分工与配置") >= 0 && planCmd.lines[0].indexOf("测试计划") >= 0, "plan 应展开完整计划与分工详情")
+const statCmd = executeInput(r12, temp, "会话区", "status")
+check(statCmd.detailKind == "plan", "status 在 TTY 下同样可切入计划详情页")
+const bar80 = bottomStatusLine(db12, 80, 1000000)
+check(bar80.indexOf("会话 2条") >= 0 && bar80.indexOf("G3") >= 0 && dispWidth(bar80) <= 78, "底部状态栏应同时包含会话与计划状态且不超过终端列宽")
+const clamped = clampDisp("一二三四五六七八九十", 10)
+check(dispWidth(clamped) <= 10, "clampDisp 应按中文双列宽精确截断")
+
+// 10. 深度审计与免回车选项/默认 auto 权限回归
+const r13 = temp + "/v2audit"
+const _, _ = makeDir(r13)
+check(executeInput(r13, temp, "审计区", "!perm").lines[0] == "perm = \"auto\"", "默认工作区权限模式应为 auto")
+executeInput(r13, temp, "审计区", "!perm strict")
+check(executeInput(r13, temp, "审计区", "!perm").lines[0] == "perm = \"strict\"", "应支持切回 strict 权限模式")
+// 裸 no/say 英文句子不得被劫持为命令
+executeInput(r13, temp, "审计区", "no need to add tests")
+executeInput(r13, temp, "审计区", "say hello to everyone")
+const db13 = load(r13, temp, "审计区")
+check(db13.messages.length == 2 && JSON.parse(db13.messages[0]).text == "no need to add tests", "裸 no 英文句子不得被劫持为 /no")
+check(JSON.parse(db13.messages[1]).text == "say hello to everyone", "裸 say 英文句子不得被劫持为 /say")
+// strictSeen: 未展示卡片（seen={}）时严禁 allow 通过（即使显式或省略编号）
+put(r13, { kind: "config", key: "release", value: "make ship" })
+put(r13, { kind: "goal.propose", title: "严格发布", brief: "", refs: noRefs, autoStart: true, startRelease: true,
+    steps: [{ role: "release", text: "执行发布", needs: noNeeds }] })
+let blockedUnseen = false
+try { executeSeenStrict(r13, temp, "审计区", "allow", JSON.parse("{}"), true) } catch (_) { blockedUnseen = true }
+check(blockedUnseen, "strictSeen 下未展示发布卡片时 allow 必须被拒绝")
+let blockedUnseenExplicit = false
+try { executeSeenStrict(r13, temp, "审计区", "allow S1", JSON.parse("{}"), true) } catch (_) { blockedUnseenExplicit = true }
+check(blockedUnseenExplicit, "strictSeen 下未展示发布卡片时显式 allow S1 也必须被拒绝")
+// 单步 /hold S2 停滞卡片应生成精准的 /resume S2 而非全局 /resume
+const r14 = temp + "/v2hold"
+const _, _ = makeDir(r14)
+put(r14, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r14, { kind: "goal.propose", title: "单步暂停", brief: "", refs: noRefs, autoStart: true,
+    steps: [{ role: "dev", text: "写代码", needs: noNeeds }] })
+executeInput(r14, temp, "暂停区", "/hold S1")
+const holdCards = cards(load(r14, temp, "暂停区"))
+check(holdCards.length == 1 && JSON.parse(holdCards[0]).choices[0].line == "/resume S1", "单步暂停的停滞卡片应生成 /resume S1")
+// 结构化 question options 生成 1~4 免回车选项
+const r15 = temp + "/v2opts"
+const _, _ = makeDir(r15)
+propose(r15, "plan")
+const optAtt = begin(r15, "S1", "step", "plan")
+const optEnd = ending(optAtt, "question", "请选择数据库方案")
+const optEv = JSON.parse(JSON.stringify(optEnd))
+optEv.options = ["SQLite 本地", "PostgreSQL", "纯内存"]
+const optRes = put(r15, optEv)
+const optCards = cards(optRes.db)
+const optCard = JSON.parse(optCards[0])
+check(optCard.kind == "question" && optCard.choices.length == 3 && optCard.choices[2].line == "/say S1 纯内存", "question options 应生成最多 4 个编号选项")
+check(optCard.title.indexOf("宫廷绿萝卜") >= 0 && optCard.body.indexOf("提出成员：宫廷绿萝卜") >= 0, "子 Agent 提问卡应明确标出提问成员")
+check(quickChoice(optRes.db, true, String(optCard.key), whole(optRes.db.seq), 1, "3").line == "/say S1 纯内存", "数字键 3 应选中第 3 个选项")
+
+// 11. 响应式 Markdown 表格（含行内样式、转义竖线、长表头，电脑宽屏/中屏/手机窄屏不溢出不切碎）+ 提问卡“确认”不误选第1项
+const wideTable = "| 模块名 | 职责说明 | 当前状态 |\n| --- | --- | --- |\n| `tty_host.py` | 负责 **零闪烁** 终端渲染与 `a\\|b` 竖线转义 | 已完成并测试通过 |\n| `render.jx` | 负责 café 与 — 标点在手机和电脑上的自适应换行 | 需要实测校验 |"
+const mdDesktop = renderMarkdownCols(wideTable, true, 120)
+check(mdDesktop.indexOf("─┼─") >= 0 && mdDesktop.indexOf("tty_host.py") >= 0 && mdDesktop.indexOf("a|b") >= 0, "电脑宽屏应渲染对齐表格并正确处理转义竖线")
+const mdMedium = renderMarkdownCols(wideTable, true, 72)
+check(mdMedium.indexOf("─┼─") >= 0 && mdMedium.indexOf("`tty_host") < 0 && mdMedium.indexOf("**零") < 0, "中等宽度桌面换行不得切碎行内代码与粗体标记")
+const mdMobile = renderMarkdownCols(wideTable, true, 42)
+check(mdMobile.indexOf("─┼─") < 0 && mdMobile.indexOf("┌ ") >= 0 && mdMobile.indexOf("职责说明：") >= 0, "手机窄屏（42列）应自动切换为垂直卡片避免表格断裂")
+// 提问卡上“好”/“确认”不得盲目映射到第 1 项（防止 [1] 不要 被误选）
+check(quickChoice(optRes.db, true, String(optCard.key), whole(optRes.db.seq), 1, "确认").action == "text", "提问卡上输入“确认”不得盲选第1项")
+const optSeen = JSON.parse("{}")
+optSeen[String(optCard.key)] = true
+check(directAnswer(optRes.db, true, optSeen, whole(optRes.db.seq), 1, "ok") == "/say S1 ok", "提问卡激活时输入 ok 应作为回答而非触发 /ok 报错")
+
+// 全部目标完成后底栏应显示空闲，且目标汇报含具体编号的下一步操作说明
+const r16 = temp + "/v2done"
+const _, _ = makeDir(r16)
+propose(r16, "dev")
+put(r16, ending(begin(r16, "S1", "step", "dev"), "done", "已实现功能"))
+const db16 = load(r16, temp, "完成区")
+const doneBar = bottomStatusLine(db16, 100, 1000000)
+check(doneBar.indexOf("空闲") >= 0 && doneBar.indexOf("已完成1项") >= 0 && doneBar.indexOf("G2") < 0, "全部完成后底栏应显示空闲，不再把已完成目标当成当前任务")
+const doneRep = goalReport(db16, db16.goalIds[0])
+check(doneRep.indexOf("接下来可以这样操作") >= 0 && doneRep.indexOf("res S1") >= 0 && doneRep.indexOf("<S编号>") < 0, "任务完成汇报应给出带具体编号的明确操作指引")
+
+// 12. 多张安全卡片逐张按数字键选择（不含权限/发布卡时聚焦第 1 张；含权限卡时仍禁用）
+const r17 = temp + "/v2multi"
+const _, _ = makeDir(r17)
+put(r17, { kind: "goal.propose", title: "提案甲", brief: "", refs: noRefs, autoStart: false,
+    steps: [{ role: "dev", text: "任务甲", needs: noNeeds }] })
+put(r17, { kind: "goal.propose", title: "提案乙", brief: "", refs: noRefs, autoStart: false,
+    steps: [{ role: "dev", text: "任务乙", needs: noNeeds }] })
+const db17 = load(r17, temp, "多卡区")
+const mCards = cards(db17)
+check(mCards.length == 2, "应有 2 张待确认安全卡片")
+const mc0 = JSON.parse(mCards[0])
+const mPick = quickChoice(db17, true, String(mc0.key), whole(db17.seq), 1, "1")
+check(mPick.action == "run" && mPick.line == "/go " + String(db17.goalIds[0]), "多张安全卡片时应聚焦第 1 张并允许按数字 1 直接执行")
+
+// 13. 总管思考阶段心跳提示（25秒、60秒阶梯，不重复刷屏）
+const r18 = temp + "/v2hb"
+const _, _ = makeDir(r18)
+put(r18, { kind: "message", role: "user", text: "思考测试" })
+const hbMsgIds: string[] = ["M1"]
+put(r18, { kind: "attempt.start", kindTag: "turn", stepId: "", msgIds: hbMsgIds, nonce: "hb1",
+    provider: "claude", model: "opus", role: "intake", dir: r18 + "/noatt", outFile: "", errFile: "", treeBefore: "" })
+const db18 = load(r18, temp, "心跳区")
+const hbAtt = db18.attempts[db18.attemptIds[0]]
+hbAtt.startedAt = "1000"
+const hbState = JSON.parse("{}")
+check(collectHeartbeats(db18, hbState, 20000, false) == "", "总管思考未满 25 秒不发心跳")
+const hb1 = collectHeartbeats(db18, hbState, 27000, false)
+check(hb1.indexOf("宫廷胡萝卜还在思考与查阅项目") >= 0 && hb1.indexOf("/stop 可中断") >= 0, "总管思考满 25 秒应发出温和心跳并提示 /stop")
+check(collectHeartbeats(db18, hbState, 50000, false) == "", "25 秒档已发出后 60 秒前不重复刷屏")
+const hb2 = collectHeartbeats(db18, hbState, 62000, false)
+check(hb2.indexOf("宫廷胡萝卜还在思考与查阅项目") >= 0, "总管思考满 60 秒应发出第二档心跳")
+
+// 14. 模型工具真可用探针（过滤 exit 127 损坏工具与运行库缺模块工具，放行 --version exit 0 工具）
+const binBad = temp + "/fake-broken-cli"
+const binModErr = temp + "/fake-moderr-cli"
+const binGood = temp + "/fake-good-cli"
+const _, _ = runProcess("/bin/sh", ["-c", "printf '#!/bin/sh\\nexit 127\\n' > \"$1\" && chmod +x \"$1\"", "mk", binBad])
+const _, _ = runProcess("/bin/sh", ["-c", "printf '#!/bin/sh\\necho \"Error: Cannot find module foo\" >&2; exit 1\\n' > \"$1\" && chmod +x \"$1\"", "mk", binModErr])
+const _, _ = runProcess("/bin/sh", ["-c", "printf '#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo 1.0.0; exit 0; fi\\nexit 1\\n' > \"$1\" && chmod +x \"$1\"", "mk", binGood])
+check(!probeRunnable(binBad), "probeRunnable 应拒绝 exit 127 不可运行工具")
+check(!probeRunnable(binModErr), "probeRunnable 应拒绝缺运行库模块的工具")
+check(probeRunnable(binGood), "probeRunnable 应放行 --version 正常返回的工具")
+
+// 15. 工作区项目与本机专业工具初始化调研 + 随操作渐进更新 + 缺工具询问安装或 jx 脚本自建兜底
+const r19 = temp + "/v2env"
+const _, _ = makeDir(r19)
+const _, _ = makeDir(r19 + "/v2")
+const _, _ = makeDir(r19 + "/.robomet")
+const _, _ = makeDir(r19 + "/.robomet/tools")
+const _, _ = runProcess("/bin/sh", ["-c", "printf '[package]\\nname=\"demo\"\\n' > \"$1/Cargo.toml\" && printf 'print(\"ok\")\\n' > \"$1/.robomet/tools/json_tool.jx\"", "mk", r19])
+const envDb19 = load(r19 + "/v2", r19, "工具区")
+const prof19 = surveyWorkspaceEnv(r19 + "/v2", r19, envDb19, true)
+check(JSON.stringify(prof19.stacks).indexOf("Rust") >= 0 && prof19.verifyCandidate == "cargo test", "初始化调研应自动识别 Rust 技术栈与 cargo test")
+check(JSON.stringify(prof19.jxTools).indexOf("json_tool.jx") >= 0, "应自动发现并记住 .robomet/tools/*.jx 自建脚本")
+const promptBlk = envPromptBlock(r19 + "/v2", r19, envDb19)
+check(promptBlk.indexOf("本机专业工具") >= 0 && promptBlk.indexOf("Rust") >= 0, "项目与本机专业工具画像应注入提示词")
+check(promptBlk.indexOf("询问用户") >= 0 && promptBlk.indexOf("jx") >= 0 && promptBlk.indexOf(".robomet/tools/") >= 0, "提示词应包含缺工具询问安装及 jx 脚本自建兜底策略")
+// 随用户操作渐进更新：用户配置 /verify、学习记录及婉拒安装后应实时体现在 /tools 与画像中
+executeInput(r19 + "/v2", r19, "工具区", "/verify cargo test --all")
+recordWorkspaceLearning(r19 + "/v2", r19, load(r19 + "/v2", r19, "工具区"), "note", "偏好用 rg 搜索")
+recordWorkspaceLearning(r19 + "/v2", r19, load(r19 + "/v2", r19, "工具区"), "decline", "rg")
+const toolsCmd = executeInput(r19 + "/v2", r19, "工具区", "tools")
+check(toolsCmd.detailKind == "tools" && toolsCmd.lines[0].indexOf("cargo test --all") >= 0 && toolsCmd.lines[0].indexOf("偏好用 rg 搜索") >= 0 && toolsCmd.lines[0].indexOf("json_tool.jx") >= 0, "/tools 应展示探测结果、自建 jx 脚本及随操作渐进更新的记录")
+const prof19After = surveyWorkspaceEnv(r19 + "/v2", r19, load(r19 + "/v2", r19, "工具区"), false)
+check(JSON.stringify(prof19After.missingTools).indexOf("rg(") < 0, "用户婉拒安装 rg 后不再重复建议安装 rg")
+// scripts/verify.sh 优先探测（用于自举或自定义校验脚本仓库）
+const r20 = temp + "/v2self"
+const _, _ = makeDir(r20)
+const _, _ = makeDir(r20 + "/scripts")
+const _, _ = makeDir(r20 + "/v2")
+const _, _ = runProcess("/bin/sh", ["-c", "printf '#!/bin/sh\\nexit 0\\n' > \"$1/scripts/verify.sh\"", "mk", r20])
+check(detectVerifyCandidate(r20) == "sh scripts/verify.sh", "detectVerifyCandidate 应识别 scripts/verify.sh")
+check(surveyWorkspaceEnv(r20 + "/v2", r20, load(r20 + "/v2", r20, "自举区"), true).verifyCandidate == "sh scripts/verify.sh", "surveyWorkspaceEnv 应识别 scripts/verify.sh")
+
+print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

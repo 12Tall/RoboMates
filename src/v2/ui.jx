@@ -1,0 +1,1206 @@
+// v2 交互终端：TTY 模式下由常驻单进程宿主（tty_host.py）独占键盘/屏幕/termios（零闪烁、不跳动、不断流）；非 TTY 管道模式保持纯文本流式交互。
+import { makeDir, readDir, readText } from "std.fs"
+import { writeStdout } from "std.io"
+import { getEnv, processId, runProcess } from "std.os"
+import { split } from "std.string"
+import { fromCode } from "std.ascii"
+import { unixMillis } from "std.time"
+import { member } from "../roles"
+import { autoSetupV2, detectVerifyCandidate, executeSeenStrict, normalizeBareCommand } from "./command"
+import { renderEnvDetail, renderEnvOneLiner, surveyWorkspaceEnv } from "./env"
+import { stepOnce } from "./engine"
+import { load } from "./log"
+import { effectiveBinding } from "./model"
+import { cards, formatDuration, goalDoneKey, plain } from "./notice"
+import { openDetailView } from "./pager"
+import { goalBlocker, hasValidReleaseGrant, isFresh, isOpenGoal, isOpenStep, needsReady, openAsks, parseMs, whole } from "./policy"
+import { clampDisp, renderCard, renderEventNoticeCols, renderGoalReportCols, renderHistoryCols, renderLog, renderMarkdownCols, renderPlanDetailScope, renderResult, renderStatus } from "./render"
+import { hostCols, recvInput, sendFrame, startHost, stopHost, waitInput } from "./tty"
+import { sampleAttempt } from "./worker"
+
+fn isTty(): bool {
+    const status, err = runProcess("/bin/sh", ["-c", "[ -t 0 ] && [ -t 1 ]"])
+    if err != null { return false }
+    return status == 0
+}
+
+fn emit(s: string) {
+    if s == "" { return }
+    const _, _ = writeStdout(s)
+}
+
+fn emitLine(s: string) {
+    emit(s + "\n")
+}
+
+fn trimWs(s: string): string {
+    let a = 0
+    while a < s.length && " \t\r\n".indexOf(s[a]) >= 0 { a += 1 }
+    let b = s.length
+    while b > a && " \t\r\n".indexOf(s[b - 1]) >= 0 { b -= 1 }
+    return s.slice(a, b)
+}
+
+fn divFloor32(a: i32, b: i32): i32 {
+    if a <= 0 || b <= 0 { return 0 }
+    return i32(f64(a - (a % b)) / f64(b))
+}
+
+fn divFloor64(a: i64, b: i64): i32 {
+    if a <= 0 || b <= 0 { return 0 }
+    return i32(f64(a - (a % b)) / f64(b))
+}
+
+fn formatClock(sec: i32): string {
+    if sec < 0 { return "00:00" }
+    const m = divFloor32(sec, 60)
+    const s = sec - m * 60
+    return (m < 10 ? "0" : "") + String(m) + ":" + (s < 10 ? "0" : "") + String(s)
+}
+
+fn formatBytes(n: i64): string {
+    if n <= 0 { return "" }
+    if n < 1024 { return String(n) + "B" }
+    const kb = divFloor64(n, 1024)
+    if kb < 1024 { return String(kb) + "KB" }
+    const mb = divFloor32(kb, 1024)
+    if mb < 1024 { return String(mb) + "MB" }
+    return String(divFloor32(mb, 1024)) + "GB"
+}
+
+fn safeSample(dir: string) {
+    const z: i64 = 0
+    try { return sampleAttempt(dir) }
+    catch (_) { return { outBytes: z, errBytes: z, idleSec: 0, lastLine: "" } }
+}
+
+// 底部状态栏文本：仅聚焦未结束的活跃目标（绝不把已结束/已取消目标当成当前任务），并与运行步骤所属目标精确对齐。
+export fn bottomStatusLine(db, cols: i32, nowMs: i64): string {
+    const intake = effectiveBinding(db, "intake")
+    let turnRunning = false
+    let runText = ""
+    let runningGoalId = ""
+    let runningSteps = 0
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.state != "running" { continue }
+        const st = parseMs(String(a.startedAt))
+        const sec = (st > 0 && nowMs > st) ? divFloor64(nowMs - st, 1000) : 0
+        if a.kind == "turn" {
+            turnRunning = true
+        } else {
+            runningSteps += 1
+            if runText == "" {
+                let extra = formatClock(sec)
+                if a.dir != "" {
+                    const sm = safeSample(String(a.dir))
+                    const sz = formatBytes(sm.outBytes + sm.errBytes)
+                    if sz != "" { extra += "·" + sz }
+                }
+                if a.stepId != "" && JSON.has(db.steps, a.stepId) {
+                    runningGoalId = String(db.steps[a.stepId].goalId)
+                }
+                let rwho = String(a.role)
+                try { rwho = String(member(String(a.role)).name) } catch (_) {}
+                runText = "▸" + rwho + "工作中 " + extra
+            }
+        }
+    }
+    if runningSteps > 1 { runText += " +" + String(runningSteps - 1) }
+
+    const chatPart = "会话 " + String(db.messages.length) + "条" + (turnRunning ? "(思考中)" : "")
+
+    const asks = openAsks(db)
+    const askGoal = JSON.parse("{}")
+    for i in 0..asks.length {
+        if JSON.has(db.steps, asks[i]) { askGoal[String(db.steps[asks[i]].goalId)] = true }
+    }
+
+    let pickIdx = -1
+    let doneGoals = 0
+    for i in 0..db.goalIds.length {
+        if db.goals[db.goalIds[i]].state == "done" { doneGoals += 1 }
+    }
+    // 优先级：1) 正在运行步骤所属目标 2) 有待确认项的开放目标 3) 最新 active 目标 4) 最新 proposed 目标
+    if runningGoalId != "" {
+        for i in 0..db.goalIds.length {
+            if db.goalIds[i] == runningGoalId && isOpenGoal(db.goals[db.goalIds[i]]) { pickIdx = i; break }
+        }
+    }
+    if pickIdx < 0 {
+        let k = db.goalIds.length - 1
+        while k >= 0 {
+            const g = db.goals[db.goalIds[k]]
+            if isOpenGoal(g) && JSON.has(askGoal, g.id) { pickIdx = k; break }
+            k -= 1
+        }
+    }
+    if pickIdx < 0 {
+        let k = db.goalIds.length - 1
+        while k >= 0 {
+            if db.goals[db.goalIds[k]].state == "active" { pickIdx = k; break }
+            k -= 1
+        }
+    }
+    if pickIdx < 0 {
+        let k = db.goalIds.length - 1
+        while k >= 0 {
+            if db.goals[db.goalIds[k]].state == "proposed" { pickIdx = k; break }
+            k -= 1
+        }
+    }
+
+    let planPart = doneGoals > 0 ? "空闲(已完成" + String(doneGoals) + "项) · 直接输入继续" : "空闲 · 直接告诉我你想做什么"
+    let hint = doneGoals > 0 ? "PgUp 翻记录 · / 看操作 · q 退出" : "输入 / 看操作 · PgUp 翻记录"
+    if pickIdx >= 0 {
+        const g = db.goals[db.goalIds[pickIdx]]
+        let done = 0
+        let total = 0
+        for j in 0..g.stepIds.length {
+            const s = db.steps[g.stepIds[j]]
+            if s.state == "cancelled" { continue }
+            total += 1
+            if s.state == "done" { done += 1 }
+        }
+        planPart = String(g.id) + " 进度 " + String(done) + "/" + String(total)
+        const blocker = goalBlocker(db, g.id)
+        if runText != "" && (runningGoalId == "" || runningGoalId == g.id) { planPart += " " + runText }
+        else if asks.length > 0 { planPart += " · " + String(asks.length) + "件等你确认" }
+        else if blocker != "" { planPart += " · 等" + blocker + "做完" }
+        else if g.state == "proposed" { planPart += " · 等你按1开始" }
+        if db.held != null { planPart += " · ‖已暂停" }
+        hint = "输入 plan 看进度 · PgUp 翻记录"
+    } else if db.held != null {
+        planPart += " · ‖已暂停"
+    }
+    const raw = chatPart + " │ " + planPart + " │ " + hint
+    return clampDisp(raw, cols > 24 ? cols - 2 : 22)
+}
+
+fn shortAgentName(db, cardId: string): string {
+    if !JSON.has(db.steps, cardId) { return "" }
+    const role = String(db.steps[cardId].role)
+    try { return String(member(role).name) } catch (_) { return role }
+}
+
+// 多张安全待确认卡时自动按队列聚焦第 1 张（仅当队列中不含权限/发布卡时激活，严守安全红线）。
+fn hasSensitiveCard(list: string[]): bool {
+    for i in 0..list.length {
+        const c = JSON.parse(list[i])
+        const k = String(c.kind)
+        if k == "permission" || k == "release" { return true }
+    }
+    return false
+}
+
+fn focusedCard(list: string[]) {
+    if list.length == 0 { return { idx: -1, key: "", total: 0 } }
+    if list.length == 1 {
+        const only = JSON.parse(list[0])
+        return { idx: 0, key: only.choices.length > 0 ? String(only.key) : "", total: 1 }
+    }
+    if hasSensitiveCard(list) { return { idx: -1, key: "", total: list.length } }
+    const first = JSON.parse(list[0])
+    if first.choices.length > 0 { return { idx: 0, key: String(first.key), total: list.length } }
+    return { idx: -1, key: "", total: list.length }
+}
+
+fn promptTag(db, armed: string, cardSeq: i32): string {
+    const list = cards(db)
+    let meta = ""
+    const fc = focusedCard(list)
+    if fc.idx >= 0 {
+        const c = JSON.parse(list[fc.idx])
+        const cid = String(c.id)
+        const who = shortAgentName(db, cid)
+        const whoTag = who == "" ? cid : who
+        const qPrefix = fc.total > 1 ? "1/" + String(fc.total) + " · " : ""
+        const canQuick = armed != "" && String(c.key) == armed && c.choices.length > 0 && !repliedSince(db, cardSeq)
+        if canQuick {
+            if String(c.kind) == "goal" {
+                meta = qPrefix + "按 1 开始做 · 有想法直接打字"
+            } else if c.choices.length <= 2 {
+                let hint = qPrefix + whoTag + " · 按 1 " + clampDisp(String(c.choices[0].label), 10)
+                if c.choices.length > 1 { hint += " / 2 " + clampDisp(String(c.choices[1].label), 10) }
+                meta = hint
+            } else {
+                meta = qPrefix + whoTag + " · 按 1~" + String(c.choices.length) + " 直接选"
+            }
+        } else if c.kind == "question" && !repliedSince(db, cardSeq) {
+            meta = qPrefix + "回复 " + whoTag + " · 直接打字回车"
+        } else if c.kind == "release" {
+            meta = "准备发布 · 输入 allow 确认"
+        } else if c.kind == "permission" {
+            meta = whoTag + "请求权限 · allow 同意 / deny 拒绝"
+        } else if c.kind == "stall" {
+            meta = "任务暂停 · 输入 plan 查看"
+        } else {
+            meta = "有 " + String(list.length) + " 件事等你确认 · 输入 pending"
+        }
+    } else if list.length > 1 {
+        meta = "有 " + String(list.length) + " 件事等你确认 · 输入 pending"
+    }
+    return meta == "" ? "" : " [" + clampDisp(meta, 48) + "]"
+}
+
+// 仅在聚焦的安全选择卡激活且总管未插话时，下发免回车数字快捷键映射；
+// 权限、发布卡（choices 为空）以及不可逆的 /cancel 选项绝不绑定免回车单键，防止用户输入“2 和 3 合并”时误取消目标！
+fn quickKeysOf(db, armed: string, cardSeq: i32) {
+    const qk = JSON.parse("{}")
+    if armed == "" { return qk }
+    const list = cards(db)
+    const fc = focusedCard(list)
+    if fc.idx < 0 || fc.key != armed || repliedSince(db, cardSeq) { return qk }
+    const c = JSON.parse(list[fc.idx])
+    if c.choices.length == 0 { return qk }
+    const limit = c.choices.length > 4 ? 4 : c.choices.length
+    for i in 0..limit {
+        const cmdLine = String(c.choices[i].line)
+        if cmdLine.indexOf("/cancel") == 0 { continue }
+        qk[String(i + 1)] = clampDisp(plain(String(c.choices[i].label)), 60)
+    }
+    return qk
+}
+
+fn hostPromptPlain(db, armed: string, cardSeq: i32): string {
+    return "🥕" + promptTag(db, armed, cardSeq) + " › "
+}
+
+fn hostPromptAnsi(db, armed: string, cardSeq: i32): string {
+    return fromCode(27) + "[32;1m" + hostPromptPlain(db, armed, cardSeq) + fromCode(27) + "[0m"
+}
+
+export fn collectHeartbeats(db, hbState, nowMs: i64, colored: bool): string {
+    let out = ""
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.state != "running" { continue }
+        const st = parseMs(String(a.startedAt))
+        if st <= 0 || nowMs <= st { continue }
+        const sec = divFloor64(nowMs - st, 1000)
+        const prev = JSON.has(hbState, a.id) ? whole(hbState[a.id]) : 0
+        if a.kind == "turn" {
+            // 总管超过 25 秒自动温和提示，防止用户以为卡死，并告知 /stop 可中断。
+            let nextMark = 25
+            if prev >= 120 { nextMark = prev + 60 }
+            else if prev >= 60 { nextMark = 120 }
+            else if prev >= 25 { nextMark = 60 }
+            if sec < nextMark { continue }
+            hbState[a.id] = nextMark
+            const sm = safeSample(String(a.dir))
+            const sz = formatBytes(sm.outBytes + sm.errBytes)
+            let info = "宫廷胡萝卜还在思考与查阅项目（已用 " + formatDuration(nowMs - st)
+            if sz != "" { info += " · 输出 " + sz }
+            info += " · 输入 /stop 可中断）"
+            if colored { out += fromCode(27) + "[90m… " + info + fromCode(27) + "[0m\n" }
+            else { out += "… " + info + "\n" }
+            continue
+        }
+        let nextMark = 60
+        if prev >= 300 { nextMark = prev + 300 }
+        else if prev >= 180 { nextMark = 300 }
+        else if prev >= 60 { nextMark = 180 }
+        if sec < nextMark { continue }
+        hbState[a.id] = nextMark
+        const sm = safeSample(String(a.dir))
+        const sz = formatBytes(sm.outBytes + sm.errBytes)
+        let who = String(a.role)
+        try { who = String(member(String(a.role)).name) } catch (_) {}
+        let info = String(a.stepId) + " " + who + " 已工作 " + formatDuration(nowMs - st)
+        if sz != "" { info += " · 输出 " + sz }
+        if sm.lastLine != "" { info += " · 最近：" + plain(sm.lastLine) }
+        else { info += " · 仍在处理中（log " + String(a.stepId) + " 看日志 / stop " + String(a.stepId) + " 停止）" }
+        if colored { out += fromCode(27) + "[90m… " + info + fromCode(27) + "[0m\n" }
+        else { out += "… " + info + "\n" }
+    }
+    return out
+}
+
+fn collectNewEvents(v2root: string, db, fromSeq: i32, colored: bool, maxCols: i32) {
+    let seq = fromSeq
+    let text = ""
+    while seq < db.seq {
+        const raw, err = readText(v2root + "/events/" + String(seq) + ".json", 1048576)
+        if err != null { return { nextSeq: seq, text } }
+        const out = renderEventNoticeCols(db, JSON.parse(raw), colored, maxCols)
+        if out != "" { text += out }
+        seq += 1
+    }
+    return { nextSeq: seq, text }
+}
+
+// 增量打印 seq >= fromSeq 的新事件，绝不截断、不清屏。读取失败时停在该序号，下一轮重试。
+export fn flushNewEvents(v2root: string, db, fromSeq: i32, colored: bool): i32 {
+    const res = collectNewEvents(v2root, db, fromSeq, colored, 100)
+    if res.text != "" { emit(res.text) }
+    return res.nextSeq
+}
+
+fn collectPending(db, list: string[], shown, tty: bool, armed: string, maxCols: i32) {
+    let text = ""
+    for i in 0..db.goalIds.length {
+        const gid = String(db.goalIds[i])
+        const key = goalDoneKey(db, gid)
+        if key == "" || JSON.has(shown, key) { continue }
+        shown[key] = true
+        text += "\n" + renderGoalReportCols(db, gid, tty, maxCols)
+    }
+    let printed = false
+    const fc = focusedCard(list)
+    const nextArmed = tty ? fc.key : ""
+    const focusChanged = tty && nextArmed != "" && nextArmed != armed
+    for i in 0..list.length {
+        const c = JSON.parse(list[i])
+        const key = String(c.key)
+        const isFocus = (i == fc.idx && nextArmed != "")
+        // 卡片未展示过，或前一张处理完毕后本张新晋为队列焦点时，以编号态重新展示。
+        if JSON.has(shown, key) && !(isFocus && focusChanged) { continue }
+        shown[key] = true
+        printed = true
+        const numbered = tty && isFocus && c.choices.length > 0
+        if isFocus && fc.total > 1 {
+            text += "\n" + fromCode(27) + "[90m（待确认 1/" + String(fc.total) + "，处理完自动切下一项）" + fromCode(27) + "[0m"
+        }
+        text += "\n" + renderCard(list[i], tty, numbered)
+    }
+    return { text, printed, armed: nextArmed }
+}
+
+fn stampsOf(list: string[]) {
+    const seen = JSON.parse("{}")
+    for i in 0..list.length {
+        const c = JSON.parse(list[i])
+        if String(c.stamp) != "" { seen[String(c.id)] = String(c.stamp) }
+    }
+    return seen
+}
+
+fn repliedSince(db, seq: i32): bool {
+    for i in 0..db.messages.length {
+        const m = JSON.parse(db.messages[i])
+        if m.role != "assistant" { continue }
+        const id = String(m.id)
+        if whole(id.slice(1, id.length)) >= seq { return true }
+    }
+    return false
+}
+
+// 判断输入的 1/2/3/4/y 是否为卡片快捷键（y/好/确认仅用于 goal/accept，绝不误选提问卡第 1 项如“不要/删除”）。
+export fn quickChoice(db, tty: bool, armed: string, cardSeq: i32, idlePolls: i32, rawLine: string) {
+    const token = trimWs(rawLine)
+    const isYes = token == "y" || token == "Y" || token == "yes" || token == "YES" || token == "好" || token == "确认"
+    const digit = isYes ? "1" : token
+    if !tty || armed == "" || (digit != "1" && digit != "2" && digit != "3" && digit != "4") { return { action: "text", line: rawLine } }
+    if repliedSince(db, cardSeq) { return { action: "text", line: rawLine } }
+    const list = cards(db)
+    if list.length == 0 {
+        // 卡片刚刚关闭时，连击数字键（如连按两次 2）按提示拦截，避免把孤立数字发给总管。
+        return isYes ? { action: "text", line: rawLine } : { action: "hint", line: "" }
+    }
+    const fc = focusedCard(list)
+    if fc.idx < 0 || idlePolls < 1 { return { action: "hint", line: "" } }
+    const c = JSON.parse(list[fc.idx])
+    if String(c.key) != armed { return { action: "hint", line: "" } }
+    if isYes && String(c.kind) != "goal" && String(c.kind) != "accept" { return { action: "text", line: rawLine } }
+    const pick = digit == "1" ? 0 : (digit == "2" ? 1 : (digit == "3" ? 2 : 3))
+    if pick >= c.choices.length { return { action: "hint", line: "" } }
+    return { action: "run", line: String(c.choices[pick].line) }
+}
+
+// 唯一 question 卡片激活时，非命令自然语言直接作为回答发给该步骤（/chat 可随时改与总管对话）。
+export fn directAnswer(db, tty: bool, seenOrShown, cardSeq: i32, idlePolls: i32, rawLine: string): string {
+    if !tty || idlePolls < 1 { return "" }
+    const trimmed = trimWs(rawLine)
+    if trimmed == "" || trimmed[0] == "/" || trimmed[0] == "!" || trimmed[0] == "#" || trimmed == "?" { return "" }
+    const isPlainOk = trimmed == "ok" || trimmed == "OK"
+    if !isPlainOk && normalizeBareCommand(trimmed) != trimmed { return "" }
+    const list = cards(db)
+    if list.length != 1 || repliedSince(db, cardSeq) { return "" }
+    const c = JSON.parse(list[0])
+    if String(c.kind) != "question" { return "" }
+    const key = String(c.key)
+    const id = String(c.id)
+    const stamp = String(c.stamp)
+    const visible = JSON.has(seenOrShown, key) || (stamp != "" && JSON.has(seenOrShown, id) && String(seenOrShown[id]) == stamp)
+    if !visible { return "" }
+    return "/say " + id + " " + trimmed
+}
+
+// 保留导出供测试验证。
+export fn hasPreTyped(): bool {
+    const pyCheck =
+        "import sys, select, termios\n" +
+        "fd = 0\n" +
+        "old = termios.tcgetattr(fd)\n" +
+        "new = termios.tcgetattr(fd)\n" +
+        "new[3] &= ~(termios.ICANON | termios.ECHO)\n" +
+        "termios.tcsetattr(fd, termios.TCSANOW, new)\n" +
+        "try:\n" +
+        "    r, _, _ = select.select([fd], [], [], 0.04)\n" +
+        "    sys.exit(0 if r else 1)\n" +
+        "finally:\n" +
+        "    termios.tcsetattr(fd, termios.TCSANOW, old)\n"
+    const script =
+        "if command -v python3 >/dev/null 2>&1; then " +
+        "  python3 -c \"$1\" 2>/dev/null; rc=$?; " +
+        "  if [ $rc -eq 0 ] || [ $rc -eq 1 ]; then exit $rc; fi; " +
+        "  exit 0; " +
+        "else exit 0; fi"
+    const code, err = runProcess("/usr/bin/bash", ["-c", script, "pretype", pyCheck])
+    if err != null { return true }
+    return code == 0
+}
+
+fn buildCommandMeta() {
+    return JSON.parse("[" +
+        "{\"cmd\":\"/plan\",\"desc\":\"查看当前任务进度\"}," +
+        "{\"cmd\":\"/history\",\"desc\":\"翻看完整聊天记录\"}," +
+        "{\"cmd\":\"/res\",\"desc\":\"查看详细产出内容\"}," +
+        "{\"cmd\":\"/log\",\"desc\":\"查看运行日志与报错\"}," +
+        "{\"cmd\":\"/pending\",\"desc\":\"查看等你确认的事项\"}," +
+        "{\"cmd\":\"/say\",\"desc\":\"回复成员的提问\"}," +
+        "{\"cmd\":\"/go\",\"desc\":\"开始执行待确认任务\"}," +
+        "{\"cmd\":\"/ok\",\"desc\":\"确认这一步没问题\"}," +
+        "{\"cmd\":\"/no\",\"desc\":\"按意见让它回去修改\"}," +
+        "{\"cmd\":\"/allow\",\"desc\":\"同意权限或发布请求\"}," +
+        "{\"cmd\":\"/deny\",\"desc\":\"拒绝权限请求\"}," +
+        "{\"cmd\":\"/retry\",\"desc\":\"让这一步重新试一次\"}," +
+        "{\"cmd\":\"/stop\",\"desc\":\"停掉正在跑的任务或思考\"}," +
+        "{\"cmd\":\"/hold\",\"desc\":\"先暂停一下\"}," +
+        "{\"cmd\":\"/resume\",\"desc\":\"继续刚才暂停的任务\"}," +
+        "{\"cmd\":\"/cancel\",\"desc\":\"取消这个任务\"}," +
+        "{\"cmd\":\"/task\",\"desc\":\"直接下达一项任务\"}," +
+        "{\"cmd\":\"/verify\",\"desc\":\"设置自动测试命令\"}," +
+        "{\"cmd\":\"/must\",\"desc\":\"记一条始终遵守的规矩\"}," +
+        "{\"cmd\":\"/constraints\",\"desc\":\"查看记下的规矩\"}," +
+        "{\"cmd\":\"/patterns\",\"desc\":\"查看反复出错的问题\"}," +
+        "{\"cmd\":\"/tools\",\"desc\":\"查看或重扫项目与本机工具\"}," +
+        "{\"cmd\":\"/setup\",\"desc\":\"自动配置可用的 AI 模型\"}," +
+        "{\"cmd\":\"/bind\",\"desc\":\"给单个成员换模型\"}," +
+        "{\"cmd\":\"/swap\",\"desc\":\"互换成员使用的模型\"}," +
+        "{\"cmd\":\"/use\",\"desc\":\"全部成员改用同一模型\"}," +
+        "{\"cmd\":\"/chat\",\"desc\":\"换话题直接找胡萝卜聊\"}," +
+        "{\"cmd\":\"/override\",\"desc\":\"跳过检查直接放行\"}," +
+        "{\"cmd\":\"/status\",\"desc\":\"查看当前任务进度\"}," +
+        "{\"cmd\":\"/help\",\"desc\":\"查看全部操作说明\"}," +
+        "{\"cmd\":\"/exit\",\"desc\":\"退出\"}," +
+        "{\"cmd\":\"!perm\",\"desc\":\"切换权限模式（默认自动）\"}," +
+        "{\"cmd\":\"!verify\",\"desc\":\"设置自动测试命令\"}," +
+        "{\"cmd\":\"!fallback\",\"desc\":\"设置失败时的备用模型\"}," +
+        "{\"cmd\":\"!parallel\",\"desc\":\"设置同时进行的任务数\"}," +
+        "{\"cmd\":\"!timeout\",\"desc\":\"设置超时秒数（0=不限）\"}," +
+        "{\"cmd\":\"!rotate\",\"desc\":\"每隔几步自动轮换模型\"}," +
+        "{\"cmd\":\"!autoStart\",\"desc\":\"明确需求后是否自动开工\"}" +
+    "]")
+}
+
+fn isSafeFileName(nm: string): bool {
+    if nm == "" || nm[0] == "." || nm == "target" || nm == "dist" { return false }
+    if plain(nm) != nm { return false }
+    if nm.indexOf("\n") >= 0 || nm.indexOf("\r") >= 0 || nm.indexOf("\t") >= 0 { return false }
+    return true
+}
+
+fn stepCmds(db, s): string[] {
+    const cmds: string[] = []
+    if s.state == "cancelled" { return cmds }
+    if s.state == "running" {
+        cmds.push("/stop"); cmds.push("stop")
+        cmds.push("/log"); cmds.push("log")
+        cmds.push("/res"); cmds.push("res"); cmds.push("/detail"); cmds.push("detail")
+        cmds.push("/hold"); cmds.push("hold")
+        return cmds
+    }
+    if s.state == "needs_user" {
+        cmds.push("/res"); cmds.push("res"); cmds.push("/detail"); cmds.push("detail")
+        cmds.push("/log"); cmds.push("log")
+        cmds.push("/no"); cmds.push("no"); cmds.push("/override")
+        if s.ask != null {
+            const ak = String(s.ask.kind)
+            if ak == "question" { cmds.push("/say"); cmds.push("say") }
+            else if ak == "accept" { cmds.push("/ok"); cmds.push("ok") }
+            else if ak == "permission" { cmds.push("/allow"); cmds.push("allow"); cmds.push("/deny"); cmds.push("deny") }
+            else if (ak == "failure" || ak == "review_fail") && s.role != "release" { cmds.push("/retry"); cmds.push("retry") }
+        }
+        return cmds
+    }
+    if s.state == "queued" {
+        if s.held != null { cmds.push("/resume"); cmds.push("resume") }
+        else { cmds.push("/hold"); cmds.push("hold") }
+        if s.role == "release" && db.goals[s.goalId].state == "active" && !hasValidReleaseGrant(db, s) && needsReady(db, s.id) {
+            cmds.push("/allow"); cmds.push("allow"); cmds.push("/ok"); cmds.push("ok")
+        }
+        return cmds
+    }
+    if s.state == "done" {
+        cmds.push("/res"); cmds.push("res"); cmds.push("/detail"); cmds.push("detail")
+        cmds.push("/log"); cmds.push("log")
+        cmds.push("/no"); cmds.push("no")
+        if !isFresh(db, s.id) { cmds.push("/override") }
+        if s.role == "test" { cmds.push("/verify") }
+    }
+    return cmds
+}
+
+fn stateCn(st: string): string {
+    if st == "needs_user" { return "等你处理" }
+    if st == "running" { return "进行中" }
+    if st == "queued" { return "排队中" }
+    if st == "done" { return "已完成" }
+    if st == "active" { return "进行中" }
+    if st == "proposed" { return "待开始" }
+    return st
+}
+
+// 仅把未结束任务设为 live=true 参与空前缀自动提示与灰字预选；已取消完全排除，已完成绝不自动预选。
+fn buildArgMeta(db, cwd: string) {
+    let out = "["
+    let count = 0
+    // 1. 步骤按优先级（待处理 → 运行中 → 排队 → 仅显式输入的已完成），同级新的在前
+    const tiers: string[] = ["needs_user", "running", "queued", "done"]
+    for t in 0..tiers.length {
+        const want = tiers[t]
+        let i = db.stepIds.length - 1
+        while i >= 0 {
+            const s = db.steps[db.stepIds[i]]
+            i -= 1
+            if s.state != want { continue }
+            const open = isOpenStep(db, s)
+            if want != "done" && !open { continue }
+            const cmds = stepCmds(db, s)
+            if cmds.length == 0 { continue }
+            const who = shortAgentName(db, String(s.id))
+            if count > 0 { out += "," }
+            out += JSON.stringify({
+                cmd: String(s.id),
+                desc: (who == "" ? String(s.role) : who) + " · " + stateCn(String(s.state)),
+                kind: "step",
+                cmds,
+                live: open
+            })
+            count += 1
+        }
+    }
+    // 2. 目标仅包含未结束（active / proposed），新的在前，绝不预选已完成或已取消目标
+    const gTiers: string[] = ["proposed", "active"]
+    for t in 0..gTiers.length {
+        const want = gTiers[t]
+        let i = db.goalIds.length - 1
+        while i >= 0 {
+            const g = db.goals[db.goalIds[i]]
+            i -= 1
+            if g.state != want { continue }
+            const cmds: string[] = ["/cancel", "cancel"]
+            if want == "proposed" || goalBlocker(db, g.id) != "" {
+                cmds.push("/go"); cmds.push("go")
+            }
+            if count > 0 { out += "," }
+            out += JSON.stringify({
+                cmd: String(g.id),
+                desc: stateCn(String(g.state)) + " · " + clampDisp(plain(String(g.title)), 20),
+                kind: "goal",
+                cmds,
+                live: true
+            })
+            count += 1
+        }
+    }
+    const entries, derr = readDir(cwd, 32768)
+    if derr == null {
+        const names = split(entries, fromCode(0))
+        let added = 0
+        for i in 0..names.length {
+            const nm = names[i]
+            if !isSafeFileName(nm) { continue }
+            if count > 0 { out += "," }
+            out += JSON.stringify({ cmd: "@" + nm, desc: "文件", kind: "file", cmds: [], live: true })
+            count += 1
+            added += 1
+            if added >= 30 { break }
+        }
+    }
+    return JSON.parse(out + "]")
+}
+
+fn buildCompletionList(db, cwd: string): string[] {
+    const words: string[] = [
+        "/plan", "/history", "/hist", "/status", "/pending", "/patterns", "/res", "/detail", "/log", "/stop", "/say", "/chat", "/go", "/ok", "/no", "/override",
+        "/allow", "/deny", "/retry", "/cancel", "/hold", "/resume",
+        "/must", "/constraints", "/retire", "/verify", "/setup",
+        "/use", "/bind", "/swap", "/task", "/migrate", "/help", "/exit",
+        "plan", "history", "status", "pending", "patterns", "res", "log", "go", "ok", "no", "allow", "deny", "retry", "stop", "hold", "resume", "cancel", "setup", "swap",
+        "!perm", "!timeout", "!context", "!parallel", "!verify", "!release",
+        "!rotate", "!autoStart", "!env", "!fallback"
+    ]
+    // 仅收录未结束的步骤/目标编号；#S 仅收录正在提问的步骤。
+    let si = db.stepIds.length - 1
+    while si >= 0 {
+        const s = db.steps[db.stepIds[si]]
+        si -= 1
+        if !isOpenStep(db, s) { continue }
+        words.push(String(s.id))
+        if s.state == "needs_user" && s.ask != null && s.ask.kind == "question" {
+            words.push("#" + String(s.id))
+        }
+    }
+    let gi = db.goalIds.length - 1
+    while gi >= 0 {
+        const g = db.goals[db.goalIds[gi]]
+        gi -= 1
+        if isOpenGoal(g) { words.push(String(g.id)) }
+    }
+    const entries, derr = readDir(cwd, 32768)
+    if derr == null {
+        const names = split(entries, fromCode(0))
+        let added = 0
+        for i in 0..names.length {
+            const nm = names[i]
+            if !isSafeFileName(nm) { continue }
+            words.push("@" + nm)
+            added += 1
+            if added >= 30 { break }
+        }
+    }
+    return words
+}
+
+fn pollPipeLine(tmpDir: string, partial: string) {
+    const outFile = tmpDir + "/pipe-" + String(processId()) + ".txt"
+    const script =
+        "export LANG=C.UTF-8; out=$1; rm -f \"$out\"; " +
+        "if IFS= read -r -t 0.2 line; then printf 'LINE:%s' \"$line\" >\"$out\"; " +
+        "else rc=$?; if [ $rc -gt 128 ]; then printf 'PART:%s' \"$line\" >\"$out\"; " +
+        "else printf 'EOF:%s' \"$line\" >\"$out\"; fi; fi"
+    const _, err = runProcess("/usr/bin/bash", ["-c", script, "rbm-pipe", outFile])
+    if err != null { return { kind: "eof", line: "", partial: "" } }
+    const raw, rerr = readText(outFile, 131072)
+    if rerr != null { return { kind: "eof", line: "", partial: "" } }
+    const sep = raw.indexOf(":")
+    if sep < 0 { return { kind: "eof", line: "", partial: "" } }
+    const tag = raw.slice(0, sep)
+    const body = raw.slice(sep + 1, raw.length)
+    if tag == "LINE" { return { kind: "line", line: partial + body, partial: "" } }
+    if tag == "PART" { return { kind: "timeout", line: "", partial: partial + body } }
+    if partial != "" || body != "" { return { kind: "line", line: partial + body, partial: "" } }
+    return { kind: "eof", line: "", partial: "" }
+}
+
+// 降级 TTY 输入（仅在宿主机缺少 python3 时使用）：简单稳健的 read -e，不画闪烁底栏。
+fn fallbackReadLine(tmpDir: string, prompt: string) {
+    const outFile = tmpDir + "/fb-" + String(processId()) + ".txt"
+    const histFile = tmpDir + "/history.txt"
+    const script =
+        "export LANG=C.UTF-8 LC_ALL=C.UTF-8; out=$1; p=$2; hf=$3; rm -f \"$out\"; " +
+        "[ -f \"$hf\" ] && history -r \"$hf\" 2>/dev/null; " +
+        "if IFS= read -r -e -p \"$p\" line; then " +
+        "  [ -n \"$line\" ] && { history -s -- \"$line\"; history -w \"$hf\" 2>/dev/null; }; " +
+        "  printf 'LINE:%s' \"$line\" >\"$out\"; " +
+        "else printf 'EOF:' >\"$out\"; fi"
+    const _, err = runProcess("/usr/bin/bash", ["-c", script, "rbm-fb", outFile, prompt, histFile])
+    if err != null { return { kind: "eof", line: "" } }
+    const raw, rerr = readText(outFile, 131072)
+    if rerr != null { return { kind: "eof", line: "" } }
+    const sep = raw.indexOf(":")
+    if sep < 0 { return { kind: "eof", line: "" } }
+    return { kind: raw.slice(0, sep) == "LINE" ? "line" : "eof", line: raw.slice(sep + 1, raw.length) }
+}
+
+// 启动随当前 TTY 会话同生共死的独立后台引擎：即使用户正在打字，后台仍持续调度与推进。
+fn startBgEngine(v2root: string, cwd: string, title: string): string {
+    const jxEnv, jerr = getEnv("RBM_JX")
+    const mainEnv, merr = getEnv("RBM_MAIN")
+    let jxPath = ""
+    if jerr == null { jxPath = jxEnv }
+    let mainPath = ""
+    if merr == null { mainPath = mainEnv }
+    const pidFile = v2root + "/tmp/bg-engine-" + String(processId()) + ".pid"
+    const script =
+        "parent=$1; jx=$2; main=$3; v2root=$4; cwd=$5; title=$6; pidf=$7\n" +
+        "if [ -z \"$jx\" ] || [ -z \"$main\" ]; then\n" +
+        "  mapfile -d '' -t args < \"/proc/$parent/cmdline\" 2>/dev/null || true\n" +
+        "  if [ \"${#args[@]}\" -ge 3 ] && [ \"${args[1]}\" = \"run\" ]; then\n" +
+        "    [ -z \"$jx\" ] && jx=$(readlink -f \"/proc/$parent/exe\" 2>/dev/null || command -v \"${args[0]}\" 2>/dev/null || echo \"${args[0]}\")\n" +
+        "    [ -z \"$main\" ] && main=\"${args[2]}\"\n" +
+        "  fi\n" +
+        "fi\n" +
+        "[ -x \"$jx\" ] && [ -f \"$main\" ] || exit 0\n" +
+        "(\n" +
+        "  while IFS= read -r -d '' entry; do\n" +
+        "    case \"$entry\" in\n" +
+        "      *=*) export \"$entry\" 2>/dev/null || true ;;\n" +
+        "    esac\n" +
+        "  done < \"/proc/$parent/environ\" 2>/dev/null || true\n" +
+        "  exec \"$jx\" run \"$main\" -- v2-engine-dir \"$v2root\" \"$cwd\" \"$title\"\n" +
+        ") </dev/null >>\"$v2root/tmp/engine.log\" 2>&1 &\n" +
+        "child=$!\n" +
+        "printf '%s\\n' \"$child\" > \"$pidf\"\n" +
+        "( while kill -0 \"$parent\" 2>/dev/null && kill -0 \"$child\" 2>/dev/null; do /bin/sleep 0.5; done\n" +
+        "  kill -TERM \"$child\" 2>/dev/null || true\n" +
+        "  rm -f \"$pidf\" ) </dev/null >/dev/null 2>&1 &\n"
+    const _, _ = runProcess("/usr/bin/bash", ["-c", script, "bg-engine", String(processId()), jxPath, mainPath, v2root, cwd, title, pidFile])
+    return pidFile
+}
+
+fn stopBgEngine(pidFile: string) {
+    if pidFile == "" { return }
+    const script = "if [ -f \"$1\" ]; then pid=$(cat \"$1\" 2>/dev/null || true); [ -n \"$pid\" ] && kill -TERM \"$pid\" 2>/dev/null || true; rm -f \"$1\"; fi"
+    const _, _ = runProcess("/usr/bin/bash", ["-c", script, "stop-bg", pidFile])
+}
+
+fn hasRunningAttempts(db): bool {
+    for i in 0..db.attemptIds.length {
+        if db.attempts[db.attemptIds[i]].state == "running" { return true }
+    }
+    return false
+}
+
+fn runHostLoop(v2root: string, cwd: string, title: string, initBanner: string, host): i32 {
+    const bgPidFile = startBgEngine(v2root, cwd, title)
+    defer stopBgEngine(bgPidFile)
+
+    let db = load(v2root, cwd, title)
+    let lastSeq = db.seq
+    const shown = JSON.parse("{}")
+    for i in 0..db.goalIds.length {
+        const key = goalDoneKey(db, String(db.goalIds[i]))
+        if key != "" { shown[key] = true }
+    }
+    const hbState = JSON.parse("{}")
+    const views = JSON.parse("{}")
+    let viewId = 1
+    let seen = JSON.parse("{}")
+    let armed = ""
+    let cardSeq = 0
+    let lastBar = ""
+    let lastPrompt = ""
+    let lastCompJson = ""
+    let lastArgJson = ""
+    let lastQuickJson = ""
+    let sentCmdMeta = false
+    let lastErrNotice = ""
+    let pendingAppend = initBanner
+    let quit = false
+    let hostCrashed = false
+    let activeDetailKind = ""
+    let activeDetailTarget = ""
+    let activeDetailTitle = ""
+    let activeDetailLastBody = ""
+    let activeDetailLastFollow = false
+    const cmdMeta = buildCommandMeta()
+
+    while !quit {
+        try {
+            const _ = stepOnce(v2root, cwd, title)
+            lastErrNotice = ""
+        } catch (err) {
+            const msg = "提示：" + String(err)
+            if msg != lastErrNotice {
+                lastErrNotice = msg
+                pendingAppend += msg + "\n"
+            }
+        }
+        const curCols = hostCols(host)
+        db = load(v2root, cwd, title)
+        if lastSeq < db.seq {
+            const evRes = collectNewEvents(v2root, db, lastSeq, true, curCols)
+            lastSeq = evRes.nextSeq
+            if evRes.text != "" { pendingAppend += evRes.text }
+        }
+        const hb = collectHeartbeats(db, hbState, unixMillis(), true)
+        if hb != "" { pendingAppend += hb }
+
+        // 日志详情页实时跟随：若用户正在看某个运行中步骤的日志，自动增量推送最新内容。
+        if activeDetailKind == "log" && activeDetailTarget != "" {
+            const stillRun = JSON.has(db.steps, activeDetailTarget) && db.steps[activeDetailTarget].state == "running"
+            if stillRun || activeDetailLastFollow {
+                const liveBody = renderLog(db, activeDetailTarget)
+                if liveBody != activeDetailLastBody || stillRun != activeDetailLastFollow {
+                    activeDetailLastBody = liveBody
+                    activeDetailLastFollow = stillRun
+                    const _ = sendFrame(host, {
+                        detail: {
+                            key: "log:" + activeDetailTarget,
+                            title: activeDetailTitle,
+                            content: liveBody,
+                            update: true,
+                            follow: stillRun
+                        }
+                    })
+                }
+            }
+        }
+
+        let viewBumped = false
+        if lastSeq == db.seq {
+            const list = cards(db)
+            const pend = collectPending(db, list, shown, true, armed, curCols)
+            if pend.text != "" { pendingAppend += pend.text }
+            const nextSeen = stampsOf(list)
+            // 当卡片数量变化或焦点切换到下一张安全卡片时自动激活 armed 与 cardSeq，确保数字快捷键始终可用。
+            if pend.printed || pend.armed != armed || JSON.stringify(nextSeen) != JSON.stringify(seen) {
+                const becameFocus = pend.armed != "" && pend.armed != armed
+                armed = pend.armed
+                seen = nextSeen
+                if pend.printed || becameFocus { cardSeq = whole(db.seq) }
+                viewId += 1
+                viewBumped = true
+            }
+        }
+        const vKey = String(viewId)
+        if viewBumped || !JSON.has(views, vKey) {
+            views[vKey] = { seen, armed, cardSeq }
+        }
+
+        const bar = bottomStatusLine(db, 240, unixMillis())
+        const pPlain = hostPromptPlain(db, armed, cardSeq)
+        const pAnsi = hostPromptAnsi(db, armed, cardSeq)
+        const compList = buildCompletionList(db, cwd)
+        const compJson = JSON.stringify(compList)
+        const argItems = buildArgMeta(db, cwd)
+        const argJson = JSON.stringify(argItems)
+        const qk = quickKeysOf(db, armed, cardSeq)
+        const qkJson = JSON.stringify(qk)
+
+        if pendingAppend != "" || bar != lastBar || pPlain != lastPrompt || compJson != lastCompJson || argJson != lastArgJson || qkJson != lastQuickJson || !sentCmdMeta || viewBumped {
+            const frame = JSON.parse("{}")
+            frame.view = viewId
+            if pendingAppend != "" { frame.append = pendingAppend }
+            if bar != lastBar { frame.status = bar }
+            if pPlain != lastPrompt { frame.promptPlain = pPlain; frame.promptAnsi = pAnsi }
+            if compJson != lastCompJson { frame.completions = compList }
+            if argJson != lastArgJson { frame.argItems = argItems }
+            if qkJson != lastQuickJson || viewBumped || pendingAppend != "" { frame.quickKeys = qk }
+            if !sentCmdMeta { frame.commands = cmdMeta }
+            if sendFrame(host, frame) {
+                pendingAppend = ""
+                lastBar = bar
+                lastPrompt = pPlain
+                lastCompJson = compJson
+                lastArgJson = argJson
+                lastQuickJson = qkJson
+                sentCmdMeta = true
+            }
+        }
+
+        const nextEv = v2root + "/events/" + String(db.seq) + ".json"
+        const waitMs = (activeDetailKind == "log" && activeDetailLastFollow) ? 400 : (hasRunningAttempts(db) ? 900 : 1200)
+        const wcode = waitInput(host, nextEv, waitMs)
+        if wcode == 3 { hostCrashed = true; break }
+
+        while !quit {
+            const inp = recvInput(host)
+            if !inp.found { break }
+            if inp.kind == "eof" { quit = true; break }
+            if inp.kind == "error" {
+                pendingAppend += "错误：" + inp.line + "\n"
+                continue
+            }
+            if inp.kind == "detail_close" {
+                activeDetailKind = ""
+                activeDetailTarget = ""
+                activeDetailTitle = ""
+                activeDetailLastBody = ""
+                activeDetailLastFollow = false
+                continue
+            }
+            if inp.kind == "detail_resize" {
+                if activeDetailKind != "" {
+                    const freshDb = load(v2root, cwd, title)
+                    const rCols = hostCols(host)
+                    let rBody = ""
+                    let rFollow = false
+                    if activeDetailKind == "history" {
+                        rBody = renderHistoryCols(freshDb, true, rCols)
+                    } else if activeDetailKind == "res" {
+                        rBody = renderMarkdownCols(renderResult(freshDb, activeDetailTarget), true, rCols)
+                    } else if activeDetailKind == "plan" {
+                        rBody = renderPlanDetailScope(freshDb, true, false)
+                    } else if activeDetailKind == "plan_all" {
+                        rBody = renderPlanDetailScope(freshDb, true, true)
+                    } else if activeDetailKind == "tools" {
+                        rBody = renderEnvDetail(surveyWorkspaceEnv(v2root, cwd, freshDb, false), freshDb)
+                    } else if activeDetailKind == "log" {
+                        rBody = renderLog(freshDb, activeDetailTarget)
+                        rFollow = JSON.has(freshDb.steps, activeDetailTarget) && freshDb.steps[activeDetailTarget].state == "running"
+                    }
+                    if rBody != "" {
+                        activeDetailLastBody = rBody
+                        activeDetailLastFollow = rFollow
+                        const _ = sendFrame(host, {
+                            detail: {
+                                key: activeDetailKind + ":" + activeDetailTarget,
+                                title: activeDetailTitle,
+                                content: rBody,
+                                update: true,
+                                follow: rFollow
+                            }
+                        })
+                    }
+                }
+                continue
+            }
+            if inp.kind == "pgup" {
+                const freshDb = load(v2root, cwd, title)
+                const hTitle = "会话记录（共 " + String(freshDb.messages.length) + " 条）"
+                const hBody = renderHistoryCols(freshDb, true, hostCols(host))
+                activeDetailKind = "history"
+                activeDetailTarget = ""
+                activeDetailTitle = hTitle
+                activeDetailLastBody = hBody
+                activeDetailLastFollow = false
+                const _ = sendFrame(host, {
+                    detail: {
+                        key: "history:",
+                        title: hTitle,
+                        content: hBody,
+                        startBottom: true,
+                        follow: false
+                    }
+                })
+                continue
+            }
+            if inp.kind == "line" {
+                lastQuickJson = ""
+                let line = inp.line
+                try {
+                    const freshDb = load(v2root, cwd, title)
+                    const sk = String(inp.viewFirst)
+                    // 绝不回退到实时 seen/armed：防止尚未展示给用户的卡片在抢跑输入下被误确认或授权。
+                    const snap = JSON.has(views, sk) ? views[sk] : { seen: JSON.parse("{}"), armed: "", cardSeq: 0 }
+                    const effIdle = inp.shownMs >= 150 ? 1 : 0
+                    const quick = quickChoice(freshDb, true, String(snap.armed), whole(snap.cardSeq), effIdle, line)
+                    if quick.action == "hint" {
+                        pendingAppend += "刚刚画面有更新，请先确认后再按数字选择（输入 pending 可重新查看）。\n"
+                    } else {
+                        if quick.action == "run" {
+                            line = quick.line
+                        } else {
+                            const ansCmd = directAnswer(freshDb, true, snap.seen, whole(snap.cardSeq), effIdle, line)
+                            if ansCmd != "" {
+                                line = ansCmd
+                            }
+                        }
+                        const normLine = normalizeBareCommand(trimWs(line))
+                        if normLine == "/pending" {
+                            // /pending 重展卡片并立即重新激活队列焦点数字快捷键！
+                            const plist = cards(freshDb)
+                            if plist.length == 0 {
+                                pendingAppend += "当前没有待确认事项。\n"
+                            } else {
+                                const fc = focusedCard(plist)
+                                for i in 0..plist.length {
+                                    const pc = JSON.parse(plist[i])
+                                    const numbered = (i == fc.idx && fc.key != "" && pc.choices.length > 0)
+                                    pendingAppend += "\n" + renderCard(plist[i], true, numbered)
+                                    shown[String(pc.key)] = true
+                                }
+                                armed = fc.key
+                                seen = stampsOf(plist)
+                                cardSeq = whole(freshDb.seq)
+                                viewId += 1
+                                views[String(viewId)] = { seen, armed, cardSeq }
+                            }
+                        } else {
+                            const res = executeSeenStrict(v2root, cwd, title, line, snap.seen, true)
+                            if res.detailKind != "" && res.lines.length > 0 {
+                                const dCols = hostCols(host)
+                                let formatted = res.lines[0]
+                                let atBottom = false
+                                let isFollow = false
+                                const dTarget = res.detailTarget
+                                if res.detailKind == "res" {
+                                    formatted = renderMarkdownCols(res.lines[0], true, dCols)
+                                } else if res.detailKind == "history" {
+                                    formatted = renderHistoryCols(freshDb, true, dCols)
+                                    atBottom = true
+                                } else if res.detailKind == "plan" {
+                                    formatted = renderPlanDetailScope(freshDb, true, false)
+                                } else if res.detailKind == "plan_all" {
+                                    formatted = renderPlanDetailScope(freshDb, true, true)
+                                } else if res.detailKind == "log" {
+                                    atBottom = true
+                                    isFollow = dTarget != "" && JSON.has(freshDb.steps, dTarget) && freshDb.steps[dTarget].state == "running"
+                                }
+                                activeDetailKind = res.detailKind
+                                activeDetailTarget = dTarget
+                                activeDetailTitle = res.detailTitle
+                                activeDetailLastBody = formatted
+                                activeDetailLastFollow = isFollow
+                                const _ = sendFrame(host, {
+                                    detail: {
+                                        key: res.detailKind + ":" + dTarget,
+                                        title: res.detailTitle,
+                                        content: formatted,
+                                        startBottom: atBottom,
+                                        follow: isFollow
+                                    }
+                                })
+                            } else {
+                                for i in 0..res.lines.length {
+                                    const text = res.lines[i]
+                                    if line.indexOf("/res") == 0 { pendingAppend += renderMarkdownCols(text, true, hostCols(host)) }
+                                    else { pendingAppend += text + "\n" }
+                                }
+                            }
+                            if res.quit { quit = true }
+                        }
+                    }
+                } catch (err) {
+                    pendingAppend += "错误：" + String(err) + "\n"
+                }
+            }
+        }
+    }
+    if hostCrashed {
+        const logTail = safeSample(host.dir)
+        stopHost(host)
+        emitLine("错误：终端宿主异常退出，已恢复终端状态。" + (logTail.lastLine == "" ? "" : "（" + plain(logTail.lastLine) + "）"))
+        return 1
+    }
+    if pendingAppend != "" { const _ = sendFrame(host, { append: pendingAppend }) }
+    const _ = sendFrame(host, { append: "再见 🥕\n" })
+    return 0
+}
+
+export fn runLoop(v2root: string, cwd: string, title: string): i32 {
+    const tty = isTty()
+    const tmpDir = v2root + "/tmp"
+    const _, _ = makeDir(v2root)
+    const _, _ = makeDir(tmpDir)
+
+    let db = load(v2root, cwd, title)
+    let initBanner = ""
+    // 冷启动自动绑定：仅在从未出现过 bind 事件时触发，绝不覆盖显式 /use offline。
+    if !db.bindSeen {
+        try {
+            const autoMsg = autoSetupV2(v2root, cwd, title, false)
+            if autoMsg != "" {
+                initBanner += autoMsg + "\n"
+                db = load(v2root, cwd, title)
+            }
+        } catch (_) {}
+    } else {
+        try {
+            const envProf = surveyWorkspaceEnv(v2root, cwd, db, false)
+            const envLine = renderEnvOneLiner(envProf)
+            if envLine != "" && tty {
+                initBanner += fromCode(27) + "[90m" + envLine + fromCode(27) + "[0m\n"
+            }
+            if db.config.verify == "" && tty {
+                const cand = String(envProf.verifyCandidate) != "" ? String(envProf.verifyCandidate) : detectVerifyCandidate(cwd)
+                if cand != "" {
+                    initBanner += fromCode(27) + "[90m💡 检测到项目测试命令 `" + cand + "`，输入 /verify " + cand + " 可开启自动测试核验" + fromCode(27) + "[0m\n"
+                }
+            }
+        } catch (_) {}
+    }
+
+    if tty {
+        const permLabel = String(db.config.perm) == "auto" ? "默认自动执行" : "逐项确认模式"
+        initBanner += fromCode(27) + "[1;36m🥕 " + plain(db.title) + fromCode(27) + "[0m" +
+            fromCode(27) + "[90m  直接告诉我你想做什么就好（" + permLabel + " · 输入 / 看操作 · PgUp 翻聊天 · Ctrl+D 退出）" + fromCode(27) + "[0m\n"
+        const host = startHost(tmpDir)
+        if host.ok {
+            defer stopHost(host)
+            return runHostLoop(v2root, cwd, title, initBanner, host)
+        }
+        // 无 python3 时的安全降级：不画闪烁底栏，仅用简洁 read -e。
+        emit(initBanner)
+    } else {
+        if initBanner != "" { emit(initBanner) }
+        emit(renderStatus(db, false))
+    }
+
+    const fbBgPid = tty ? startBgEngine(v2root, cwd, title) : ""
+    defer stopBgEngine(fbBgPid)
+    let lastSeq = db.seq
+    let partial = ""
+    let quit = false
+    const shown = JSON.parse("{}")
+    for i in 0..db.goalIds.length {
+        const key = goalDoneKey(db, String(db.goalIds[i]))
+        if key != "" { shown[key] = true }
+    }
+    const hbState = JSON.parse("{}")
+    let seen = JSON.parse("{}")
+    let armed = ""
+    let cardSeq = 0
+    let idlePolls = 0
+
+    while !quit {
+        try {
+            const _ = stepOnce(v2root, cwd, title)
+        } catch (err) {
+            emitLine("调度提示：" + String(err))
+        }
+        db = load(v2root, cwd, title)
+        lastSeq = flushNewEvents(v2root, db, lastSeq, tty)
+        const hb = collectHeartbeats(db, hbState, unixMillis(), tty)
+        if hb != "" { emit(hb) }
+        if lastSeq == db.seq {
+            const list = cards(db)
+            const pend = collectPending(db, list, shown, tty, armed, 100)
+            if pend.text != "" { emit(pend.text) }
+            armed = pend.armed
+            if pend.printed { cardSeq = whole(db.seq); idlePolls = 0 }
+            seen = stampsOf(list)
+        }
+
+        let kind = ""
+        let line = ""
+        if tty {
+            const inp = fallbackReadLine(tmpDir, hostPromptPlain(db, armed, cardSeq))
+            kind = inp.kind
+            line = inp.line
+        } else {
+            const inp = pollPipeLine(tmpDir, partial)
+            kind = inp.kind
+            line = inp.line
+            partial = inp.partial
+        }
+        if kind == "timeout" {
+            idlePolls += 1
+            continue
+        }
+        if kind == "eof" {
+            if tty || !hasRunningAttempts(db) { quit = true }
+            else { const _, _ = runProcess("/bin/sleep", ["0.2"]) }
+            continue
+        }
+        if kind == "line" {
+            try {
+                const freshDb = load(v2root, cwd, title)
+                let runLine = line
+                if tty {
+                    const quick = quickChoice(freshDb, true, armed, cardSeq, 1, runLine)
+                    if quick.action == "run" { runLine = quick.line; emitLine("› " + runLine) }
+                    else if quick.action == "hint" { emitLine("数字键未生效，请输入 pending 查看卡片。"); continue }
+                    else {
+                        const ans = directAnswer(freshDb, true, seen, cardSeq, 1, runLine)
+                        if ans != "" { runLine = ans; emitLine("› " + runLine) }
+                    }
+                }
+                const res = executeSeenStrict(v2root, cwd, title, runLine, seen, tty)
+                if tty && res.detailKind != "" && res.lines.length > 0 {
+                    let formatted = res.lines[0]
+                    let atBottom = false
+                    if res.detailKind == "res" { formatted = renderMarkdownCols(res.lines[0], true, 100) }
+                    else if res.detailKind == "history" { formatted = renderHistoryCols(freshDb, true, 100); atBottom = true }
+                    else if res.detailKind == "plan" { formatted = renderPlanDetailScope(freshDb, true, false) }
+                    else if res.detailKind == "plan_all" { formatted = renderPlanDetailScope(freshDb, true, true) }
+                    else if res.detailKind == "log" { atBottom = true }
+                    if !openDetailView(tmpDir, res.detailTitle, formatted, atBottom) { emit(formatted) }
+                } else {
+                    for i in 0..res.lines.length { emitLine(res.lines[i]) }
+                }
+                if res.quit { quit = true }
+            } catch (err) {
+                emitLine("错误：" + String(err))
+            }
+            db = load(v2root, cwd, title)
+            lastSeq = flushNewEvents(v2root, db, lastSeq, tty)
+        }
+    }
+    if tty { emitLine("再见 🥕") }
+    return 0
+}

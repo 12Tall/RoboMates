@@ -1,0 +1,172 @@
+// 在项目根目录执行 jx run tests/p2.jx -- /absolute/path/to/jx
+// 覆盖 MEMORY（分层记忆与经验复用）和 SKILLS（版本、统计与停用）。模型均为离线替身。
+import { makeDir, readText } from "std.fs"
+import { currentDir, processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const here, cwdError = currentDir()
+if cwdError != null { throw cwdError }
+const repo = here
+const temp = "/tmp/robomates-p2-" + String(processId()) + "-" + String(monotonicNanos())
+let home = temp + "/none"
+let ws = ""
+let checks = 0
+
+fn must(program: string, args: string[]) {
+    const status, err = runProcess(program, args)
+    if err != null { throw err }
+    if status != 0 { throw "准备失败 " + program + " " + JSON.stringify(args) }
+}
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw path + " " + err }
+}
+
+fn capture(args: string[], success: bool): string {
+    checks += 1
+    const out = temp + "/out-" + String(checks)
+    const argv: string[] = ["-C", temp, "PATH=" + temp + "/bin", "HOME=" + temp,
+        "/bin/sh", "-c", "out=$1; shift; exec \"$@\" >\"$out\" </dev/null", "test", out, jx, "run", temp + "/src/main.jx", "--", "--home", home]
+    if ws != "" { argv.push("--workspace"); argv.push(ws) }
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/usr/bin/env", argv)
+    if err != null { throw err }
+    if (status == 0) != success { throw "退出码不符 " + JSON.stringify(args) + " → " + String(status) }
+    const body, failure = readText(out, 16777216)
+    if failure != null { throw failure }
+    return body
+}
+
+fn ok(args: string[]): string { return capture(args, true) }
+fn no(args: string[]): string { return capture(args, false) }
+fn show(id: string) { return JSON.parse(ok(["show", id])) }
+fn has(text: string, needle: string) {
+    if text.indexOf(needle) < 0 { throw "缺少 " + needle + "：" + text }
+}
+fn lacks(text: string, needle: string) {
+    if text.indexOf(needle) >= 0 { throw "不应包含 " + needle + "：" + text }
+}
+fn fresh(name: string) {
+    home = temp + "/home-" + name
+    ws = ""
+    ok(["init"])
+}
+
+mkdir(temp)
+mkdir(temp + "/bin")
+must("/bin/cp", ["-r", repo + "/src", temp + "/src"])
+must(jx, ["build", repo + "/tests/provider.jx", "-o", temp + "/bin/provider"])
+const providers: string[] = ["pi", "agy", "claude", "codex"]
+for i in 0..providers.length { must("/bin/ln", ["-s", "provider", temp + "/bin/" + providers[i]]) }
+
+// 1. SKILLS
+fresh("skills")
+ok(["step", "s1", "unique", "甲\n甲\n乙"])
+ok(["step", "s1", "todo"])
+ok(["step", "s2", "unique", "丙\n丙\n丁"])
+ok(["step", "s2", "todo"])
+
+const autoInfo = JSON.parse(ok(["skill", "info", "auto-unique-todo"]))
+if autoInfo.source != "auto" || autoInfo.version != 1 || autoInfo.calls != 0 || autoInfo.disabled || !autoInfo.verified {
+    throw "自动技能元数据错误"
+}
+ok(["call", "auto-unique-todo", "一\n一\n二"])
+if JSON.parse(ok(["skill", "info", "auto-unique-todo"])).calls != 1 { throw "自动技能调用计数错误" }
+
+ok(["fuse", "report", "unique,todo,quote"])
+const fuseInfo = JSON.parse(ok(["skill", "info", "report"]))
+if fuseInfo.source != "fuse" || fuseInfo.calls != 0 { throw "融合技能元数据错误" }
+
+ok(["agent", "writer", "skill", "整理", "report"])
+const t1 = JSON.parse(ok(["add", "甲\n甲\n乙"])).id
+ok(["approve", t1, "writer"])
+ok(["run", t1])
+if JSON.parse(ok(["skill", "info", "report"])).calls != 1 { throw "任务执行未计入技能调用" }
+
+no(["skill", "disable", "report", "  "])
+ok(["skill", "disable", "report", "暂停复用"])
+no(["call", "report", "甲"])
+no(["call", "report,trim", "甲"])
+no(["agent", "blocked", "skill", "整理", "report"])
+no(["expert", "guest", "整理", "skill", "report"])
+const t2 = JSON.parse(ok(["add", "待停用任务"])).id
+no(["approve", t2, "writer"])
+
+ok(["skill", "enable", "report"])
+ok(["approve", t2, "writer"])
+ok(["skill", "disable", "report", "执行前停用"])
+no(["run", t2])
+ok(["skill", "enable", "report"])
+ok(["run", t2])
+if JSON.parse(ok(["skill", "info", "report"])).calls != 2 { throw "启用后调用统计错误" }
+
+// 内建函数仍可直接作为 skill 角色
+ok(["agent", "cleaner", "skill", "去空白", "todo"])
+
+// 2. MEMORY
+fresh("memory")
+const mTask1 = JSON.parse(ok(["add", "开发登录接口"])).id
+const mTask2 = JSON.parse(ok(["add", "开发导出接口"])).id
+ok(["approve", mTask1, "dev"])
+ok(["run", mTask1])
+ok(["done", mTask1, "验收通过"])
+
+no(["remember", "unknown", "k", "v"])
+no(["remember", "project", " ", "v"])
+no(["remember", "project", "k", " "])
+no(["remember", "project", "k", "v", "999"])
+no(["remember", "project", "k", "v", "-", "-1"])
+
+const mem1 = JSON.parse(ok(["remember", "preference", "style", "简洁中文"]))
+const mem2 = JSON.parse(ok(["remember", "decision", "storage", "事件日志\n不改旧事件", mTask1]))
+const mem3 = JSON.parse(ok(["remember", "project", "reg/login", "登录需校验超时", mTask1, "24"]))
+const mem4 = JSON.parse(ok(["remember", "task", "note1", "任务1专属经验", mTask1]))
+const mem5 = JSON.parse(ok(["remember", "task", "note2", "任务2专属经验", mTask2]))
+
+const listAll = JSON.parse(ok(["memories"]))
+if listAll.items.length != 5 { throw "记忆数量错误" }
+const listPref = JSON.parse(ok(["memories", "preference"]))
+if listPref.items.length != 1 { throw "分层过滤错误" }
+
+// 覆盖同键记忆，停用新记忆不会复活旧记忆
+const mem1b = JSON.parse(ok(["remember", "preference", "style", "严格中文"]))
+if JSON.parse(ok(["memories", "preference"])).items.length != 1 { throw "同键覆盖错误" }
+no(["forget", mem1b.id, "  "])
+ok(["forget", mem1b.id, "不再需要"])
+no(["forget", mem1b.id, "重复停用"])
+if JSON.parse(ok(["memories", "preference"])).items.length != 0 { throw "停用后不应复活旧记忆" }
+
+// 提示词复用：仅注入有效且相关的记忆，换行被折叠
+const p2 = ok(["prompt", mTask2])
+has(p2, "工作区记忆")
+has(p2, "事件日志 不改旧事件")
+has(p2, "任务2专属经验")
+lacks(p2, "任务1专属经验")
+
+// 来源任务 reopen 后，关联记忆自动失效（hiddenStale 增加）
+ok(["approve", mTask2, "dev"])
+ok(["run", mTask2])
+ok(["reopen", mTask2, show(mTask2).version, "重新打开"])
+const afterReopen = JSON.parse(ok(["memories"]))
+if afterReopen.hiddenStale < 1 { throw "reopen 后来源记忆未失效" }
+lacks(ok(["prompt", mTask2]), "任务2专属经验")
+
+// 工作区隔离：alpha 记忆对 beta 不可见
+fresh("mem-ws")
+ok(["workspace", "create", "alpha", "甲区"])
+ok(["workspace", "create", "beta", "乙区"])
+ws = "alpha"
+const alphaMem = JSON.parse(ok(["remember", "decision", "db", "仅甲区可见"]))
+ws = "beta"
+if JSON.parse(ok(["memories"])).items.length != 0 { throw "跨区记忆泄漏" }
+no(["forget", alphaMem.id, "跨区操作"])
+
+must("/bin/rm", ["-rf", temp])
+print("P2 功能（MEMORY、SKILLS）全部通过，检查数 " + String(checks))

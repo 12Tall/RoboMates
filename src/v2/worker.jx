@@ -1,0 +1,215 @@
+import { makeDir, readText } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { split } from "std.string"
+import { monotonicNanos } from "std.time"
+
+// runProcess 使用空环境。在父进程返回前读完白名单，保留含换行的值，
+// 不把密钥放进 argv 或 spec.json。锁先取后派生，消除启动和恢复之间的空窗。
+fn launcher(): string {
+    return "umask 077\n" +
+        "dir=$(cd -- \"$1\" && pwd -P) || exit 125\n" +
+        "exec 9>>\"$dir/lock\" || exit 125\n" +
+        "/usr/bin/flock -n 9 || exit 125\n" +
+        "[[ ! -e $dir/exit && ! -e $dir/pgid ]] || exit 125\n" +
+        "exec 8<\"$3\" || exit 125\n" +
+        "cd -- \"$2\" || exit 125\n" +
+        "names=,HOME,PATH,RBM_JX,$4,; duration=$5; parent=$6; shift 6; allowed=()\n" +
+        "while IFS= read -r -d '' entry; do\n" +
+        "  key=${entry%%=*}\n" +
+        "  if [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && $names == *\",$key,\"* ]]; then allowed+=(\"$entry\"); fi\n" +
+        "done < \"/proc/$parent/environ\" || exit 125\n" +
+        "exec </dev/null >\"$dir/out.txt\" 2>\"$dir/err.txt\" || exit 125\n" +
+        "export \"${allowed[@]}\" LANG=C.UTF-8\n" +
+        "if [[ $duration == 0s ]]; then\n" +
+        "  set -- /usr/bin/setsid \"$@\"\n" +
+        "else\n" +
+        "  set -- /usr/bin/setsid /usr/bin/timeout --kill-after=10s \"$duration\" \"$@\"\n" +
+        "fi\n" +
+        "/usr/bin/setsid /bin/bash -c '\n" +
+        "  dir=$1; shift\n" +
+        "  exec \"$@\" <&8 8<&- 9>&- &\n" +
+        "  group=$!; printf \"%s\\n\" \"$group\" > \"$dir/pgid\"\n" +
+        "  wait \"$group\"; code=$?\n" +
+        "  printf \"%s\\n\" \"$code\" > \"$dir/exit.tmp\" && /bin/mv -- \"$dir/exit.tmp\" \"$dir/exit\"\n" +
+        "' monitor \"$dir\" \"$@\" &\n"
+}
+
+export fn spawnAttempt(v2root: string, attemptDir: string, cwd: string, argv: string[], stdinFile: string, envNames: string, timeoutSec: i32) {
+    if argv.length == 0 || timeoutSec < 0 { throw "缺少命令或超时时间无效" }
+    const _, failure = makeDir(attemptDir)
+    if failure != null && failure != "AlreadyExists" { throw failure }
+    const input = stdinFile == "" ? "/dev/null" : stdinFile
+    const args: string[] = ["-c", launcher(), "worker", attemptDir, cwd, input, envNames, String(timeoutSec) + "s", String(processId())]
+    for i in 0..argv.length { args.push(argv[i]) }
+    const code, err = runProcess("/bin/bash", args)
+    if err != null { throw "无法启动执行进程：" + err }
+    if code != 0 { throw "无法启动执行进程：" + attemptDir }
+}
+
+export fn isAlive(attemptDir: string): bool {
+    if attemptDir == "" { return false }
+    // 使用独立冲突码 42：仅锁冲突代表存活，权限错误或目录异常不误判为存活且不向终端漏 stderr。
+    const code, err = runProcess("/bin/sh", ["-c", "exec 2>/dev/null; test -d \"$1\" || exit 0; exec /usr/bin/flock -E 42 -n \"$1/lock\" /bin/true", "probe", attemptDir])
+    if err != null { throw err }
+    return code == 42
+}
+
+export fn readExit(attemptDir: string) {
+    if attemptDir == "" { return { finished: false, code: -1 } }
+    const raw, err = readText(attemptDir + "/exit", 32)
+    if err != null { return { finished: false, code: -1 } }
+    const value = split(raw, "\n")[0]
+    if value == "" || value.length > 3 || (raw != value && raw != value + "\n") { return { finished: false, code: -1 } }
+    let code = 0
+    for i in 0..value.length {
+        const digit = "0123456789".indexOf(value[i])
+        if digit < 0 { return { finished: false, code: -1 } }
+        code = code * 10 + digit
+    }
+    if code > 255 { return { finished: false, code: -1 } }
+    return { finished: true, code }
+}
+
+export fn stopAttempt(attemptDir: string) {
+    if attemptDir == "" { return }
+    // 先落盘中止标记，再向进程组发信号；若已中止超过 10 秒仍存活（忽略 SIGTERM），升级发 SIGKILL。
+    const _, _ = runProcess("/bin/bash", ["-c", "exec 2>/dev/null; umask 077; test -d \"$1\" && [ ! -f \"$1/stopped\" ] && : > \"$1/stopped\"", "mark-stop", attemptDir])
+    if !isAlive(attemptDir) || readExit(attemptDir).finished { return }
+    const script = "exec 2>/dev/null\n" +
+        "sig=TERM\n" +
+        "if [ -f \"$1/stopped\" ]; then\n" +
+        "  now=$(date +%s); mt=$(stat -c %Y \"$1/stopped\" || echo \"$now\")\n" +
+        "  [ $((now - mt)) -ge 10 ] && sig=KILL\n" +
+        "fi\n" +
+        "for i in 1 2 3 4 5; do\n" +
+        "  [[ ! -f $1/exit ]] || exit 0\n" +
+        "  if [[ -s $1/pgid ]] && read -r group < \"$1/pgid\" &&\n" +
+        "    [[ $group =~ ^[1-9][0-9]+$ && /proc/$group/fd/1 -ef $1/out.txt ]]; then\n" +
+        "    kill -\"$sig\" -- \"-$group\" && exit 0\n" +
+        "  fi\n" +
+        "  /bin/sleep 0.005\n" +
+        "done"
+    const _, _ = runProcess("/bin/bash", ["-c", script, "stop", attemptDir])
+}
+
+export fn isStoppedMark(attemptDir: string): bool {
+    if attemptDir == "" { return false }
+    const code, err = runProcess("/usr/bin/test", ["-f", attemptDir + "/stopped"])
+    if err != null { return false }
+    return code == 0
+}
+
+// 安全读取超大文件末尾 maxBytes 字节：umask 077、静默 stderr、严格替换非法 UTF-8 序列（如 F5 80 80 80）。
+export fn readFileTail(path: string, maxBytes: i32): string {
+    if path == "" || maxBytes <= 0 { return "" }
+    const tmp = "/tmp/rbm-tail-" + String(processId()) + "-" + String(monotonicNanos())
+    const script =
+        "exec 2>/dev/null; umask 077; set -C\n" +
+        "test -f \"$1\" || exit 1\n" +
+        "if command -v python3 >/dev/null 2>&1; then\n" +
+        "  tail -c \"$2\" -- \"$1\" | tr -d '\\000' | python3 -c \"import sys; sys.stdout.write(sys.stdin.buffer.read().decode('utf-8','replace'))\" > \"$3\"\n" +
+        "else\n" +
+        "  tail -c \"$2\" -- \"$1\" | tr -d '\\000' | (iconv -f UTF-8 -t UTF-8 -c || true) > \"$3\"\n" +
+        "fi\n" +
+        "exit 0"
+    const code, err = runProcess("/bin/bash", ["-c", script, "tail", path, String(maxBytes), tmp])
+    if err != null {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return ""
+    }
+    if code != 0 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return ""
+    }
+    const raw, rerr = readText(tmp, maxBytes + 4096)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+    if rerr != null { return "" }
+    return raw
+}
+
+fn parseInt64(s: string): i64 {
+    let n: i64 = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return n }
+        n = n * 10 + i64(d)
+    }
+    return n
+}
+
+fn parseInt0(s: string): i32 {
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return n }
+        if n > 200000000 { return n }
+        n = n * 10 + d
+    }
+    return n
+}
+
+// 轻量采样运行中 attempt 的输出大小（i64 防溢出）、静默秒数与最近一行有效输出（绝不写事件日志）。
+export fn sampleAttempt(attemptDir: string) {
+    const z: i64 = 0
+    const empty = { outBytes: z, errBytes: z, idleSec: 0, lastLine: "" }
+    if attemptDir == "" { return empty }
+    const tmp = "/tmp/rbm-sample-" + String(processId()) + "-" + String(monotonicNanos())
+    const script =
+        "exec 2>/dev/null; umask 077; set -C\n" +
+        "d=$1; out=$d/out.txt; err=$d/err.txt\n" +
+        "if command -v python3 >/dev/null 2>&1; then\n" +
+        "  python3 -c \"\n" +
+        "import os, sys, time\n" +
+        "d, dst = sys.argv[1], sys.argv[2]\n" +
+        "out, err = os.path.join(d,'out.txt'), os.path.join(d,'err.txt')\n" +
+        "os_sz = os.path.getsize(out) if os.path.isfile(out) else 0\n" +
+        "es_sz = os.path.getsize(err) if os.path.isfile(err) else 0\n" +
+        "om = os.stat(out).st_mtime_ns if os.path.isfile(out) else 0\n" +
+        "em = os.stat(err).st_mtime_ns if os.path.isfile(err) else 0\n" +
+        "lm = max(om, em)\n" +
+        "idle = max(0, int((time.time_ns() - lm) // 1000000000)) if lm > 0 else 0\n" +
+        "src = out if (om > em and os_sz > 0) else (err if es_sz > 0 else (out if os_sz > 0 else ''))\n" +
+        "last = ''\n" +
+        "if src:\n" +
+        "  with open(src, 'rb') as f:\n" +
+        "    f.seek(max(0, os.path.getsize(src) - 4096))\n" +
+        "    txt = f.read().replace(b'\\x00', b'').decode('utf-8', 'replace').replace('\\r', '\\n')\n" +
+        "    for ln in reversed(txt.splitlines()):\n" +
+        "      s = ln.strip()\n" +
+        "      if s and not s.startswith('RBM-'): last = s[:120]; break\n" +
+        "with open(dst, 'w', encoding='utf-8') as w:\n" +
+        "  w.write(f'{os_sz}\\n{es_sz}\\n{idle}\\n{last}\\n')\n" +
+        "\" \"$d\" \"$2\"\n" +
+        "  exit 0\n" +
+        "fi\n" +
+        "now=$(date +%s); os=0; om=0; es=0; em=0\n" +
+        "[ -f \"$out\" ] && { os=$(stat -c %s \"$out\" || echo 0); om=$(stat -c %Y \"$out\" || echo 0); }\n" +
+        "[ -f \"$err\" ] && { es=$(stat -c %s \"$err\" || echo 0); em=$(stat -c %Y \"$err\" || echo 0); }\n" +
+        "lm=$om; [ \"$em\" -gt \"$lm\" ] && lm=$em\n" +
+        "idle=0; [ \"$lm\" -gt 0 ] && [ \"$now\" -ge \"$lm\" ] && idle=$((now - lm))\n" +
+        "src=\"$err\"; [ \"$om\" -gt \"$em\" ] && [ \"$os\" -gt 0 ] && src=\"$out\"\n" +
+        "[ ! -s \"$src\" ] && [ -s \"$out\" ] && src=\"$out\"\n" +
+        "last=\"\"\n" +
+        "if [ -s \"$src\" ]; then last=$(tail -c 4096 \"$src\" | tr -d '\\000' | (iconv -f UTF-8 -t UTF-8 -c || true) | tr '\\r' '\\n' | awk 'NF && $0 !~ /^RBM-/ {line=$0} END{print line}' | head -c 160 | (iconv -f UTF-8 -t UTF-8 -c || true)); fi\n" +
+        "printf '%s\\n%s\\n%s\\n%s\\n' \"$os\" \"$es\" \"$idle\" \"$last\" > \"$2\""
+    const code, err = runProcess("/bin/bash", ["-c", script, "sample", attemptDir, tmp])
+    if err != null {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return empty
+    }
+    if code != 0 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return empty
+    }
+    const raw, rerr = readText(tmp, 8192)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+    if rerr != null { return empty }
+    const lines = split(raw, "\n")
+    if lines.length < 4 { return empty }
+    return {
+        outBytes: parseInt64(lines[0]),
+        errBytes: parseInt64(lines[1]),
+        idleSec: parseInt0(lines[2]),
+        lastLine: lines[3]
+    }
+}

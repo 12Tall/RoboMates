@@ -1,0 +1,493 @@
+// 在项目根目录执行 jx run tests/v2_core.jx
+// 覆盖 v2 的事件日志、数据模型、调度规则和交回协议。不启动任何执行端。
+import { makeDir, writeTextNew } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { append, load, refresh } from "../src/v2/log"
+import { check, effectiveBinding } from "../src/v2/model"
+import { activeConstraints, canStart, goalBlocker, hasReviewAfter, isFresh, isHeld, nextActions, openAsks, reworkTarget, stallReasons, stepStamp } from "../src/v2/policy"
+import { buildStepPrompt, buildTurnPrompt } from "../src/v2/prompts"
+import { makeNonce, parseTail, validateStepSchema, validateTurnSchema } from "../src/v2/protocol"
+
+const temp = "/tmp/robomates-v2-" + String(processId()) + "-" + String(monotonicNanos())
+let root = temp
+let checks = 0
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw path + " " + err }
+}
+
+fn expect(good: bool, label: string) {
+    checks += 1
+    if !good { throw "失败：" + label }
+}
+
+fn fresh(name: string) { root = temp + "/" + name }
+
+fn put(e) { return append(root, "/work", "测试", e) }
+
+// 事件应被拒绝，原因包含指定文字，且不写入日志。
+fn reject(e, needle: string) {
+    const before = load(root, "/work", "测试").seq
+    let message = ""
+    try { put(e) } catch (err) { message = String(err) }
+    expect(message.indexOf(needle) >= 0, "应拒绝并提示 " + needle + "，实际 " + message)
+    expect(load(root, "/work", "测试").seq == before, "被拒绝的事件不应写入")
+}
+
+fn bind(role: string) { put({ kind: "bind", role, provider: "claude", model: "" }) }
+
+fn step(role: string, needs: i32[]) { return { role, text: "执行 " + role, needs } }
+
+fn begin(stepId: string, tag: string, role: string, tree: string): string {
+    const ids: string[] = []
+    const r = put({ kind: "attempt.start", kindTag: tag, stepId, msgIds: ids, nonce: "n", provider: "claude", model: "", role, dir: "", outFile: "out", errFile: "err", treeBefore: tree })
+    return "A" + String(r.event.seq)
+}
+
+fn ending(attemptId: string, outcome: string, tree: string) {
+    const exit = outcome == "failed" ? 1 : 0
+    return { kind: "attempt.end", attemptId, exit, timedOut: false, treeAfter: tree, outcome, verdict: "", summary: "结果 " + outcome, askText: "", permRequest: null, inputRevs: JSON.parse("{}"), note: "", msgText: "" }
+}
+
+fn finish(attemptId: string, outcome: string, tree: string) { return put(ending(attemptId, outcome, tree)).db }
+
+fn complete(stepId: string, role: string, tree: string) { return finish(begin(stepId, "step", role, ""), "done", tree) }
+
+fn actionText(db): string {
+    const list = nextActions(db)
+    let out = ""
+    for i in 0..list.length {
+        const a = JSON.parse(list[i])
+        out += a.kind
+        if JSON.has(a, "stepId") { out += ":" + a.stepId }
+        if JSON.has(a, "targetId") { out += ">" + a.targetId }
+        out += ";"
+    }
+    return out
+}
+
+const none: i32[] = []
+const first: i32[] = [0]
+const second: i32[] = [1]
+const noRefs: string[] = []
+
+mkdir(temp)
+
+// 1. 交回协议
+const tail = parseTail("正文\n\n第二段\nRBM-abc {\"status\":\"done\"}\n\n", "abc")
+expect(tail.found && tail.valid && tail.data.status == "done", "识别尾行")
+expect(tail.body == "正文\n\n第二段", "正文完整保留")
+const only = parseTail("RBM-abc {\"a\":1}\r\n", "abc")
+expect(only.valid && only.body == "", "只有尾行")
+expect(!parseTail("RBM-abc {}\n后文", "abc").found, "标记不在最后一行")
+expect(!parseTail("RBM-xyz {}", "abc").found, "标记不匹配")
+expect(!parseTail(" RBM-abc {}", "abc").found, "缩进的标记不算")
+expect(!parseTail("", "abc").found, "空输出")
+const broken = parseTail("正文\nRBM-abc {oops", "abc")
+expect(broken.found && !broken.valid && broken.body == "正文" && broken.error != "", "非法 JSON")
+expect(!parseTail("RBM-abc 5", "abc").valid, "只接受对象")
+const fenced = parseTail("总结内容\n```\nRBM-abc {\"status\":\"done\"}\n```\n", "abc")
+expect(fenced.found && fenced.valid && fenced.data.status == "done" && fenced.body == "总结内容", "允许末尾单层代码块围栏")
+const ticked = parseTail("说明\n`RBM-abc {\"status\":\"done\"}`\n", "abc")
+expect(ticked.found && ticked.valid && ticked.body == "说明", "允许末尾单反引号包裹")
+const n1 = makeNonce(1, monotonicNanos())
+expect(n1.length == 8, "标记长度")
+expect(makeNonce(1, monotonicNanos()) != makeNonce(2, monotonicNanos()), "标记不重复")
+// 严格 Schema 校验：拒绝未声明字段、空键名与非法类型，允许 reason 兼容与大小写 verdict
+expect(validateTurnSchema(JSON.parse("{\"action\":\"propose\",\"explicit\":true,\"quote\":\"x\",\"title\":\"t\",\"brief\":\"b\",\"steps\":[{\"role\":\"dev\",\"text\":\"d\",\"needs\":[]}]}")) == "", "合法 propose 应通过 Schema 校验")
+expect(validateTurnSchema(JSON.parse("{\"action\":\"propose\",\"extraField\":1,\"steps\":[{\"role\":\"dev\",\"text\":\"d\",\"needs\":[]}]}")).indexOf("未声明字段 extraField") >= 0, "propose 未声明字段应被拒绝")
+expect(validateTurnSchema(JSON.parse("{\"action\":\"propose\",\"steps\":[{\"role\":\"dev\",\"text\":\"d\",\"priority\":\"P0\"}]}")).indexOf("未声明字段 priority") >= 0, "steps 子项未声明字段应被拒绝")
+expect(validateTurnSchema(JSON.parse("{\"action\":\"propose\",\"title\":42,\"steps\":[{\"role\":\"dev\",\"text\":\"d\",\"needs\":[]}]}")).indexOf("必须为字符串") >= 0, "非字符串 title 应被拒绝")
+expect(validateStepSchema(JSON.parse("{\"status\":\"question\",\"summary\":\"选方案\",\"options\":[\"A\",\"B\"],\"request\":null}")) == "", "合法 question 应通过 Schema 校验")
+expect(validateStepSchema(JSON.parse("{\"status\":\"blocked\",\"reason\":\"缺环境变量\"}")) == "", "blocked 应允许 reason 字段")
+expect(validateStepSchema(JSON.parse("{\"status\":\"done\",\"verdict\":\"PASS\",\"summary\":\"ok\"}")) == "", "应兼容大写 PASS verdict")
+expect(validateStepSchema(JSON.parse("{\"status\":\"done\",\"extra\":true}")).indexOf("未声明字段 extra") >= 0, "step 交回未声明字段应被拒绝")
+expect(validateStepSchema(JSON.parse("{\"status\":\"done\",\"\":123}")).indexOf("未声明字段") >= 0, "空字符串键名应被拒绝")
+expect(validateStepSchema(JSON.parse("{\"status\":\"question\",\"options\":[null,42]}")).indexOf("必须为字符串") >= 0, "非字符串 options 元素应被拒绝")
+expect(validateStepSchema(JSON.parse("{\"status\":\"permission\",\"request\":{\"kind\":\"write\",\"scope\":true}}")).indexOf("必须为字符串") >= 0, "非字符串 scope 应被拒绝")
+expect(validateStepSchema(JSON.parse("{\"status\":\"permission\",\"request\":{\"kind\":\"shell\",\"scope\":\"ls\",\"hack\":1}}")).indexOf("未声明字段 hack") >= 0, "request 未声明字段应被拒绝")
+
+// 2. 设置、绑定和日志
+fresh("base")
+expect(load(root, "/work", "测试").seq == 1, "空日志")
+let db = put({ kind: "config", key: "timeout", value: "60" }).db
+expect(db.config.timeout == 60 && db.seq == 2, "写入设置")
+db = put({ kind: "config", key: "timeout", value: "0" }).db
+expect(db.config.timeout == 0, "允许 0 表示不设硬超时")
+reject({ kind: "config", key: "timeout", value: "-1" }, "整数")
+reject({ kind: "config", key: "nope", value: "1" }, "未知设置")
+reject({ kind: "config", key: "env", value: "A=1" }, "环境变量名")
+reject({ kind: "whatever" }, "未知事件")
+reject({ kind: "bind", role: "nobody", provider: "claude", model: "" }, "未知角色")
+reject({ kind: "bind", role: "dev", provider: "other", model: "" }, "执行端")
+expect(effectiveBinding(db, "intake").provider == "offline", "默认离线")
+const watcher = load(root, "/work", "测试")
+bind("plan")
+expect(refresh(watcher) == 1 && effectiveBinding(watcher, "intake").provider == "claude", "增量重放，总管使用 plan 的执行端")
+expect(refresh(watcher) == 0, "没有新事件")
+
+// 3. 对话
+const m1 = "M" + String(put({ kind: "message", role: "user", text: "做一个登录页" }).event.seq)
+db = load(root, "/work", "测试")
+expect(actionText(db) == "turn;", "未处理消息触发对话")
+const asked: string[] = [m1]
+const turn = put({ kind: "attempt.start", kindTag: "turn", stepId: "", msgIds: asked, nonce: "n", provider: "claude", model: "", role: "intake", dir: "", outFile: "", errFile: "", treeBefore: "" })
+expect(actionText(turn.db) == "", "对话进行中不重复触发")
+const reply = ending("A" + String(turn.event.seq), "done", "")
+reply.msgText = "好的"
+db = put(reply).db
+expect(db.messages.length == 2 && JSON.parse(db.messages[0]).processed, "消息已处理")
+expect(JSON.parse(db.messages[1]).role == "assistant" && JSON.parse(db.messages[1]).text == "好的", "追加回复")
+expect(actionText(db) == "", "没有剩余对话")
+reject(reply, "已收尾")
+
+// 4. 目标校验
+const looped = [step("dev", second), step("test", first)]
+reject({ kind: "goal.propose", title: "循环", brief: "", refs: noRefs, steps: looped, autoStart: true }, "循环依赖")
+const selfish = [step("dev", first)]
+reject({ kind: "goal.propose", title: "自身", brief: "", refs: noRefs, steps: selfish, autoStart: true }, "依赖自身")
+const badRole = [step("intake", none)]
+reject({ kind: "goal.propose", title: "角色", brief: "", refs: noRefs, steps: badRole, autoStart: true }, "角色无效")
+const missing: string[] = ["M999"]
+const single = [step("dev", none)]
+reject({ kind: "goal.propose", title: "引用", brief: "", refs: missing, steps: single, autoStart: true }, "消息不存在")
+
+// 5. 返工闭环：dev -> test -> review
+fresh("rework")
+bind("dev"); bind("test"); bind("review")
+const chain = [step("dev", none), step("test", first), step("review", second)]
+db = put({ kind: "goal.propose", title: "登录", brief: "", refs: noRefs, steps: chain, autoStart: true }).db
+const goalId = db.goalIds[0]
+expect(db.goals[goalId].state == "active" && db.steps["S2"].needs[0] == "S1", "自动启动并转换依赖")
+expect(actionText(db) == "step:S1;", "只启动就绪步骤")
+expect(!canStart(db, "S2").ok, "等待前置")
+db = complete("S1", "dev", "t1")
+expect(db.steps["S1"].evidence.level == "verified" && isFresh(db, "S1"), "开发完成")
+db = complete("S2", "test", "t1")
+db = finish(begin("S3", "step", "review", "t1"), "review_fail", "t1")
+expect(db.steps["S3"].state == "needs_user" && db.steps["S3"].ask.kind == "review_fail", "审核未通过")
+expect(actionText(db) == "redo:S3>S1;", "越过 test 退回 dev")
+expect(reworkTarget(db, db.steps.S3) == "S1", "返工目标与调度一致")
+expect(openAsks(db).length == 0, "自动返工不打扰用户")
+expect(db.patterns["verdict:review:fail"].count == 1, "记录失败模式")
+reject({ kind: "step.accept", stepId: "S3", note: "", override: false }, "审核未通过")
+reject({ kind: "step.accept", stepId: "S3", note: " ", override: true }, "写明原因")
+db = put({ kind: "step.redo", stepId: "S1", reason: "补充校验", auto: true }).db
+expect(openAsks(db).length == 0, "上游排队返工时隐藏旧审核结论")
+expect(db.steps["S1"].rev == 2 && db.steps["S1"].redoCount == 1 && db.steps["S1"].text.indexOf("补充校验") >= 0, "返工记录")
+expect(!isFresh(db, "S2") && actionText(db) == "step:S1;", "下游失效，不重复退回")
+db = complete("S1", "dev", "t2")
+expect(actionText(db) == "redo_stale:S2;", "测试需要重跑")
+expect(openAsks(db).length == 0, "等待间接前置重新核验时不展示旧审核")
+put({ kind: "step.redo", stepId: "S2", reason: "", auto: true })
+db = complete("S2", "test", "t2")
+expect(actionText(db) == "redo_stale:S3;", "审核需要重跑")
+put({ kind: "step.redo", stepId: "S3", reason: "", auto: true })
+db = complete("S3", "review", "t2")
+expect(db.goals[goalId].state == "done" && actionText(db) == "", "目标完成")
+db = put({ kind: "step.redo", stepId: "S1", reason: "", auto: true }).db
+expect(db.goals[goalId].state == "active" && db.steps["S1"].redoCount == 2, "返工后目标恢复进行")
+complete("S1", "dev", "t3")
+put({ kind: "step.redo", stepId: "S2", auto: true })
+db = finish(begin("S2", "step", "test", "t3"), "review_fail", "t3")
+expect(openAsks(db).length == 1 && openAsks(db)[0] == "S2", "返工已达上限时展示本轮不通过结论")
+
+// 6. 代码树不一致
+fresh("tree")
+bind("dev"); bind("test")
+const pair = [step("dev", none), step("test", first)]
+put({ kind: "goal.propose", title: "代码树", brief: "", refs: noRefs, steps: pair, autoStart: true })
+complete("S1", "dev", "t1")
+db = complete("S2", "test", "other")
+expect(!isFresh(db, "S2") && actionText(db) == "redo_stale:S2;", "测试的代码与成果不一致")
+put({ kind: "step.redo", stepId: "S2", reason: "", auto: true })
+complete("S2", "test", "other")
+put({ kind: "step.redo", stepId: "S2", reason: "", auto: true })
+db = complete("S2", "test", "other")
+expect(actionText(db) == "", "重跑次数有上限")
+db = put({ kind: "step.accept", stepId: "S2", note: "已人工核对", override: true }).db
+expect(isFresh(db, "S2") && db.steps["S2"].evidence.level == "override", "例外放行")
+
+// 7. 权限、提问和重试
+fresh("asks")
+bind("dev")
+const twoDev = [step("dev", none), step("dev", first)]
+put({ kind: "goal.propose", title: "权限", brief: "", refs: noRefs, steps: twoDev, autoStart: true })
+const perm = ending(begin("S1", "step", "dev", ""), "permission", "")
+perm.permRequest = { kind: "network", scope: "npm install", why: "安装依赖" }
+db = put(perm).db
+expect(db.steps["S1"].ask.kind == "permission" && openAsks(db).length == 1, "权限请求")
+reject({ kind: "ask.resolve", stepId: "S1", action: "answer", text: "同意" }, "/allow")
+reject({ kind: "step.accept", stepId: "S1", note: "", override: false }, "/allow")
+reject({ kind: "ask.resolve", stepId: "S1", action: "allow", grant: "{\"kind\":\"root\",\"scope\":\"x\"}" }, "授权类型")
+db = put({ kind: "ask.resolve", stepId: "S1", action: "allow", text: "", scope: "goal" }).db
+expect(db.steps["S1"].state == "queued" && db.steps["S1"].grants.length == 1 && db.steps["S2"].grants.length == 1, "目标范围授权")
+const again = ending(begin("S1", "step", "dev", ""), "permission", "")
+again.permRequest = { kind: "shell", scope: "make", why: "构建" }
+put(again)
+db = put({ kind: "ask.resolve", stepId: "S1", action: "deny", text: "不需要" }).db
+expect(db.steps["S1"].state == "needs_user" && db.steps["S1"].ask.kind == "failure" && db.steps["S2"].state == "queued", "拒绝后等待用户决定")
+reject({ kind: "ask.resolve", stepId: "S1", action: "allow", text: "" }, "没有权限请求")
+put({ kind: "ask.resolve", stepId: "S1", action: "retry", text: "" })
+finish(begin("S1", "step", "dev", ""), "question", "")
+db = put({ kind: "ask.resolve", stepId: "S1", action: "answer", text: "用蓝色" }).db
+expect(db.steps["S1"].state == "queued" && db.steps["S1"].text.indexOf("用蓝色") >= 0, "回答写入步骤")
+db = finish(begin("S1", "step", "dev", ""), "blocked", "")
+expect(db.steps["S1"].ask.kind == "failure" && db.patterns["run:dev:blocked"].count == 1, "受阻")
+put({ kind: "ask.resolve", stepId: "S1", action: "retry", text: "" })
+const bad = ending(begin("S1", "step", "dev", ""), "done", "")
+bad.exit = 2
+reject(bad, "退出码")
+bad.exit = 0
+bad.timedOut = true
+reject(bad, "超时")
+bad.timedOut = false
+bad.outcome = "accept"
+put(bad)
+db = put({ kind: "step.accept", stepId: "S1", note: "可以", override: false }).db
+expect(db.steps["S1"].state == "done" && db.steps["S1"].evidence.level == "user" && canStart(db, "S2").ok, "用户验收后继续")
+
+// 8. 暂停、互斥、并行和取消
+fresh("limits")
+bind("dev"); bind("plan")
+const wide = [step("dev", none), step("dev", none), step("plan", none), step("plan", none)]
+db = put({ kind: "goal.propose", title: "并行", brief: "", refs: noRefs, steps: wide, autoStart: true }).db
+expect(actionText(db) == "step:S1;step:S3;", "写角色互斥，且不超过并行上限")
+db = put({ kind: "hold", target: "S1", note: "稍后" }).db
+expect(isHeld(db, "S1") && !isHeld(db, "S2") && actionText(db) == "step:S2;step:S3;", "暂停单个步骤")
+db = put({ kind: "hold", target: "all", note: "" }).db
+expect(actionText(db) == "", "全部暂停")
+put({ kind: "resume", target: "all" })
+db = put({ kind: "resume", target: "S1" }).db
+expect(!isHeld(db, "S1") && db.steps["S1"].state == "queued", "恢复")
+const running = begin("S1", "step", "dev", "")
+db = load(root, "/work", "测试")
+expect(canStart(db, "S2").reason.indexOf("S1") >= 0, "写角色占用")
+reject({ kind: "step.redo", stepId: "S1", reason: "", auto: false }, "不能返工")
+db = put({ kind: "goal.cancel", goalId: db.goalIds[0], reason: "不做了" }).db
+expect(db.steps["S1"].state == "cancelled" && db.steps["S4"].state == "cancelled", "取消目标")
+put({ kind: "goal.propose", title: "新目标", brief: "", refs: noRefs, steps: single, autoStart: true })
+db = load(root, "/work", "测试")
+expect(!canStart(db, "S5").ok, "旧进程退出前仍占用工作区")
+db = finish(running, "done", "")
+expect(db.steps["S1"].state == "cancelled" && db.attempts[running].state == "aborted" && canStart(db, "S5").ok, "迟到的结果不会恢复已取消的步骤")
+
+// 9. 核验命令和发布
+fresh("release")
+put({ kind: "config", key: "verify", value: "make test" })
+const ship = [step("test", none), step("release", first)]
+db = put({ kind: "goal.propose", title: "发布", brief: "", refs: noRefs, steps: ship, autoStart: true }).db
+const shipId = db.goalIds[0]
+expect(db.goals[shipId].state == "proposed" && actionText(db) == "", "包含发布的目标等待确认")
+const allowRelease = { kind: "ask.resolve", stepId: "S2", action: "allow", text: "" }
+expect(openAsks(db).length == 0, "提案不展示发布卡片")
+reject(allowRelease, "尚未启动")
+db = put({ kind: "goal.start", goalId: shipId }).db
+expect(actionText(db) == "verify:S1;", "离线 test 使用核验命令")
+expect(openAsks(db).length == 0, "前置未完成不展示发布卡片")
+reject(allowRelease, "前置")
+db = finish(begin("S1", "verify", "test", ""), "done", "")
+expect(db.steps["S1"].evidence.command == "make test", "记录核验命令")
+expect(db.attempts[db.steps.S1.lastAttemptId].changes == null, "旧收尾事件缺省 changes 为 null")
+expect(actionText(db) == "" && canStart(db, "S2").reason.indexOf("授权") >= 0, "发布不会自动启动")
+expect(openAsks(db).length == 1 && openAsks(db)[0] == "S2", "前置就绪才展示待授权发布")
+const oldRelease = stepStamp(db, "S2")
+const oldVerify = stepStamp(db, "S1")
+db = put({ kind: "config", key: "release", value: "echo 发布" }).db
+const readyRelease = stepStamp(db, "S2")
+expect(readyRelease != oldRelease && stepStamp(db, "S1") == oldVerify, "发布命令仅影响发布卡片")
+reject({ kind: "ask.resolve", stepId: "S2", action: "allow", expect: oldRelease }, "过期")
+reject({ kind: "step.accept", stepId: "S2", expect: oldRelease }, "过期")
+db = put({ kind: "step.redo", stepId: "S1", expect: oldVerify, auto: false }).db
+expect(openAsks(db).length == 0 && stepStamp(db, "S2") != readyRelease, "前置返工使发布卡片失效")
+reject(allowRelease, "前置")
+const verified = begin("S1", "verify", "test", "")
+const files: string[] = ["报告.txt"]
+put({ kind: "attempt.end", attemptId: verified, outcome: "done", exit: 0, changes: { total: 3, files } })
+db = load(root, "/work", "测试")
+expect(db.attempts[verified].changes.total == 3 && db.attempts[verified].changes.files[0] == "报告.txt", "文件统计随日志重放")
+reject({ kind: "step.redo", stepId: "S1", expect: oldVerify, auto: false }, "过期")
+reject({ kind: "ask.resolve", stepId: "S2", action: "allow", expect: readyRelease }, "过期")
+const current = stepStamp(db, "S2")
+db = put({ kind: "hold", target: "S2", note: "" }).db
+expect(stepStamp(db, "S2") == current, "暂停不影响卡片版本")
+db = put({ kind: "ask.resolve", stepId: "S2", action: "allow", expect: current }).db
+expect(openAsks(db).length == 0 && stepStamp(db, "S2") != current, "授权后不再展示，版本更新")
+db = put({ kind: "resume", target: "S2" }).db
+expect(canStart(db, "S2").ok, "已授权的排队发布可执行")
+db = put({ kind: "step.accept", stepId: "S2", note: "已手工发布", override: false, expect: stepStamp(db, "S2") }).db
+expect(db.goals[shipId].state == "done", "手工发布后完成")
+
+// 10. 约束
+const c1 = "C" + String(put({ kind: "constrain", rule: "不引入新依赖", scope: "all", quote: "" }).event.seq)
+db = put({ kind: "constrain", rule: "只改前端", scope: shipId, quote: "" }).db
+expect(activeConstraints(db, shipId, "S1").length == 2 && activeConstraints(db, "G0", "S0").length == 1, "约束范围")
+db = put({ kind: "retire", cid: c1, reason: "已放宽" }).db
+expect(activeConstraints(db, "G0", "S0").length == 0, "停用约束")
+reject({ kind: "retire", cid: c1, reason: "重复" }, "已停用")
+reject({ kind: "constrain", rule: "x", scope: "S99", quote: "" }, "范围不存在")
+
+// 11. 校验不修改 db，重放结果一致，缺号时报错
+const snapshot = JSON.stringify(db)
+check(db, { kind: "step.redo", stepId: "S1", reason: "试算", auto: false })
+expect(JSON.stringify(db) == snapshot, "check 不修改 db")
+expect(JSON.stringify(load(root, "/work", "测试")) == snapshot, "重放结果一致")
+const _, gapError = writeTextNew(root + "/events/" + String(db.seq + 1) + ".json", "{}")
+if gapError != null { throw gapError }
+let gap = ""
+try { load(root, "/work", "测试") } catch (err) { gap = String(err) }
+expect(gap.indexOf("事件缺失") >= 0, "缺号时报错")
+
+// 12. 自动化安全与防静默卡死不变量
+fresh("hardening")
+expect(!load(root, "/work", "测试").bindSeen, "新工作区 bindSeen 为 false")
+bind("dev"); bind("test"); bind("review")
+expect(load(root, "/work", "测试").bindSeen, "绑定后 bindSeen 为 true")
+// override 不能绕过 permission
+put({ kind: "goal.propose", title: "权限边界", brief: "", refs: noRefs, steps: [step("dev", none), step("test", first), step("review", second)], autoStart: true })
+const pAtt = begin("S1", "step", "dev", "t0")
+const pEnd = ending(pAtt, "permission", "t0")
+pEnd.permRequest = { kind: "network", scope: "api", why: "测试" }
+put(pEnd)
+reject({ kind: "step.accept", stepId: "S1", note: "强制跳过", override: true }, "/allow")
+reject({ kind: "ask.resolve", stepId: "S1", action: "retry", text: "" }, "/allow")
+put({ kind: "ask.resolve", stepId: "S1", action: "deny", text: "拒绝" })
+reject({ kind: "ask.resolve", stepId: "S1", action: "answer", text: "强答" }, "普通提问")
+put({ kind: "ask.resolve", stepId: "S1", action: "retry", text: "" })
+expect(hasReviewAfter(load(root, "/work", "测试"), "S1"), "S1 下游存在 review")
+// verify 产生新文件后 review 仍有效（Opus #4）
+put({ kind: "config", key: "verify", value: "cargo test" })
+db = complete("S1", "dev", "t1")
+db = finish(begin("S2", "verify", "test", "t1"), "done", "t1_lock")
+db = finish(begin("S3", "step", "review", "t1_lock"), "done", "t1_lock")
+expect(isFresh(db, "S3") && db.goals[db.goalIds[0]].state == "done", "核验生成新文件后审核基于核验后树应有效")
+// verify 与 dev 互斥（Codex）
+put({ kind: "goal.propose", title: "互斥", brief: "", refs: noRefs, steps: [step("dev", none), step("test", none)], autoStart: true })
+expect(actionText(load(root, "/work", "测试")) == "step:S4;", "verify 与 dev 互斥，不同时启动")
+// startRelease=true 启动前置，release 仍需授权；release 授权一次性消费
+put({ kind: "config", key: "release", value: "make ship" })
+put({ kind: "goal.propose", title: "带发布自动推进", brief: "", refs: noRefs, steps: [step("dev", none), step("release", first)], autoStart: true, startRelease: true })
+db = load(root, "/work", "测试")
+expect(db.goals[db.goalIds[2]].state == "active" && db.steps["S7"].role == "release", "startRelease 自动启动前置步骤")
+complete("S6", "dev", "t2")
+put({ kind: "ask.resolve", stepId: "S7", action: "allow" })
+const relRun = begin("S7", "release", "release", "t2")
+db = load(root, "/work", "测试")
+expect(db.steps["S7"].grants.length == 0, "发布授权启动时一次性消费")
+put({ kind: "attempt.stop", attemptId: relRun })
+const relStop = ending(relRun, "failed", "t2")
+relStop.stopped = true
+db = put(relStop).db
+expect(db.attempts[relRun].stopped && !JSON.has(db.patterns, "run:release:fail"), "用户中止记录 stopped 且不污染失败模式")
+// stallReasons 诊断
+fresh("stalled")
+put({ kind: "goal.propose", title: "离线卡住", brief: "", refs: noRefs, steps: [step("dev", none)], autoStart: true })
+expect(stallReasons(load(root, "/work", "测试")).length == 1, "active 但角色离线应给出停滞原因")
+
+// 13. 深度审计回归：上游返工失效发布授权、override 禁提前放行、stop/verify 竞态、换端失效权限戳、排队不误报停滞
+fresh("audit")
+bind("dev"); bind("review")
+put({ kind: "config", key: "release", value: "make ship" })
+put({ kind: "goal.propose", title: "发布失效", brief: "", refs: noRefs, steps: [step("dev", none), step("release", first)], autoStart: true, startRelease: true })
+complete("S1", "dev", "t1")
+put({ kind: "hold", target: "S2", note: "稍等" })
+put({ kind: "ask.resolve", stepId: "S2", action: "allow" })
+put({ kind: "step.redo", stepId: "S1", reason: "上游重做", auto: false })
+complete("S1", "dev", "t2")
+put({ kind: "resume", target: "S2" })
+db = load(root, "/work", "测试")
+expect(!canStart(db, "S2").ok && openAsks(db)[0] == "S2", "上游返工后旧发布授权必须失效")
+// override 不能提前放行尚未完成的新版上游
+put({ kind: "goal.propose", title: "提前放行", brief: "", refs: noRefs, steps: [step("dev", none), step("review", first)], autoStart: true })
+complete("S3", "dev", "t3")
+finish(begin("S4", "step", "review", "t3"), "review_fail", "t3")
+put({ kind: "step.redo", stepId: "S3", reason: "返工", auto: true })
+reject({ kind: "step.accept", stepId: "S4", note: "强行放行", override: true }, "前置步骤尚未完成")
+// stop 后不能按 done 收尾
+const stopRun = begin("S3", "step", "dev", "t3")
+put({ kind: "attempt.stop", attemptId: stopRun })
+reject(ending(stopRun, "done", "t4"), "已被用户中止")
+put(ending(stopRun, "failed", "t3"))
+// stepStamp 绑定执行端
+const stampBefore = stepStamp(load(root, "/work", "测试"), "S4")
+put({ kind: "bind", role: "review", provider: "codex", model: "" })
+expect(stepStamp(load(root, "/work", "测试"), "S4") != stampBefore, "换端后 stepStamp 必须变化")
+// 运行中关闭 verify 仍保持工作区互斥，且改命令后旧 verify 不能按 done 收尾
+put({ kind: "config", key: "verify", value: "true" })
+put({ kind: "goal.propose", title: "核验互斥", brief: "", refs: noRefs, steps: [step("test", none), step("dev", none)], autoStart: true })
+const vRun = begin("S5", "verify", "test", "t3")
+put({ kind: "config", key: "verify", value: "none" })
+expect(!canStart(load(root, "/work", "测试"), "S6").ok, "运行中关闭 verify 仍不得提前释放工作区互斥")
+reject(ending(vRun, "done", "t3"), "命令配置已更改")
+put(ending(vRun, "failed", "t3"))
+// 正常排队等工作区不误报 stall
+const busyDev = begin("S6", "step", "dev", "t3")
+put({ kind: "goal.propose", title: "排队目标", brief: "", refs: noRefs, steps: [step("dev", none)], autoStart: true })
+expect(stallReasons(load(root, "/work", "测试")).length == 0, "正常等待其他目标释放工作区不算停滞")
+put(ending(busyDev, "done", "t5"))
+
+// 14. 任务连续性：目标顺序衔接（after）、等待不报停滞、总管/步骤上下文传承与续跑不丢上轮记录
+fresh("continuity")
+bind("dev"); bind("review")
+put({ kind: "goal.propose", title: "第一阶段接口", brief: "实现接口", refs: noRefs, steps: [step("dev", none)], autoStart: true })
+const g1Id = load(root, "/work", "测试").goalIds[0]
+put({ kind: "goal.propose", title: "第二阶段前端", brief: "对接接口", refs: noRefs, after: g1Id, steps: [step("dev", none)], autoStart: true })
+const dbCont1 = load(root, "/work", "测试")
+const g2Id = dbCont1.goalIds[1]
+expect(goalBlocker(dbCont1, g2Id) == g1Id && !canStart(dbCont1, "S2").ok, "G2 应等待前序目标 G1 完成")
+expect(stallReasons(dbCont1).length == 0, "等待前序目标 G1 不应误报停滞卡片")
+// 模拟 S1 先失败一次再重跑：即使 attempt.start 覆写了 lastAttemptId，resumeBlock 仍应包含上轮失败摘要
+const failA1 = begin("S1", "step", "dev", "t0")
+const failEv = ending(failA1, "failed", "t0")
+failEv.summary = "已改完半数路由文件"
+failEv.askText = "编译超时"
+put(failEv)
+put({ kind: "ask.resolve", stepId: "S1", action: "retry", text: "只修复剩余报错" })
+const runA2 = begin("S1", "step", "dev", "t0")
+const resumePrompt = buildStepPrompt(load(root, "/work", "测试"), "S1", "nonce123")
+expect(resumePrompt.indexOf("续跑与上轮记录") >= 0 && resumePrompt.indexOf("已改完半数路由文件") >= 0, "续跑提示词应保留上一轮成果摘要")
+const doneEv1 = ending(runA2, "done", "t1")
+doneEv1.summary = "已完成登录接口并导出路由"
+put(doneEv1)
+const dbCont2 = load(root, "/work", "测试")
+expect(goalBlocker(dbCont2, g2Id) == "" && canStart(dbCont2, "S2").ok, "G1 完成后 G2 应自动解除等待并可启动")
+const turnPrompt = buildTurnPrompt(dbCont2, noRefs, "nonce456")
+expect(turnPrompt.indexOf("已完成登录接口并导出路由") >= 0, "总管上下文应感知最近已完成目标的最终成果")
+const g2Prompt = buildStepPrompt(dbCont2, "S2", "nonce789")
+expect(g2Prompt.indexOf("承接前序目标 " + g1Id) >= 0 && g2Prompt.indexOf("已完成登录接口并导出路由") >= 0, "G2 步骤提示词应自动继承 G1 成果")
+
+// 15. 三方联合审计回归：after 不存在拒绝、dev→dev→review 返工联动、密集 DAG 记忆化、取消目标禁返工
+fresh("triparty")
+bind("dev"); bind("review")
+reject({ kind: "goal.propose", title: "悬空依赖", brief: "", refs: noRefs, after: "G999", steps: [step("dev", none)], autoStart: true }, "前序目标不存在")
+const ddr = [step("dev", none), step("dev", first), step("review", second)]
+put({ kind: "goal.propose", title: "双开发审核", brief: "", refs: noRefs, steps: ddr, autoStart: true })
+complete("S1", "dev", "t1")
+complete("S2", "dev", "t2")
+put({ kind: "step.redo", stepId: "S1", reason: "重做第一步", auto: false })
+complete("S1", "dev", "t3")
+expect(actionText(load(root, "/work", "测试")).indexOf("redo_stale:S2;") >= 0, "S1 返工完成后下游 S2 dev 应自动重跑而非停滞")
+put({ kind: "goal.cancel", goalId: load(root, "/work", "测试").goalIds[0], reason: "取消" })
+reject({ kind: "step.redo", stepId: "S1", reason: "重做", auto: false }, "已取消")
+// 16 步密集全连接 DAG 记忆化校验应毫秒级完成
+fresh("densedag")
+let denseJson = "["
+for i in 0..16 {
+    const dep: i32[] = []
+    for j in 0..i { dep.push(j) }
+    if i > 0 { denseJson += "," }
+    denseJson += JSON.stringify({ role: "plan", text: "步" + String(i), needs: dep })
+}
+denseJson += "]"
+put({ kind: "goal.propose", title: "密集DAG", brief: "", refs: noRefs, steps: JSON.parse(denseJson), autoStart: true })
+for i in 0..16 {
+    put({ kind: "step.accept", stepId: "S" + String(i + 1), note: "完成", override: false })
+}
+expect(load(root, "/work", "测试").goals.G1.state == "done", "16步全连接DAG应记忆化快速结算完成")
+
+const status, cleanError = runProcess("/bin/rm", ["-rf", temp])
+if cleanError != null { throw cleanError }
+if status != 0 { throw "无法清理 " + temp }
+print("v2 核心全部通过，检查数 " + String(checks))

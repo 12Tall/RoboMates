@@ -1,0 +1,245 @@
+// 在项目根目录执行 jx run tests/p1.jx -- /absolute/path/to/jx
+// 覆盖 RUNTIME、FLOW、GUARD、SCHEDULE 四项 P1 功能。模型均为离线替身。
+import { makeDir, readText } from "std.fs"
+import { currentDir, processId, runProcess } from "std.os"
+import { arg, argCount } from "std.process"
+import { monotonicNanos } from "std.time"
+
+if argCount() != 1 { throw "请传入 jx 的绝对路径" }
+const raw, argError = arg(0)
+if argError != null { throw argError }
+const jx = raw
+if jx.indexOf("/") != 0 { throw "请传入 jx 的绝对路径" }
+const here, cwdError = currentDir()
+if cwdError != null { throw cwdError }
+const repo = here
+const temp = "/tmp/robomates-p1-" + String(processId()) + "-" + String(monotonicNanos())
+let home = temp + "/none"
+let checks = 0
+
+fn must(program: string, args: string[]) {
+    const status, err = runProcess(program, args)
+    if err != null { throw err }
+    if status != 0 { throw "准备失败 " + program + " " + JSON.stringify(args) }
+}
+
+fn mkdir(path: string) {
+    const _, err = makeDir(path)
+    if err != null { throw path + " " + err }
+}
+
+fn capture(args: string[], success: bool): string {
+    checks += 1
+    const out = temp + "/out-" + String(checks)
+    const argv: string[] = ["-C", temp, "PATH=" + temp + "/bin", "HOME=" + temp,
+        "/bin/sh", "-c", "out=$1; shift; exec \"$@\" >\"$out\" </dev/null", "test", out, jx, "run", temp + "/src/main.jx", "--", "--home", home]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/usr/bin/env", argv)
+    if err != null { throw err }
+    if (status == 0) != success { throw "退出码不符 " + JSON.stringify(args) + " → " + String(status) }
+    const body, failure = readText(out, 16777216)
+    if failure != null { throw failure }
+    return body
+}
+
+fn ok(args: string[]): string { return capture(args, true) }
+fn no(args: string[]): string { return capture(args, false) }
+fn show(id: string) { return JSON.parse(ok(["show", id])) }
+fn expect(id: string, state: string) {
+    const t = show(id)
+    if t.state != state { throw "#" + id + " 期望 " + state + "，实得 " + t.state }
+    return t
+}
+fn has(text: string, needle: string) {
+    if text.indexOf(needle) < 0 { throw "缺少 " + needle + "：" + text }
+}
+fn fresh(name: string) {
+    home = temp + "/home-" + name
+    ok(["init"])
+}
+
+mkdir(temp)
+mkdir(temp + "/bin")
+must("/bin/cp", ["-r", repo + "/src", temp + "/src"])
+must(jx, ["build", repo + "/tests/provider.jx", "-o", temp + "/bin/provider"])
+const providers: string[] = ["pi", "agy", "claude", "codex"]
+for i in 0..providers.length { must("/bin/ln", ["-s", "provider", temp + "/bin/" + providers[i]]) }
+
+// 1. RUNTIME
+fresh("runtime")
+const cfg = JSON.parse(ok(["config"]))
+if cfg.fallback != "" || cfg.autofallback != "off" || cfg.maxruns != 0 || cfg.isolate != "off" { throw "运行默认值错误" }
+
+no(["config", "fallback", "offline"])
+no(["config", "fallback", "pi:"])
+no(["config", "fallback", "unknown"])
+no(["config", "autofallback", "yes"])
+no(["config", "maxruns", "10001"])
+no(["config", "isolate", "maybe"])
+
+ok(["bind", "dev", "pi"])
+ok(["config", "fallback", "codex:backup"])
+
+const rid = JSON.parse(ok(["add", "测试失败 测试备用"])).id
+ok(["approve", rid, "dev"])
+no(["run", rid])
+
+const failedRun = expect(rid, "failed")
+if failedRun.run.fallbackUsed { throw "未经授权转发" }
+
+ok(["reopen", rid, failedRun.version, "重试"])
+ok(["config", "autofallback", "on"])
+ok(["approve", rid, "dev"])
+ok(["run", rid])
+
+const recovered = expect(rid, "reported")
+if !recovered.run.fallbackUsed || recovered.run.provider != "codex" || recovered.run.primary.exit != 7 {
+    throw "备用执行证据错误"
+}
+if recovered.run.bytesIn <= 0 || recovered.run.bytesOut <= 0 { throw "字节统计错误" }
+
+const stats = JSON.parse(ok(["metrics"]))
+if stats.total != 2 || stats.success != 1 || stats.failed != 1 || stats.failRate != 50.0 || stats.fallbackCount != 1 {
+    throw "历史统计错误"
+}
+has(ok(["doctor"]), "fallbackCount")
+
+ok(["config", "maxruns", "2"])
+const blocked = JSON.parse(ok(["add", "开发下一项"])).id
+ok(["approve", blocked, "dev"])
+no(["run", blocked])
+expect(blocked, "approved")
+ok(["config", "maxruns", "0"])
+ok(["run", blocked])
+
+// 2. FLOW
+fresh("flow")
+ok(["add", "开发登录功能", "login"])
+no(["split", "1", ""])
+no(["split", "1", "dev,dev"])
+no(["split", "1", "dev,,test"])
+no(["split", "1", "dev,unknown"])
+
+const parent = JSON.parse(ok(["split", "1", "design,dev,test,review,release"]))
+if parent.state != "split" || parent.children.length != 5 { throw "拆分结果错误" }
+
+const first = parent.children[0]
+const second = parent.children[1]
+const child = show(second)
+if child.agent != "dev" || child.source != "1" || child.topic != "login" || child.requires[0] != first {
+    throw "来源或依赖错误"
+}
+
+no(["approve", "1"])
+no(["split", "1", "design,dev"])
+ok(["approve", first])
+no(["split", first, "dev,test"])
+ok(["approve", second])
+no(["run", second])
+ok(["run", first])
+ok(["done", first, "设计已验收"])
+ok(["run", second])
+has(show(second).result, "设计已验收")
+
+fresh("flow-waiting")
+ok(["add", "开发注册"])
+ok(["ask", "1", "需要短信验证吗？"])
+const waitingParent = JSON.parse(ok(["split", "1", "dev,test"]))
+const waitingChild = waitingParent.children[0]
+expect(waitingChild, "waiting")
+no(["approve", waitingChild])
+
+// 3. GUARD
+fresh("guard")
+ok(["config", "isolate", "on"])
+ok(["bind", "dev", "codex"])
+ok(["bind", "test", "codex"])
+ok(["bind", "review", "codex"])
+ok(["bind", "release", "codex"])
+
+const g1 = JSON.parse(ok(["add", "测试目录 开发任务"])).id
+const g2 = JSON.parse(ok(["add", "测试判定 测试工作"])).id
+const g3 = JSON.parse(ok(["add", "测试判定 审核工作"])).id
+const g4 = JSON.parse(ok(["add", "发布版本"])).id
+ok(["after", g2, g1])
+ok(["after", g3, g2])
+ok(["after", g4, g3])
+
+ok(["approve", g1, "dev"])
+ok(["run", g1])
+has(show(g1).result, "/work/task-" + g1)
+ok(["done", g1, "开发完成"])
+
+// test 未通过时发布被拦截
+ok(["approve", g2, "test"])
+ok(["run", g2])
+no(["done", g2, "不能直接验收"])
+ok(["override", g2, "例外放行测试"])
+
+// 只有 test 没有 review 时发布仍被拦截
+ok(["approve", g4, "release"])
+const g5 = JSON.parse(ok(["add", "仅测发布"])).id
+ok(["after", g5, g2])
+ok(["approve", g5, "release"])
+no(["run", g5])
+
+// review 通过后 g4 可以发布
+ok(["approve", g3, "review"])
+ok(["run", g3])
+ok(["override", g3, "复核放行"])
+ok(["run", g4])
+ok(["done", g4, "发布完成"])
+
+// clean 仅删除指定任务目录，不影响其他任务目录和事件
+const g7 = JSON.parse(ok(["add", "测试目录 另一任务"])).id
+ok(["approve", g7, "dev"])
+ok(["run", g7])
+no(["clean", g1, "   "])
+ok(["clean", g1, "清理临时工作目录"])
+const _, miss1 = runProcess("/usr/bin/test", ["-d", home + "/work/task-" + g1])
+if miss1 == 0 { throw "task-1 目录未清理" }
+const keep7, err7 = runProcess("/usr/bin/test", ["-d", home + "/work/task-" + g7])
+if err7 != null { throw err7 }
+if keep7 != 0 { throw "task-7 目录被误删" }
+show(g1)
+
+// 4. SCHEDULE
+fresh("schedule")
+ok(["bind", "dev", "codex"])
+ok(["bind", "design", "codex"])
+const s1 = JSON.parse(ok(["add", "测试慢任务 任务甲"])).id
+const s2 = JSON.parse(ok(["add", "测试慢任务 任务乙"])).id
+no(["files", s1, "../secret"])
+no(["files", s1, "/etc/passwd"])
+no(["files", s1, "a,,b"])
+ok(["files", s1, "src/a,a..b.txt"])
+ok(["files", s2, "src"])
+ok(["approve", s1, "dev"])
+ok(["approve", s2, "design"])
+
+// 后台并发启动 s1，再立即启动冲突的 s2 -> s2 必须被文件互斥拦截
+const p1 = temp + "/bg1.out"
+const _, bgErr = runProcess("/bin/sh", ["-c",
+    "PATH=" + temp + "/bin HOME=" + temp + " " + jx + " run " + temp + "/src/main.jx -- --home " + home + " run " + s1 + " >" + p1 + " 2>&1 &"])
+if bgErr != null { throw bgErr }
+must("/bin/sleep", ["0.5"])
+no(["run", s2])
+must("/bin/sleep", ["2.2"])
+expect(s1, "reported")
+
+// 互不重叠的 src/a 与 src/ab 可以并发
+ok(["files", s2, "src/ab"])
+const s3 = JSON.parse(ok(["add", "测试慢任务 任务丙"])).id
+ok(["files", s3, "src/a"])
+ok(["approve", s3, "dev"])
+const _, bg2Err = runProcess("/bin/sh", ["-c",
+    "PATH=" + temp + "/bin HOME=" + temp + " " + jx + " run " + temp + "/src/main.jx -- --home " + home + " run " + s2 + " >/dev/null 2>&1 &"])
+if bg2Err != null { throw bg2Err }
+must("/bin/sleep", ["0.5"])
+ok(["run", s3])
+must("/bin/sleep", ["2.2"])
+expect(s2, "reported")
+expect(s3, "reported")
+
+must("/bin/rm", ["-rf", temp])
+print("P1 功能（RUNTIME、FLOW、GUARD、SCHEDULE）全部通过，检查数 " + String(checks))

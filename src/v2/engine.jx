@@ -1,0 +1,710 @@
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { utf8Length } from "std.unicode"
+import { detectProviders } from "../doctor"
+import { append, load, refresh } from "./log"
+import { effectiveBinding } from "./model"
+import { canStart, defaultAfter, effectiveStepBinding, expectedReleaseTree, hasReviewAfter, nextActions, stepStamp, whole } from "./policy"
+import { makeNonce, parseTail, validateTurnSchema } from "./protocol"
+import { buildStepPrompt, buildTurnPrompt } from "./prompts"
+import { buildArgsAuto, grantEffectWith, invalidateProviderCaps } from "./adapters"
+import { changedFiles, judgeStep, snapshotTree } from "./evidence"
+import { surveyWorkspaceEnv } from "./env"
+import { isAlive, isStoppedMark, readExit, readFileTail, spawnAttempt, stopAttempt } from "./worker"
+
+fn ensureDir(path: string) {
+    const _, err = makeDir(path)
+    if err != null && err != "AlreadyExists" { throw path + "：" + err }
+}
+
+fn save(path: string, text: string) {
+    const _, err = writeTextNew(path, text)
+    if err != null { throw path + "：" + err }
+}
+
+fn commit(db, event) {
+    const saved = append(db.root, db.cwd, db.title, event)
+    refresh(db)
+    return saved.event
+}
+
+// runProcess 不提供文件描述符。辅助进程继承已经取得的 flock，收到管道通知
+// 或发现调用者退出时释放。管道上另加一把锁，让释放者能等到 engine.lock 已解锁。
+fn acquire(root: string): string {
+    ensureDir(root)
+    ensureDir(root + "/tmp")
+    const token = root + "/tmp/engine-" + String(processId()) + "-" + String(monotonicNanos())
+    const script = "set -e; umask 077; exec 9>>\"$1/engine.lock\"\n" +
+        "flock -n 9 || exit 2\n" +
+        "mkfifo -- \"$2\"; exec 8<>\"$2\"; flock -n 8\n" +
+        "( while [[ -d /proc/$3 ]] && ! read -r -t 1 -u 8; do :; done\n" +
+        "  flock -u 9; rm -f -- \"$2\" ) </dev/null >/dev/null 2>&1 &"
+    const code, err = runProcess("/bin/bash", ["-c", script, "engine", root, token, String(processId())])
+    if err != null { throw err }
+    if code == 2 { return "" }
+    if code != 0 { throw "无法获取引擎锁" }
+    return token
+}
+
+fn release(token: string) {
+    const script = "test -p \"$1\" || exit 0; exec 8<>\"$1\"; echo >&8; flock -w 2 8"
+    const _, _ = runProcess("/bin/bash", ["-c", script, "unlock", token])
+}
+
+fn field(obj, key: string): string {
+    if !JSON.has(obj, key) || obj[key] == null { return "" }
+    return String(obj[key])
+}
+
+fn quoted(db, ids: string[], quote: string): bool {
+    let blank = true
+    for i in 0..quote.length {
+        if " \r\n\t".indexOf(quote[i]) < 0 { blank = false; break }
+    }
+    if blank { return false }
+    for i in 0..db.messages.length {
+        const m = JSON.parse(db.messages[i])
+        for j in 0..ids.length {
+            if m.id == ids[j] && m.text.indexOf(quote) >= 0 { return true }
+        }
+    }
+    return false
+}
+
+// 授权、验收与例外放行均由用户命令处理。
+fn turnAction(db, attempt, data) {
+    const schemaErr = validateTurnSchema(data)
+    if schemaErr != "" { throw schemaErr }
+    const action = field(data, "action")
+    if action == "propose" {
+        const autoStart = db.config.autoStart == "on" && JSON.has(data, "explicit") &&
+            data.explicit == true && quoted(db, attempt.msgIds, field(data, "quote"))
+        if !JSON.has(data, "steps") || JSON.stringify(data.steps)[0] != "[" { throw "缺少步骤列表" }
+        let afterGoal = field(data, "after")
+        if afterGoal != "" && (!JSON.has(db.goals, afterGoal) || db.goals[afterGoal].state == "cancelled") { afterGoal = "" }
+        if afterGoal == "" { afterGoal = defaultAfter(db, data.steps) }
+        // startRelease=true 允许含发布步骤的目标自动推进前置开发/测试/审核，仍停在发布授权前。
+        commit(db, { kind: "goal.propose", title: field(data, "title"), brief: field(data, "brief"),
+            refs: attempt.msgIds, after: afterGoal, steps: data.steps, autoStart, startRelease: autoStart })
+    } else if action == "start_goal" {
+        if db.config.autoStart != "on" { throw "当前 autoStart=off，请由用户执行 /go 启动目标" }
+        if !quoted(db, attempt.msgIds, field(data, "quote")) { throw "启动目标须引用用户本轮原话" }
+        commit(db, { kind: "goal.start", goalId: field(data, "goalId") })
+    } else if action == "answer" {
+        const q = field(data, "quote")
+        if !quoted(db, attempt.msgIds, q) { throw "代为回答须引用用户本轮原话" }
+        const stepId = field(data, "stepId")
+        if !JSON.has(db.steps, stepId) { throw "步骤不存在 " + stepId }
+        const ask = db.steps[stepId].ask
+        if ask == null || ask.kind != "question" { throw "只能回答普通提问" }
+        const rawText = field(data, "text")
+        // 防止总管把用户原话改写成相反意思：只有 text 确为本轮原话子串时才采用，否则直接传递用户原话。
+        let userFull = q
+        for i in 0..db.messages.length {
+            const m = JSON.parse(db.messages[i])
+            for j in 0..attempt.msgIds.length {
+                if m.id == attempt.msgIds[j] && m.text.indexOf(q) >= 0 { userFull = String(m.text); break }
+            }
+        }
+        const answerText = (rawText != "" && quoted(db, attempt.msgIds, rawText)) ? rawText : userFull
+        commit(db, { kind: "ask.resolve", stepId, action: "answer", text: answerText })
+    } else if action == "retry" {
+        if !quoted(db, attempt.msgIds, field(data, "quote")) { throw "重试动作须引用用户本轮原话" }
+        const stepId = field(data, "stepId")
+        if !JSON.has(db.steps, stepId) { throw "步骤不存在 " + stepId }
+        if db.steps[stepId].role == "release" { throw "总管不能代为重试发布步骤" }
+        const ask = db.steps[stepId].ask
+        if ask == null || ask.kind != "failure" { throw "只能代为重试失败或超时的步骤" }
+        commit(db, { kind: "ask.resolve", stepId, action: "retry", text: field(data, "note") })
+    } else { throw "不支持的对话动作 " + action }
+}
+
+fn endEvent(db, a, code: i32, treeAfter: string) {
+    const changes = changedFiles(db.cwd, a.treeBefore, treeAfter, 24)
+    const noOpts: string[] = []
+    return { kind: "attempt.end", attemptId: a.id, exit: code, timedOut: code == 124 || code == 137,
+        treeAfter, changes, outcome: "failed", level: "verified", verdict: "", summary: "", askText: "", options: noOpts, permRequest: null,
+        inputRevs: a.inputRevs, note: "", msgText: "", stopped: false, keepMsgs: false }
+}
+
+// 统计某个目标下累计执行次数，防止自动重试/返工进入无限循环。
+fn goalAttemptCount(db, goalId: string): i32 {
+    let n = 0
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.stepId != "" && JSON.has(db.steps, a.stepId) && db.steps[a.stepId].goalId == goalId { n += 1 }
+    }
+    return n
+}
+
+// 自动选择可用的异构备用端（用于 fallback=auto）。审核角色优先避开上游 dev 的执行端。
+fn pickAutoFallback(db, step, failedProvider: string): string {
+    const avail = detectProviders()
+    let avoidDev = ""
+    if step != null && step.role == "review" {
+        for i in 0..step.needs.length {
+            const ps = db.steps[step.needs[i]]
+            if ps != null && ps.lastAttemptId != "" && JSON.has(db.attempts, ps.lastAttemptId) {
+                avoidDev = String(db.attempts[ps.lastAttemptId].provider)
+            }
+        }
+    }
+    const order: string[] = ["claude", "codex", "agy", "pi"]
+    // 先选既不同于失败端、又不同于 dev 端的执行端
+    for i in 0..order.length {
+        const p = order[i]
+        if p == failedProvider || (avoidDev != "" && p == avoidDev) { continue }
+        for j in 0..avail.length {
+            if avail[j] == p { return p == "claude" ? "claude:opus" : p }
+        }
+    }
+    // 退而求其次：只要不同于失败端即可
+    for i in 0..order.length {
+        const p = order[i]
+        if p == failedProvider { continue }
+        for j in 0..avail.length {
+            if avail[j] == p { return p == "claude" ? "claude:opus" : p }
+        }
+    }
+    return ""
+}
+
+// 若步骤依赖特定端的授权（claude 精确 shell，或仅在 codex 写角色下生效的 network），防止换端导致静默失权或扩权。
+fn fallbackCompat(step, fromProvider: string, targetSpec: string): bool {
+    const at = targetSpec.indexOf(":")
+    const prov = at < 0 ? targetSpec : targetSpec.slice(0, at)
+    for i in 0..step.grants.length {
+        const g = JSON.parse(step.grants[i])
+        if g.kind == "shell" && prov != "claude" { return false }
+        if g.kind == "network" && fromProvider != "codex" && prov == "codex" { return false }
+    }
+    return true
+}
+
+// 由执行历史判断本版是否仅有一次模型执行且失败（且非用户中止、未达目标循环上限）。重启、暂停或排队不会重置次数。
+fn fallbackFor(db, step): string {
+    if db.config.fallback == "" || step.role == "release" || step.lastAttemptId == "" { return "" }
+    if goalAttemptCount(db, step.goalId) >= 12 { return "" }
+    const last = db.attempts[step.lastAttemptId]
+    if last.kind != "step" || last.state != "failed" || last.rev != step.rev || last.stopped || last.stopRequested { return "" }
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.id == last.id {
+            const spec = db.config.fallback == "auto" ? pickAutoFallback(db, step, String(last.provider)) : db.config.fallback
+            if spec == "" { return "" }
+            return fallbackCompat(step, String(last.provider), spec) ? spec : ""
+        }
+        // 只把同版本中曾经 failed 的旧执行计为已尝试备用，答复提问或自动授权后再失败仍可切换备用端。
+        if a.stepId == step.id && a.rev == step.rev && a.state == "failed" { return "" }
+    }
+    return ""
+}
+
+// 查找本步骤同一版本下最早一次真正产生过工作区改动的连续基线：
+// 必须满足相邻 attempt 工作树连续（无外部改动插入）且至少一次本步骤执行自身改过代码树。
+fn revInitialTreeBefore(db, step, currentAttempt): string {
+    let first = ""
+    let lastAfter = ""
+    let anyChanged = false
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.id == currentAttempt.id { break }
+        if a.stepId == step.id && a.rev == step.rev && a.treeBefore != "" && a.treeAfter != "" {
+            if first == "" {
+                first = String(a.treeBefore)
+                lastAfter = String(a.treeAfter)
+                anyChanged = (a.treeBefore != a.treeAfter)
+            } else if String(a.treeBefore) == lastAfter {
+                lastAfter = String(a.treeAfter)
+                if a.treeBefore != a.treeAfter { anyChanged = true }
+            } else {
+                // 两次执行之间出现外部修改，重置连续链
+                first = String(a.treeBefore)
+                lastAfter = String(a.treeAfter)
+                anyChanged = (a.treeBefore != a.treeAfter)
+            }
+        } else if first != "" && a.stepId != "" && a.stepId != step.id && a.treeBefore != "" && a.treeAfter != "" && a.treeBefore != a.treeAfter {
+            first = ""
+            lastAfter = ""
+            anyChanged = false
+        }
+    }
+    if !anyChanged || first == "" || lastAfter != String(currentAttempt.treeBefore) { return "" }
+    return first
+}
+
+fn canRetryTurn(db, a): bool {
+    if a.stopped || a.stopRequested { return false }
+    for i in 0..a.msgIds.length {
+        const mid = String(a.msgIds[i])
+        if JSON.has(db.turnRetries, mid) && whole(db.turnRetries[mid]) >= 1 { return false }
+    }
+    return true
+}
+
+fn hasGrantKind(step, kind: string): bool {
+    for i in 0..step.grants.length {
+        try {
+            const g = JSON.parse(step.grants[i])
+            if String(g.kind) == kind { return true }
+        } catch (_) {}
+    }
+    return false
+}
+
+fn recordEnd(db, a, event, notices: string[], allowFallback: bool) {
+    const saved = commit(db, event)
+    // 步骤或核验完成后，若项目清单/Git 分支发生变化则自动增量更新项目与工具画像。
+    if event.outcome == "done" && (a.kind == "step" || a.kind == "verify") {
+        try { const _ = surveyWorkspaceEnv(db.root, db.cwd, db, false) } catch (_) {}
+    }
+    // 运行中被用户用 /no 中途纠偏：进程收尾后自动按新意见重做，不触发备用重试也不污染失败统计。
+    if a.kind == "step" && JSON.has(db.attempts, a.id) {
+        const curA = db.attempts[a.id]
+        const redoNote = JSON.has(curA, "redoReason") ? String(curA.redoReason) : ""
+        if redoNote != "" {
+            const step = db.steps[a.stepId]
+            if step != null && step.state == "needs_user" && db.goals[step.goalId].state == "active" {
+                commit(db, { kind: "step.redo", stepId: step.id, reason: redoNote, auto: false })
+                notices.push(step.id + " 已按你的新意见自动重新修改：" + redoNote)
+                return
+            }
+        }
+    }
+    if a.kind == "step" && event.outcome == "permission" && !event.stopped && String(db.config.perm) == "auto" {
+        const step = db.steps[a.stepId]
+        if step.state == "needs_user" && step.role != "release" && step.version == String(saved.seq) &&
+           step.ask != null && step.ask.kind == "permission" && step.ask.request != null &&
+           goalAttemptCount(db, step.goalId) < 12 {
+            const rk = String(step.ask.request.kind)
+            const rs = String(step.ask.request.scope)
+            const allowWriteAuto = step.role == "dev" || step.role == "automation" || step.role == "test"
+            const effB = effectiveStepBinding(db, step)
+            const effect = grantEffectWith(String(effB.provider), String(step.role), step.grants, rk, rs)
+            const effective = effect != "" && effect.indexOf("不生效") < 0 && effect.indexOf("不支持") < 0 && effect.indexOf("不变") < 0
+            // 仅在授权对当前执行端真正生效、非 release、非只读角色越权写、且同类权限未自动授过时才自动放行，彻底杜绝空转循环。
+            if rk != "release" && (rk != "write" || allowWriteAuto) && effective && !hasGrantKind(step, rk) {
+                const grantJson = JSON.stringify({ kind: rk, scope: rs })
+                commit(db, {
+                    kind: "ask.resolve",
+                    stepId: step.id,
+                    action: "allow",
+                    text: "auto 模式自动授予工作区权限 " + rk + ":" + rs,
+                    grant: grantJson,
+                    scope: "goal",
+                    expect: stepStamp(db, step.id)
+                })
+                notices.push(step.id + " auto 模式已自动授权 " + rk + ":" + rs + "，继续执行")
+                return
+            }
+        }
+    }
+    if !allowFallback || a.kind != "step" || event.outcome != "failed" || event.stopped { return }
+    const step = db.steps[a.stepId]
+    if step.state != "needs_user" || step.version != String(saved.seq) { return }
+    const fallback = fallbackFor(db, step)
+    if fallback == "" { return }
+    // 仍由正常调度检查暂停、写互斥和并行上限，不改角色的长期绑定。
+    commit(db, { kind: "ask.resolve", stepId: step.id, action: "retry", autoFallback: true, text: "主端失败，自动改用备用端 " + fallback + " 重试一次", expect: stepStamp(db, step.id) })
+    notices.push(step.id + " 主端失败，已安排备用端 " + fallback + " 重试一次")
+}
+
+fn fail(db, a, code: i32, reason: string, notices: string[], allowFallback: bool) {
+    let tree = ""
+    if a.treeBefore != "" {
+        try { tree = snapshotTree(db.cwd, db.root + "/tmp") } catch (_) {}
+    }
+    const event = endEvent(db, a, code, tree)
+    const stopped = a.stopRequested || isStoppedMark(a.dir)
+    event.stopped = stopped
+    event.askText = stopped ? "已由用户手动中止" : reason
+    event.note = event.askText
+    if a.kind == "turn" {
+        if !stopped && allowFallback && canRetryTurn(db, a) {
+            event.keepMsgs = true
+            event.msgText = ""
+            notices.push("总管执行异常，正在自动重试一次…")
+        } else {
+            event.msgText = event.askText
+        }
+    }
+    recordEnd(db, a, event, notices, allowFallback && !stopped)
+    notices.push(a.id + " " + event.askText)
+}
+
+fn finishTurn(db, a, code: i32, tail, notices: string[]) {
+    const stopped = a.stopRequested || isStoppedMark(a.dir)
+    if stopped {
+        fail(db, a, code, "已由用户手动中止", notices, false)
+        return
+    }
+    if code != 0 || (!tail.found && tail.body == "") {
+        const why = code == 0 ? "执行端没有回复" : "执行端退出码 " + String(code)
+        fail(db, a, code, why + "，详见 " + a.errFile, notices, true)
+        return
+    }
+    const event = endEvent(db, a, code, "")
+    event.outcome = "done"
+    event.msgText = tail.body
+    if tail.found && !tail.valid {
+        event.outcome = "failed"
+        event.msgText += "\n对话动作无效：" + tail.error
+    }
+    // 先消费本轮消息，防止恢复时重复提交提案。
+    commit(db, event)
+    if event.msgText != "" { notices.push("🥕 " + event.msgText) }
+    if tail.valid {
+        try { turnAction(db, a, tail.data) }
+        catch (err) {
+            const msg = "对话动作未执行：" + String(err)
+            notices.push(msg)
+            try { commit(db, { kind: "message", role: "system", text: msg, attemptId: a.id }) } catch (_) {}
+        }
+    }
+}
+
+fn finish(db, a, code: i32, notices: string[]) {
+    let raw = ""
+    const readRaw, err = readText(a.outFile, 16777216)
+    if err != null {
+        if err == "InvalidUtf8" || err == "TooLarge" {
+            raw = readFileTail(a.outFile, 131072)
+        } else {
+            throw "无法读取执行结果 " + a.outFile + "：" + err
+        }
+    } else {
+        raw = readRaw
+    }
+    const command = a.kind == "verify" || a.kind == "release"
+    // 核验和发布只判断命令退出码，命令输出中的动作行一律视为普通文本。
+    const tail = command ? parseTail("", "") : parseTail(raw, a.nonce)
+    if a.kind == "turn" {
+        finishTurn(db, a, code, tail, notices)
+        return
+    }
+    const step = db.steps[a.stepId]
+    const tree = snapshotTree(db.cwd, db.root + "/tmp")
+    if step.state == "cancelled" {
+        const stopped = endEvent(db, a, code, tree)
+        stopped.askText = "目标已取消"
+        stopped.stopped = true
+        commit(db, stopped)
+        notices.push(a.stepId + " 已取消")
+        return
+    }
+    const userStopped = a.stopRequested || isStoppedMark(a.dir)
+    if userStopped {
+        const stopped = endEvent(db, a, code, tree)
+        stopped.outcome = "failed"
+        stopped.stopped = true
+        stopped.askText = "已由用户手动中止"
+        stopped.note = "用户手动中止"
+        recordEnd(db, a, stopped, notices, false)
+        notices.push(a.stepId + " 已由用户手动中止")
+        return
+    }
+    if command && code == 0 {
+        // model 按当前配置填写 evidence.command，配置改变后不能为新命令背书。
+        refresh(db)
+        const original, failure = readText(a.dir + "/prompt.txt", 16777216)
+        if failure != null { throw failure }
+        const current = a.kind == "verify" ? db.config.verify : db.config.release
+        if original != current { throw "执行期间命令配置已更改，请核对并重试" }
+    }
+    const result = judgeStep(db, step, a, tail, code, command ? raw : tail.body, tree)
+    const event = endEvent(db, a, code, tree)
+    event.outcome = result.outcome
+    event.verdict = result.verdict
+    event.summary = result.summary
+    event.askText = result.askText
+    event.options = result.options
+    event.permRequest = result.permRequest
+    event.note = result.note
+
+    // 引擎层安全放宽（不改 judgeStep 严格语义，不伪造 verified）：
+    // 1. dev 重试时沿用本版首次基线，避免首次已改代码导致重试被误判“没有代码变更”。
+    // 2. dev/automation 退出码 0 但漏写尾行（或非 Git 无法比对），若确有下游 review 把关，标为 reported 继续推进。
+    // 3. 模型 test 结论为 pass 且有下游 review 把关，标为 reported 继续推进（汇总仍诚实提示未实测）。
+    if event.outcome == "accept" && code == 0 {
+        const isWriter = step.role == "dev" || step.role == "automation"
+        const hasRev = hasReviewAfter(db, step.id)
+        const earlierBefore = isWriter ? revInitialTreeBefore(db, step, a) : ""
+        const changedFromInit = earlierBefore != "" && tree != "" && earlierBefore != tree
+        const changedNow = a.treeBefore != "" && tree != "" && a.treeBefore != tree
+        if isWriter && tail.found && tail.valid && tail.data != null && field(tail.data, "status") == "done" && changedFromInit {
+            event.outcome = "done"
+            event.level = "verified"
+            event.askText = ""
+            event.note = "本版重试期间检测到工作区改动"
+        } else if isWriter && hasRev && (changedNow || changedFromInit) && !tail.found {
+            event.outcome = "done"
+            event.level = "reported"
+            event.askText = ""
+            event.note = "未按格式交回，已检测到代码变更，交由下游审核确认"
+        } else if isWriter && hasRev && tail.found && tail.valid && tail.data != null && field(tail.data, "status") == "done" {
+            event.outcome = "done"
+            event.level = "reported"
+            event.askText = ""
+            event.note = (a.treeBefore == "" || tree == "")
+                ? "非 Git 工作区无法自动统计改动，交由下游审核确认"
+                : "未检测到当前工作区未提交改动（可能已提交或在其他目录），交由下游审核确认"
+        } else if step.role == "test" && hasRev && tail.found && tail.valid && tail.data != null && field(tail.data, "verdict") == "pass" {
+            event.outcome = "done"
+            event.level = "reported"
+            event.askText = ""
+            event.note = "模型测试结论通过（未运行核验命令），交由下游审核确认"
+        }
+    }
+
+    if code == 2 && a.kind != "verify" && a.kind != "release" {
+        invalidateProviderCaps(String(a.provider), db.root + "/tmp")
+    }
+    if event.outcome == "failed" {
+        if event.timedOut && tree != "" && a.treeBefore != "" && tree != a.treeBefore {
+            event.askText += "（工作区已有代码改动；用 /log " + step.id + " 查看过程，或调大 !timeout 后 /retry " + step.id + " 继续）"
+        }
+        event.askText += "，详见 " + a.errFile
+    }
+    if event.outcome != "done" && event.askText == "" { event.askText = event.summary }
+    // 完整成果始终在 out.txt，日志只保存摘要，避免超出单事件限制。
+    if utf8Length(event.summary) > 8192 { event.summary = "完整输出见 " + a.outFile }
+    if utf8Length(event.askText) > 8192 { event.askText = "完整输出见 " + a.outFile }
+    // 提交前重刷最新状态，防止 /stop 与成功收尾竞态。
+    refresh(db)
+    const latestA = db.attempts[a.id]
+    if latestA.stopRequested || isStoppedMark(a.dir) {
+        const stopped = endEvent(db, a, code, tree)
+        stopped.outcome = "failed"
+        stopped.stopped = true
+        stopped.askText = "已由用户手动中止"
+        stopped.note = "用户手动中止"
+        recordEnd(db, a, stopped, notices, false)
+        notices.push(a.stepId + " 已由用户手动中止")
+        return
+    }
+    recordEnd(db, a, event, notices, true)
+    const detail = event.outcome == "done" ? "已完成 " + event.summary : event.askText
+    notices.push(a.stepId + " " + detail)
+}
+
+fn recover(db, notices: string[]) {
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.state != "running" { continue }
+        let exit = readExit(a.dir)
+        if !exit.finished {
+            if isAlive(a.dir) {
+                if a.stopRequested || (a.stepId != "" && db.steps[a.stepId].state == "cancelled") { stopAttempt(a.dir) }
+                continue
+            }
+            // 探锁期间可能刚好发布了 exit。
+            exit = readExit(a.dir)
+        }
+        if !exit.finished {
+            fail(db, a, -1, "执行进程已中断，未找到退出码，请重试", notices, false)
+            continue
+        }
+        try { finish(db, a, exit.code, notices) }
+        catch (err) {
+            refresh(db)
+            if db.attempts[a.id].state == "running" { fail(db, a, exit.code, String(err), notices, false) }
+            else { throw err }
+        }
+    }
+}
+
+fn prepare(db, a) {
+    const file = a.dir + "/prompt.txt"
+    if a.kind == "verify" || a.kind == "release" {
+        const command = a.kind == "verify" ? db.config.verify : db.config.release
+        if command == "" { throw "请先配置 " + a.kind + " 命令" }
+        // prompt.txt 保留原命令供配置一致性校验，argv 合并 stderr 避免编译错误丢失。
+        save(file, command)
+        const argv: string[] = ["/bin/sh", "-c", "exec 2>&1; " + command]
+        return { argv, stdinFile: "", actualScope: a.kind }
+    }
+    const grants: string[] = []
+    let prompt = ""
+    if a.kind == "turn" {
+        prompt = buildTurnPrompt(db, a.msgIds, a.nonce)
+    } else {
+        const step = db.steps[a.stepId]
+        for i in 0..step.grants.length { grants.push(step.grants[i]) }
+        prompt = buildStepPrompt(db, a.stepId, a.nonce)
+    }
+    save(file, prompt)
+    return buildArgsAuto(a.provider, a.model, a.role, grants, file, String(db.config.perm), db.root + "/tmp")
+}
+
+fn start(db, action, notices: string[]) {
+    const stepId = field(action, "stepId")
+    const ids: string[] = []
+    let role = "intake"
+    let kind = action.kind
+    let before = ""
+    let snapErr = ""
+    if kind == "turn" {
+        for i in 0..action.msgIds.length { ids.push(action.msgIds[i]) }
+    } else {
+        if !canStart(db, stepId).ok { return }
+        role = db.steps[stepId].role
+        if role == "release" { kind = "release" }
+        try { before = snapshotTree(db.cwd, db.root + "/tmp") }
+        catch (err) { snapErr = String(err) }
+    }
+    let binding = kind == "step" ? effectiveStepBinding(db, db.steps[stepId]) : effectiveBinding(db, role)
+    if kind == "turn" && ids.length > 0 && JSON.has(db.turnRetries, ids[0]) && whole(db.turnRetries[ids[0]]) >= 1 && db.config.fallback != "" {
+        const fbSpec = db.config.fallback == "auto" ? pickAutoFallback(db, null, String(binding.provider)) : db.config.fallback
+        if fbSpec != "" {
+            const at = fbSpec.indexOf(":")
+            binding = { provider: at < 0 ? fbSpec : fbSpec.slice(0, at),
+                model: at < 0 ? "" : fbSpec.slice(at + 1, fbSpec.length) }
+        }
+    }
+    if kind == "step" && db.steps[stepId].autoFallback {
+        const fallback = fallbackFor(db, db.steps[stepId])
+        if fallback != "" {
+            const at = fallback.indexOf(":")
+            binding = { provider: at < 0 ? fallback : fallback.slice(0, at),
+                model: at < 0 ? "" : fallback.slice(at + 1, fallback.length) }
+        }
+    }
+    if kind == "release" {
+        const wantTree = expectedReleaseTree(db, db.steps[stepId])
+        if wantTree != "" && before != "" && before != wantTree {
+            notices.push(stepId + " 审核授权后工作区代码发生变化，已拦截发布，请重新审核并授权")
+            return
+        }
+    }
+    const command = kind == "verify" || kind == "release"
+    const cmdText = kind == "verify" ? String(db.config.verify) : (kind == "release" ? String(db.config.release) : "")
+    const provider = command ? "shell" : binding.provider
+    const model = command ? "" : binding.model
+    const nonce = makeNonce(db.seq, monotonicNanos())
+    const dir = db.root + "/attempts/A" + String(db.seq) + "-" + nonce
+    let event = null
+    try {
+        event = commit(db, { kind: "attempt.start", kindTag: kind, stepId, msgIds: ids,
+            nonce, provider, model, role, dir, outFile: dir + "/out.txt", errFile: dir + "/err.txt", treeBefore: before, command: cmdText })
+    } catch (_) {
+        // 并发 /hold、/cancel 或配置变动导致不再可启动，本轮安全跳过。
+        return
+    }
+    const a = db.attempts["A" + String(event.seq)]
+    if snapErr != "" {
+        // 快照失败记录为明确失败，避免无事件静默空转。
+        fail(db, a, -1, "快照失败：" + snapErr, notices, false)
+        return
+    }
+    try {
+        ensureDir(db.root + "/attempts")
+        const _, err = makeDir(dir)
+        if err != null { throw dir + "：" + err }
+        const spec = prepare(db, a)
+        // 启动前再次检查是否已被用户中止或取消，堵住 attempt.start 到 spawn 之间的竞态窗口。
+        refresh(db)
+        const curA = db.attempts[a.id]
+        if curA.stopRequested || (stepId != "" && db.steps[stepId].state == "cancelled") {
+            fail(db, curA, -1, "已由用户手动中止", notices, false)
+            return
+        }
+        const envNames = db.config.env
+        // 对话轮次（turn）在未配硬超时时兜底 300 秒上限，防止总管 CLI 挂死永久锁住会话；任务步骤保持不限。
+        const timeoutSec = (kind == "turn" && db.config.timeout == 0) ? 300 : db.config.timeout
+        save(dir + "/spec.json", JSON.stringify({ id: a.id, kind, stepId, role, nonce, provider, model,
+            cwd: db.cwd, argv: spec.argv, stdinFile: spec.stdinFile, actualScope: spec.actualScope, envNames, timeoutSec }))
+        spawnAttempt(db.root, dir, db.cwd, spec.argv, spec.stdinFile, envNames, timeoutSec)
+        notices.push(a.id + " 启动 " + (stepId == "" ? "对话" : stepId) + " [" + provider + "]")
+    } catch (err) { fail(db, a, -1, "启动失败：" + String(err), notices, false) }
+}
+
+fn rotate(db, notices: string[]) {
+    const interval = db.config.rotate
+    if interval <= 0 { return }
+    for i in 0..db.attemptIds.length {
+        if db.attempts[db.attemptIds[i]].state == "running" { return }
+    }
+    let doneCount = 0
+    for i in 0..db.stepIds.length {
+        if db.steps[db.stepIds[i]].state == "done" { doneCount += 1 }
+    }
+    if doneCount == 0 || doneCount == db.lastRotateDone || doneCount % interval != 0 { return }
+    const dev = effectiveBinding(db, "dev")
+    const review = effectiveBinding(db, "review")
+    if dev.provider == "offline" || review.provider == "offline" { return }
+    if dev.provider == review.provider && dev.model == review.model { return }
+    commit(db, { kind: "bind", role: "dev", provider: review.provider, model: review.model })
+    commit(db, { kind: "bind", role: "review", provider: dev.provider, model: dev.model, doneCount })
+    notices.push("累计完成 " + String(doneCount) + " 步，已轮换 dev ↔ review")
+}
+
+fn tick(db): string[] {
+    const notices: string[] = []
+    refresh(db)
+    recover(db, notices)
+    let actions = nextActions(db)
+    let redone = false
+    for i in 0..actions.length {
+        const action = JSON.parse(actions[i])
+        if action.kind == "redo" || action.kind == "redo_stale" {
+            const stepId = action.kind == "redo" ? action.targetId : action.stepId
+            commit(db, { kind: "step.redo", stepId, reason: action.reason, auto: true })
+            notices.push(stepId + " 已安排返工：" + action.reason)
+            redone = true
+        }
+    }
+    // 返工可能让原来就绪的步骤失效，也可能产生新的就绪步骤。
+    if redone { actions = nextActions(db) }
+    else { rotate(db, notices) }
+    for i in 0..actions.length {
+        const action = JSON.parse(actions[i])
+        if action.kind == "turn" || action.kind == "step" || action.kind == "verify" { start(db, action, notices) }
+    }
+    return notices
+}
+
+export fn stepOnce(v2root: string, cwd: string, title: string): string[] {
+    const token = acquire(v2root)
+    if token == "" {
+        const none: string[] = []
+        return none
+    }
+    defer release(token)
+    return tick(load(v2root, cwd, title))
+}
+
+fn idle(db): bool {
+    refresh(db)
+    for i in 0..db.attemptIds.length {
+        if db.attempts[db.attemptIds[i]].state == "running" { return false }
+    }
+    return nextActions(db).length == 0
+}
+
+export fn pump(v2root: string, cwd: string, title: string, untilIdle: bool) {
+    let token = acquire(v2root)
+    // 后台守护模式启动时若与前台瞬时争锁，短暂等待重试避免立即退出。
+    if token == "" && !untilIdle {
+        for i in 0..20 {
+            const _, _ = runProcess("/bin/sleep", ["0.1"])
+            token = acquire(v2root)
+            if token != "" { break }
+        }
+    }
+    if token == "" { throw "此工作区已有引擎在运行" }
+    defer release(token)
+    const db = load(v2root, cwd, title)
+    while true {
+        try {
+            const notices = tick(db)
+            for i in 0..notices.length { print(notices[i]) }
+        } catch (err) {
+            if untilIdle { throw err }
+            print("引擎异常：" + String(err))
+        }
+        if untilIdle && idle(db) { return }
+        const _, err = runProcess("/bin/sleep", ["0.1"])
+        if err != null { throw err }
+    }
+}

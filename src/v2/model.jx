@@ -1,0 +1,752 @@
+import { split } from "std.string"
+import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, resolveBinding, stepStamp, whole } from "./policy"
+
+export fn emptyDb(v2root: string, cwd: string, title: string) {
+    const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    const bindings = JSON.parse("{}")
+    for i in 0..roles.length { bindings[roles[i]] = { provider: "offline", model: "" } }
+    const messages: string[] = []
+    const goalIds: string[] = []
+    const stepIds: string[] = []
+    const attemptIds: string[] = []
+    const constraints: string[] = []
+    const config = { timeout: 0, context: 49152, parallel: 2, env: "", verify: "", release: "", rotate: 0, autoStart: "on", fallback: "", perm: "auto" }
+    return { root: v2root, cwd, title, seq: 1, held: null, bindSeen: false, config, bindings, messages,
+        goals: JSON.parse("{}"), goalIds, steps: JSON.parse("{}"), stepIds, attempts: JSON.parse("{}"), attemptIds,
+        constraints, patterns: JSON.parse("{}"), turnRetries: JSON.parse("{}"), lastRotateDone: 0 }
+}
+
+export fn effectiveBinding(db, role: string) { return resolveBinding(db, role) }
+
+// 转成纯 JSON 值，调用方传入的对象不会被改动或共享。
+fn plain(e) { return JSON.parse(JSON.stringify(e)) }
+
+fn field(e, key: string): string {
+    if !JSON.has(e, key) || e[key] == null { return "" }
+    return String(e[key])
+}
+
+fn flag(e, key: string): bool { return field(e, key) == "true" }
+
+fn blank(text: string): bool {
+    for i in 0..text.length {
+        if " \t\r\n".indexOf(text[i]) < 0 { return false }
+    }
+    return true
+}
+
+fn oneOf(value: string, options: string[]): bool {
+    for i in 0..options.length {
+        if options[i] == value { return true }
+    }
+    return false
+}
+
+fn listed(e, key: string): bool { return JSON.has(e, key) && e[key] != null }
+
+fn copyList(e, key: string): string[] {
+    const out: string[] = []
+    if listed(e, key) {
+        for i in 0..e[key].length { out.push(String(e[key][i])) }
+    }
+    return out
+}
+
+fn goalOf(db, id: string) {
+    if !JSON.has(db.goals, id) { throw "目标不存在 " + id }
+    return db.goals[id]
+}
+
+fn stepOf(db, id: string) {
+    if !JSON.has(db.steps, id) { throw "步骤不存在 " + id }
+    return db.steps[id]
+}
+
+fn findMessage(db, id: string): i32 {
+    for i in 0..db.messages.length {
+        if JSON.parse(db.messages[i]).id == id { return i }
+    }
+    return -1
+}
+
+fn findConstraint(db, id: string): i32 {
+    for i in 0..db.constraints.length {
+        if JSON.parse(db.constraints[i]).id == id { return i }
+    }
+    return -1
+}
+
+// ---- 校验 ----
+
+fn numberIn(text: string, low: i32, high: i32) {
+    let good = text != "" && text.length <= 7
+    for i in 0..text.length {
+        if "0123456789".indexOf(text[i]) < 0 { good = false; break }
+    }
+    if good && (whole(text) < low || whole(text) > high) { good = false }
+    if !good { throw "请输入 " + String(low) + " 到 " + String(high) + " 的整数" }
+}
+
+fn checkModel(name: string) {
+    if name != "" && name[0] == "-" { throw "模型名称无效" }
+    for i in 0..name.length {
+        if " \t\r\n".indexOf(name[i]) >= 0 { throw "模型名称无效" }
+    }
+}
+
+fn validProvider(name: string): bool {
+    const known: string[] = ["offline", "claude", "agy", "pi", "codex"]
+    return oneOf(name, known)
+}
+
+fn checkConfig(key: string, value: string) {
+    if key == "timeout" { numberIn(value, 0, 86400) }
+    else if key == "context" { numberIn(value, 4096, 1000000) }
+    else if key == "parallel" { numberIn(value, 0, 64) }
+    else if key == "rotate" { numberIn(value, 0, 100) }
+    else if key == "autoStart" {
+        if value != "on" && value != "off" { throw "autoStart 可用 on 或 off" }
+    } else if key == "perm" {
+        if value != "auto" && value != "strict" { throw "perm 可用 auto 或 strict" }
+    } else if key == "env" {
+        if value == "" || value == "none" { return }
+        const names = split(value, ",")
+        for i in 0..names.length {
+            const name = names[i]
+            if name == "" || "0123456789".indexOf(name[0]) >= 0 { throw "环境变量名无效" }
+            for j in 0..name.length {
+                if "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_".indexOf(name[j]) < 0 { throw "只填写环境变量名，用逗号分隔，不要填写值" }
+            }
+        }
+    } else if key == "fallback" {
+        if value == "" || value == "none" || value == "auto" { return }
+        const at = value.indexOf(":")
+        const provider = at < 0 ? value : value.slice(0, at)
+        if provider == "offline" || !validProvider(provider) { throw "备用端可用 auto、none、pi、agy、claude、codex，可附 :model" }
+        if at >= 0 {
+            const name = value.slice(at + 1, value.length)
+            if name == "" { throw "备用模型无效" }
+            checkModel(name)
+        }
+    } else if key != "verify" && key != "release" {
+        throw "未知设置 " + key + "，可用 timeout、context、parallel、env、verify、release、rotate、autoStart、fallback、perm"
+    }
+}
+
+fn checkMessages(db, ids: string[], userOnly: bool) {
+    for i in 0..ids.length {
+        const at = findMessage(db, ids[i])
+        if at < 0 { throw "消息不存在 " + ids[i] }
+        if userOnly && JSON.parse(db.messages[at]).role != "user" { throw "只能引用用户消息 " + ids[i] }
+    }
+}
+
+fn checkPropose(db, e) {
+    if blank(field(e, "title")) { throw "目标标题不能为空" }
+    const afterId = field(e, "after")
+    if afterId != "" && !JSON.has(db.goals, afterId) { throw "前序目标不存在 " + afterId }
+    checkMessages(db, copyList(e, "refs"), true)
+    if !listed(e, "steps") || e.steps.length == 0 { throw "目标至少需要一个步骤" }
+    const count = e.steps.length
+    const settled: bool[] = []
+    for i in 0..count {
+        settled.push(false)
+        const s = e.steps[i]
+        const label = "第 " + String(i + 1) + " 步"
+        const role = field(s, "role")
+        if role == "intake" || !JSON.has(db.bindings, role) { throw label + "的角色无效：" + role }
+        if blank(field(s, "text")) { throw label + "的内容不能为空" }
+        const needs = copyList(s, "needs")
+        const seen = JSON.parse("{}")
+        for j in 0..needs.length {
+            numberIn(needs[j], 0, count - 1)
+            const key = String(whole(needs[j]))
+            if key == String(i) { throw label + "不能依赖自身" }
+            if JSON.has(seen, key) { throw label + "的依赖重复" }
+            seen[key] = true
+        }
+    }
+    // 每轮去掉依赖已满足的步骤。某一轮没有进展，说明存在循环。
+    let left = count
+    while left > 0 {
+        let moved = false
+        for i in 0..count {
+            if settled[i] { continue }
+            const needs = copyList(e.steps[i], "needs")
+            let ready = true
+            for j in 0..needs.length {
+                if !settled[whole(needs[j])] { ready = false; break }
+            }
+            if ready { settled[i] = true; moved = true; left -= 1 }
+        }
+        if !moved { throw "步骤之间存在循环依赖" }
+    }
+}
+
+fn checkStart(db, e) {
+    const tag = field(e, "kindTag")
+    const tags: string[] = ["turn", "step", "verify", "release"]
+    if !oneOf(tag, tags) { throw "执行类型无效 " + tag }
+    if blank(field(e, "nonce")) { throw "缺少执行标记" }
+    const stepId = field(e, "stepId")
+    if tag == "turn" {
+        if stepId != "" { throw "对话执行不能关联步骤" }
+        const ids = copyList(e, "msgIds")
+        if ids.length == 0 { throw "对话执行需要至少一条消息" }
+        checkMessages(db, ids, true)
+        for i in 0..ids.length {
+            if JSON.parse(db.messages[findMessage(db, ids[i])]).processed { throw "消息已处理 " + ids[i] }
+        }
+        for i in 0..db.attemptIds.length {
+            const a = db.attempts[db.attemptIds[i]]
+            if a.kind == "turn" && a.state == "running" { throw "已有对话正在处理 " + a.id }
+        }
+        return
+    }
+    if stepId == "" { throw "缺少步骤编号" }
+    const step = stepOf(db, stepId)
+    if tag == "verify" && step.role != "test" { throw "只有 test 步骤可以执行核验命令" }
+    if tag == "release" && step.role != "release" { throw "只有 release 步骤可以执行发布" }
+    const gate = canStart(db, stepId)
+    if !gate.ok { throw gate.reason }
+}
+
+fn checkEnd(db, e) {
+    const id = field(e, "attemptId")
+    if !JSON.has(db.attempts, id) { throw "执行记录不存在 " + id }
+    const a = db.attempts[id]
+    if a.state != "running" { throw "执行已收尾 " + id }
+    const outcome = field(e, "outcome")
+    const known: string[] = ["done", "question", "permission", "blocked", "review_fail", "accept", "failed"]
+    if !oneOf(outcome, known) { throw "执行结果无效 " + outcome }
+    if a.kind == "turn" || outcome != "done" { return }
+    if a.stopRequested || flag(e, "stopped") { throw "执行已被用户中止，不能判定为完成" }
+    if flag(e, "timedOut") { throw "执行超时，不能判定为完成" }
+    if field(e, "exit") != "0" { throw "退出码不为 0，不能判定为完成" }
+    if field(e, "verdict") == "fail" { throw "结论为不通过，不能判定为完成" }
+    if (a.kind == "verify" || a.kind == "release") && a.command != "" {
+        const current = a.kind == "verify" ? db.config.verify : db.config.release
+        if a.command != current { throw "执行期间命令配置已更改，请核对并重试" }
+    }
+}
+
+fn checkAccept(db, e) {
+    const step = stepOf(db, field(e, "stepId"))
+    const override = flag(e, "override")
+    if override && blank(field(e, "note")) { throw "例外放行需要写明原因" }
+    if step.state == "queued" {
+        // 离线角色和发布可以由用户手工完成后验收；配置了 verify 的 test 不得绕过核验直接手工验收。
+        if step.role == "test" && db.config.verify != "" && !override {
+            throw "已配置 verify 核验命令，不能跳过核验直接验收 " + step.id
+        }
+        const manual = step.role == "release" || resolveBinding(db, step.role).provider == "offline"
+        if !manual { throw "步骤 " + step.id + " 尚未执行" }
+        if goalOf(db, step.goalId).state != "active" { throw "目标 " + step.goalId + " 尚未启动" }
+        const blocker = goalBlocker(db, step.goalId)
+        if blocker != "" { throw "目标 " + step.goalId + " 正在等待前序目标 " + blocker + " 完成（/go " + step.goalId + " 可解除等待）" }
+        if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效" }
+        return
+    }
+    if step.state == "done" && override && !isFresh(db, step.id) {
+        if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效，不能提前放行" }
+        return
+    }
+    if step.state != "needs_user" || step.ask == null { throw "步骤 " + step.id + " 当前不需要验收" }
+    if step.ask.kind == "permission" { throw "权限请求请用 /allow 或 /deny 处理" }
+    if override {
+        if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效，不能提前放行" }
+        if step.ask.kind == "review_fail" && step.lastAttemptId != "" && JSON.has(db.attempts, step.lastAttemptId) {
+            const revs = db.attempts[step.lastAttemptId].inputRevs
+            for i in 0..step.needs.length {
+                const nid = step.needs[i]
+                if !JSON.has(revs, nid) || String(revs[nid]) != String(stepOf(db, nid).rev) {
+                    throw "前置已返工为新版本，请等待重新审核后再处理"
+                }
+            }
+        }
+        return
+    }
+    if step.ask.kind == "review_fail" { throw "审核未通过，不能直接验收。请返工，或用 /override 写明放行原因" }
+    if step.ask.kind != "accept" { throw "步骤 " + step.id + " 没有待验收的成果" }
+}
+
+fn checkGrant(text: string) {
+    let kind = ""
+    let scope = ""
+    try {
+        const g = JSON.parse(text)
+        kind = field(g, "kind")
+        scope = field(g, "scope")
+    } catch (_) { throw "授权内容不是合法的 JSON" }
+    const kinds: string[] = ["shell", "write", "network", "release"]
+    if !oneOf(kind, kinds) { throw "授权类型无效 " + kind }
+    if blank(scope) { throw "授权范围不能为空" }
+}
+
+// 未指定授权内容时，采用执行端提出的请求。
+fn grantText(step, e): string {
+    const given = field(e, "grant")
+    if given != "" { return given }
+    if step.ask != null && step.ask.request != null { return JSON.stringify(step.ask.request) }
+    if step.role == "release" { return JSON.stringify({ kind: "release", scope: "release" }) }
+    return ""
+}
+
+fn checkResolve(db, e) {
+    const step = stepOf(db, field(e, "stepId"))
+    const action = field(e, "action")
+    // 允许对排队中的 release 步骤直接执行 allow 授权。
+    if action == "allow" && step.role == "release" && step.state == "queued" {
+        if goalOf(db, step.goalId).state != "active" { throw "目标 " + step.goalId + " 尚未启动或已结束" }
+        if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效" }
+        const scope = field(e, "scope")
+        if scope != "" && scope != "step" && scope != "goal" { throw "授权作用范围可用 step 或 goal" }
+        checkGrant(grantText(step, e))
+        return
+    }
+    if step.state != "needs_user" || step.ask == null { throw "步骤 " + step.id + " 当前没有待处理的问题" }
+    const asking = step.ask.kind == "permission"
+    if action == "answer" {
+        if asking { throw "权限请求请用 /allow 或 /deny 处理" }
+        if step.ask.kind != "question" { throw "只能回答普通提问" }
+        if blank(field(e, "text")) { throw "回答不能为空" }
+    } else if action == "allow" {
+        if !asking { throw "步骤 " + step.id + " 没有权限请求" }
+        const scope = field(e, "scope")
+        if scope != "" && scope != "step" && scope != "goal" { throw "授权作用范围可用 step 或 goal" }
+        checkGrant(grantText(step, e))
+    } else if action == "deny" {
+        if !asking { throw "步骤 " + step.id + " 没有权限请求" }
+    } else if action == "retry" {
+        if asking { throw "权限请求请用 /allow 或 /deny 处理" }
+    } else { throw "未知处理方式 " + action }
+}
+
+export fn check(db, e) {
+    const ev = plain(e)
+    const k = field(ev, "kind")
+    if k == "step.accept" || k == "step.redo" || k == "ask.resolve" {
+        const expect = field(ev, "expect")
+        const id = field(ev, "stepId")
+        if expect != "" && expect != stepStamp(db, id) { throw "步骤 " + id + " 的确认卡片已过期，请用 /pending 查看最新内容" }
+    }
+    if k == "config" { checkConfig(field(ev, "key"), field(ev, "value")) }
+    else if k == "bind" {
+        if !JSON.has(db.bindings, field(ev, "role")) { throw "未知角色 " + field(ev, "role") }
+        if !validProvider(field(ev, "provider")) { throw "执行端可用 offline、claude、agy、pi、codex" }
+        checkModel(field(ev, "model"))
+    } else if k == "message" {
+        const roles: string[] = ["user", "assistant", "system"]
+        if !oneOf(field(ev, "role"), roles) { throw "消息角色无效" }
+        if blank(field(ev, "text")) { throw "消息不能为空" }
+        checkMessages(db, copyList(ev, "processedMsgIds"), false)
+    } else if k == "goal.propose" { checkPropose(db, ev) }
+    else if k == "goal.start" {
+        const g = goalOf(db, field(ev, "goalId"))
+        const waiting = g.state == "active" && JSON.has(g, "after") && String(g.after) != ""
+        if g.state != "proposed" && !waiting { throw "目标 " + g.id + " 不在待启动或等待前序状态" }
+    } else if k == "goal.cancel" {
+        const g = goalOf(db, field(ev, "goalId"))
+        if g.state != "proposed" && g.state != "active" { throw "目标 " + g.id + " 已结束" }
+    } else if k == "attempt.start" { checkStart(db, ev) }
+    else if k == "attempt.stop" {
+        const id = field(ev, "attemptId")
+        if !JSON.has(db.attempts, id) { throw "执行记录不存在 " + id }
+        if db.attempts[id].state != "running" { throw "执行已收尾 " + id }
+    }
+    else if k == "attempt.end" { checkEnd(db, ev) }
+    else if k == "step.accept" { checkAccept(db, ev) }
+    else if k == "step.redo" {
+        const s = stepOf(db, field(ev, "stepId"))
+        if goalOf(db, s.goalId).state == "cancelled" { throw "目标 " + s.goalId + " 已取消，不能返工" }
+        if s.state != "done" && s.state != "needs_user" { throw "步骤 " + s.id + " 当前不能返工" }
+    } else if k == "ask.resolve" { checkResolve(db, ev) }
+    else if k == "hold" || k == "resume" {
+        const dest = field(ev, "target")
+        if dest != "all" { stepOf(db, dest) }
+    } else if k == "constrain" {
+        if blank(field(ev, "rule")) { throw "约束内容不能为空" }
+        const scope = field(ev, "scope")
+        if scope != "" && scope != "all" && !JSON.has(db.goals, scope) && !JSON.has(db.steps, scope) { throw "约束范围不存在 " + scope }
+    } else if k == "retire" {
+        const at = findConstraint(db, field(ev, "cid"))
+        if at < 0 { throw "约束不存在 " + field(ev, "cid") }
+        if JSON.parse(db.constraints[at]).status == "retired" { throw "约束已停用 " + field(ev, "cid") }
+        if blank(field(ev, "reason")) { throw "请填写停用原因" }
+    } else { throw "未知事件 " + k }
+}
+
+// ---- 应用 ----
+
+fn applyConfig(config, key: string, value: string) {
+    const text = value == "none" ? "" : value
+    if key == "timeout" { config.timeout = whole(value) }
+    else if key == "context" { config.context = whole(value) }
+    else if key == "parallel" { config.parallel = whole(value) }
+    else if key == "rotate" { config.rotate = whole(value) }
+    else if key == "autoStart" { config.autoStart = value }
+    else if key == "perm" { config.perm = value }
+    else if key == "env" { config.env = text }
+    else if key == "verify" { config.verify = text }
+    else if key == "release" { config.release = text }
+    else if key == "fallback" { config.fallback = text }
+}
+
+fn addMessage(db, seq: i32, at: string, role: string, text: string, attemptId: string) {
+    db.messages.push(JSON.stringify({ id: "M" + String(seq), role, text, at, attemptId, processed: false }))
+}
+
+fn markProcessed(db, ids: string[]) {
+    for i in 0..ids.length {
+        const at = findMessage(db, ids[i])
+        if at < 0 { continue }
+        const m = JSON.parse(db.messages[at])
+        m.processed = true
+        db.messages[at] = JSON.stringify(m)
+    }
+}
+
+fn currentRevs(db, step) {
+    const revs = JSON.parse("{}")
+    for i in 0..step.needs.length { revs[step.needs[i]] = db.steps[step.needs[i]].rev }
+    return revs
+}
+
+// 全部步骤完成且有效时目标完成。返工或失效后恢复为进行中。
+fn settleGoal(db, goalId: string) {
+    const g = db.goals[goalId]
+    if g.state != "active" && g.state != "done" { return }
+    let complete = true
+    for i in 0..g.stepIds.length {
+        if !isFresh(db, g.stepIds[i]) { complete = false; break }
+    }
+    g.state = complete ? "done" : "active"
+}
+
+fn recordPattern(db, key: string, stepId: string, seq: i32) {
+    if !JSON.has(db.patterns, key) {
+        const steps: string[] = []
+        db.patterns[key] = { count: 0, steps, lastSeq: 0 }
+    }
+    const p = db.patterns[key]
+    p.count += 1
+    p.lastSeq = seq
+    for i in 0..p.steps.length {
+        if p.steps[i] == stepId { return }
+    }
+    p.steps.push(stepId)
+}
+
+fn applyPropose(db, e, seq: i32, at: string) {
+    const goalId = "G" + String(seq)
+    const base = db.stepIds.length + 1
+    const ids: string[] = []
+    let releasing = false
+    for i in 0..e.steps.length {
+        ids.push("S" + String(base + i))
+        if e.steps[i].role == "release" { releasing = true }
+    }
+    for i in 0..ids.length {
+        const s = e.steps[i]
+        const wanted = copyList(s, "needs")
+        const needs: string[] = []
+        for j in 0..wanted.length { needs.push(ids[whole(wanted[j])]) }
+        const grants: string[] = []
+        const id = ids[i]
+        db.steps[id] = { id, goalId, role: field(s, "role"), text: field(s, "text"), needs, rev: 1, state: "queued", held: null, ask: null, grants,
+            evidence: null, lastAttemptId: "", lastResult: "", redoCount: 0, autoFallback: false, stick: null, version: String(seq) }
+        db.stepIds.push(id)
+    }
+    const state = flag(e, "autoStart") && (!releasing || flag(e, "startRelease")) ? "active" : "proposed"
+    const afterGoal = field(e, "after")
+    db.goals[goalId] = { id: goalId, title: field(e, "title"), brief: field(e, "brief"), refs: copyList(e, "refs"), after: afterGoal, state, stepIds: ids, createdAt: at, startedAt: state == "active" ? at : "" }
+    db.goalIds.push(goalId)
+}
+
+fn stripReleaseGrants(step) {
+    const kept: string[] = []
+    for i in 0..step.grants.length {
+        const g = JSON.parse(step.grants[i])
+        if g.kind != "release" { kept.push(step.grants[i]) }
+    }
+    step.grants = kept
+}
+
+fn applyStart(db, e, seq: i32, at: string) {
+    const id = "A" + String(seq)
+    const stepId = field(e, "stepId")
+    let rev = 0
+    let inputRevs = JSON.parse("{}")
+    if stepId != "" {
+        const step = stepOf(db, stepId)
+        rev = whole(step.rev)
+        inputRevs = currentRevs(db, step)
+        step.state = "running"
+        step.lastAttemptId = id
+        step.ask = null
+        step.autoFallback = false
+        step.version = String(seq)
+        // 发布授权一次性消费，避免失败后被复用。
+        if field(e, "kindTag") == "release" { stripReleaseGrants(step) }
+    }
+    const kindTag = field(e, "kindTag")
+    let cmdSnap = field(e, "command")
+    if cmdSnap == "" && kindTag == "verify" { cmdSnap = String(db.config.verify) }
+    if cmdSnap == "" && kindTag == "release" { cmdSnap = String(db.config.release) }
+    // inputRevs 记录启动时的前置版本，执行期间前置返工也能识别。
+    db.attempts[id] = { id, kind: kindTag, stepId, msgIds: copyList(e, "msgIds"), rev, nonce: field(e, "nonce"),
+        provider: field(e, "provider"), model: field(e, "model"), role: field(e, "role"), dir: field(e, "dir"), state: "running", exit: -1,
+        outFile: field(e, "outFile"), errFile: field(e, "errFile"), treeBefore: field(e, "treeBefore"), treeAfter: "", changes: null,
+        outcome: "", summary: "", askText: "", note: "", redoReason: "",
+        command: cmdSnap, startedAt: at, endedAt: "", stopRequested: false, stopped: false, inputRevs }
+    db.attemptIds.push(id)
+}
+
+fn firstText(a: string, b: string, c: string): string {
+    if !blank(a) { return a }
+    return blank(b) ? c : b
+}
+
+fn makeAsk(e, attemptId: string) {
+    const outcome = field(e, "outcome")
+    const text = firstText(field(e, "askText"), field(e, "summary"), field(e, "note"))
+    if outcome == "permission" {
+        const req = JSON.has(e, "permRequest") ? e.permRequest : null
+        if req != null {
+            const kinds: string[] = ["shell", "write", "network", "release"]
+            if oneOf(field(req, "kind"), kinds) && !blank(field(req, "scope")) {
+                const request = { kind: field(req, "kind"), scope: field(req, "scope"), why: field(req, "why") }
+                return plain({ kind: "permission", text: firstText(text, field(req, "why"), "执行端请求额外权限"), request, attemptId })
+            }
+        }
+        return plain({ kind: "failure", text: firstText(text, "", "执行端请求权限") + "（请求内容不完整，无法授权）", request: null, attemptId })
+    }
+    let kind = outcome
+    if outcome == "failed" || outcome == "blocked" { kind = "failure" }
+    const options = kind == "question" ? copyList(e, "options") : copyList(JSON.parse("{}"), "options")
+    return plain({ kind, text, options, request: null, attemptId })
+}
+
+fn applyEnd(db, e, seq: i32, at: string) {
+    const id = field(e, "attemptId")
+    const a = db.attempts[id]
+    if a.state != "running" { return }
+    const outcome = field(e, "outcome")
+    a.state = outcome == "failed" ? "failed" : "done"
+    a.outcome = outcome
+    a.summary = field(e, "summary")
+    a.askText = field(e, "askText")
+    a.note = field(e, "note")
+    if JSON.has(e, "exit") { a.exit = e.exit }
+    a.treeAfter = field(e, "treeAfter")
+    a.changes = listed(e, "changes") ? e.changes : null
+    a.endedAt = at
+    a.stopped = flag(e, "stopped") || a.stopRequested
+    if listed(e, "inputRevs") && JSON.stringify(e.inputRevs) != "{}" { a.inputRevs = e.inputRevs }
+    if a.kind == "turn" {
+        if flag(e, "keepMsgs") {
+            for i in 0..a.msgIds.length {
+                const mid = String(a.msgIds[i])
+                const cur = JSON.has(db.turnRetries, mid) ? whole(db.turnRetries[mid]) : 0
+                db.turnRetries[mid] = cur + 1
+            }
+        } else {
+            markProcessed(db, a.msgIds)
+        }
+        if field(e, "msgText") != "" { addMessage(db, seq, at, "assistant", field(e, "msgText"), id) }
+        return
+    }
+    const step = db.steps[a.stepId]
+    if step.state != "running" || step.lastAttemptId != id {
+        // 目标已取消，只收尾执行记录。
+        a.state = "aborted"
+        return
+    }
+    step.version = String(seq)
+    step.lastResult = firstText(field(e, "summary"), field(e, "note"), step.lastResult)
+    if outcome == "done" {
+        const command = a.kind == "verify" || a.kind == "release" ? String(a.command) : ""
+        const lvl = field(e, "level") == "reported" ? "reported" : "verified"
+        step.state = "done"
+        step.ask = null
+        step.evidence = { level: lvl, treeBefore: a.treeBefore, treeAfter: a.treeAfter, exit: a.exit, command, artifact: a.outFile,
+            verdict: field(e, "verdict"), inputRevs: a.inputRevs, note: field(e, "note"), at }
+    } else {
+        step.state = "needs_user"
+        step.ask = makeAsk(e, id)
+        // 仅在备用端（与角色默认绑定不同）提出提问或权限请求时记住 stick，避免用户改绑后被旧 attempt 覆盖。
+        if a.kind == "step" && (outcome == "question" || outcome == "permission") {
+            const defB = resolveBinding(db, step.role)
+            if String(a.provider) != String(defB.provider) || String(a.model) != String(defB.model) {
+                step.stick = { provider: String(a.provider), model: String(a.model) }
+            }
+        }
+        if !a.stopped {
+            if outcome == "failed" { recordPattern(db, "run:" + step.role + ":fail", step.id, seq) }
+            else if outcome == "blocked" { recordPattern(db, "run:" + step.role + ":blocked", step.id, seq) }
+            else if outcome == "review_fail" { recordPattern(db, "verdict:" + step.role + ":fail", step.id, seq) }
+        }
+    }
+    settleGoal(db, step.goalId)
+}
+
+fn applyAccept(db, e, at: string) {
+    const step = stepOf(db, field(e, "stepId"))
+    const override = flag(e, "override")
+    const note = field(e, "note")
+    // 排队中的步骤由用户手工完成，不沿用旧的执行记录。
+    const manual = step.state == "queued" || step.lastAttemptId == ""
+    let treeBefore = ""
+    let treeAfter = ""
+    let artifact = ""
+    let exit = -1
+    let inputRevs = currentRevs(db, step)
+    if !manual {
+        const a = db.attempts[step.lastAttemptId]
+        treeBefore = a.treeBefore
+        treeAfter = a.treeAfter
+        artifact = a.outFile
+        exit = a.exit
+        // 普通验收只针对执行时的前置版本。例外放行则认可当前版本。
+        if !override { inputRevs = a.inputRevs }
+    } else {
+        step.lastAttemptId = ""
+        step.lastResult = firstText(note, step.lastResult, "")
+    }
+    const verdict = override ? "override" : "pass"
+    step.state = "done"
+    step.ask = null
+    step.evidence = { level: override ? "override" : "user", treeBefore, treeAfter, exit, command: "", artifact, verdict, inputRevs, note, at }
+}
+
+fn addGrant(step, grant: string) {
+    for i in 0..step.grants.length {
+        if step.grants[i] == grant { return }
+    }
+    step.grants.push(grant)
+}
+
+fn applyResolve(db, e) {
+    const step = stepOf(db, field(e, "stepId"))
+    const action = field(e, "action")
+    const text = field(e, "text")
+    if action == "deny" {
+        const why = blank(text) ? "" : "：" + text
+        step.ask = { kind: "failure", text: step.ask.text + "\n用户已拒绝授权" + why, request: null, attemptId: step.ask.attemptId }
+        return
+    }
+    if action == "answer" {
+        step.text = step.text + "\n\n[提问] " + step.ask.text + "\n[用户答复] " + text
+    } else if action == "retry" {
+        step.autoFallback = flag(e, "autoFallback")
+        step.stick = null
+        if !blank(text) && text != "手动重试" {
+            step.text = step.text + "\n\n[重试说明] " + text
+        }
+    } else if action == "allow" {
+        const parsedGrant = JSON.parse(grantText(step, e))
+        if parsedGrant.kind == "release" {
+            parsedGrant.rev = whole(step.rev)
+            parsedGrant.command = String(db.config.release)
+            parsedGrant.inputRevs = currentRevs(db, step)
+            parsedGrant.tree = expectedReleaseTree(db, step)
+        }
+        const grant = JSON.stringify(parsedGrant)
+        addGrant(step, grant)
+        if field(e, "scope") == "goal" {
+            const ids = db.goals[step.goalId].stepIds
+            for i in 0..ids.length {
+                const other = db.steps[ids[i]]
+                if other.role == step.role && other.state != "cancelled" { addGrant(other, grant) }
+            }
+        }
+    }
+    step.ask = null
+    step.state = "queued"
+}
+
+export fn apply(db, e) {
+    const ev = plain(e)
+    const k = field(ev, "kind")
+    const seq = JSON.has(ev, "seq") ? whole(ev.seq) : whole(db.seq)
+    const at = field(ev, "at")
+    if k == "config" { applyConfig(db.config, field(ev, "key"), field(ev, "value")) }
+    else if k == "bind" {
+        db.bindSeen = true
+        const boundRole = field(ev, "role")
+        db.bindings[boundRole] = { provider: field(ev, "provider"), model: field(ev, "model") }
+        // 显式改绑该角色时，清除待执行步骤的自动换端标记，使手动重试尊重最新绑定。
+        for i in 0..db.stepIds.length {
+            const st = db.steps[db.stepIds[i]]
+            if st.role == boundRole { st.autoFallback = false; st.stick = null }
+        }
+        if listed(ev, "doneCount") { db.lastRotateDone = whole(ev.doneCount) }
+    } else if k == "message" {
+        markProcessed(db, copyList(ev, "processedMsgIds"))
+        addMessage(db, seq, at, field(ev, "role"), field(ev, "text"), field(ev, "attemptId"))
+    } else if k == "goal.propose" { applyPropose(db, ev, seq, at) }
+    else if k == "goal.start" {
+        const g = goalOf(db, field(ev, "goalId"))
+        if g.state == "proposed" {
+            g.state = "active"
+            g.startedAt = at
+        } else {
+            // 对等待前序目标中的 active 目标执行 /go 时，解除前序等待立即放行。
+            g.after = ""
+        }
+    }
+    else if k == "goal.cancel" {
+        const g = goalOf(db, field(ev, "goalId"))
+        g.state = "cancelled"
+        for i in 0..g.stepIds.length {
+            const s = db.steps[g.stepIds[i]]
+            if s.state == "done" { continue }
+            s.state = "cancelled"
+            s.ask = null
+            s.version = String(seq)
+        }
+    } else if k == "attempt.start" { applyStart(db, ev, seq, at) }
+    else if k == "attempt.stop" {
+        const a = db.attempts[field(ev, "attemptId")]
+        a.stopRequested = true
+        if !blank(field(ev, "redoReason")) { a.redoReason = field(ev, "redoReason") }
+    }
+    else if k == "attempt.end" { applyEnd(db, ev, seq, at) }
+    else if k == "step.accept" || k == "step.redo" || k == "ask.resolve" {
+        const s = stepOf(db, field(ev, "stepId"))
+        if k == "step.accept" { applyAccept(db, ev, at) }
+        else if k == "ask.resolve" { applyResolve(db, ev) }
+        else {
+            s.rev += 1
+            s.state = "queued"
+            s.ask = null
+            s.evidence = null
+            s.lastAttemptId = ""
+            s.lastResult = ""
+            s.stick = null
+            if s.role == "release" { stripReleaseGrants(s) }
+            if flag(ev, "auto") { s.redoCount += 1 }
+            // 写进步骤内容，执行端才能看到返工原因。
+            if !blank(field(ev, "reason")) { s.text = s.text + "\n\n[返工原因] " + field(ev, "reason") }
+        }
+        s.version = String(seq)
+        settleGoal(db, s.goalId)
+    } else if k == "hold" || k == "resume" {
+        const dest = field(ev, "target")
+        if k == "hold" {
+            const held = { at, note: field(ev, "note") }
+            if dest == "all" { db.held = held } else { stepOf(db, dest).held = held }
+        } else if dest == "all" { db.held = null }
+        else { stepOf(db, dest).held = null }
+    } else if k == "constrain" {
+        const scope = field(ev, "scope") == "" ? "all" : field(ev, "scope")
+        db.constraints.push(JSON.stringify({ id: "C" + String(seq), rule: field(ev, "rule"), scope, status: "confirmed", quote: field(ev, "quote"), reason: "" }))
+    } else if k == "retire" {
+        const idx = findConstraint(db, field(ev, "cid"))
+        const c = JSON.parse(db.constraints[idx])
+        c.status = "retired"
+        c.reason = field(ev, "reason")
+        db.constraints[idx] = JSON.stringify(c)
+    } else { throw "未知事件 " + k }
+    db.seq = seq + 1
+}

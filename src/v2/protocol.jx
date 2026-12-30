@@ -1,0 +1,277 @@
+import { split } from "std.string"
+
+fn code4(value: i32): string {
+    const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rest = value
+    let out = ""
+    for i in 0..4 {
+        const d = rest % 36
+        out = digits[d] + out
+        rest = i32(f64(rest - d) / 36.0)
+    }
+    return out
+}
+
+// 8 位小写字母和数字。两段各自取模，中间值不会超出 i32。
+export fn makeNonce(seq: i32, nanos: i64): string {
+    const source = String(nanos) + ":" + String(seq)
+    let a = 7
+    let b = 11
+    for i in 0..source.length {
+        const d = "0123456789:-".indexOf(source[i]) + 1
+        a = (a * 131 + d) % 1679609
+        b = (b * 257 + d) % 1679597
+    }
+    return code4(a) + code4(b)
+}
+
+// 去掉行尾空白。行首空白保留，缩进的标记不算数。
+fn trimEnd(line: string): string {
+    let end = line.length
+    while end > 0 && " \t\r".indexOf(line[end - 1]) >= 0 { end -= 1 }
+    return line.slice(0, end)
+}
+
+// 检查单行是否为有效的尾行标记（不允许行首缩进，允许外包单反引号）。
+fn extractTailLine(rawLine: string, prefix: string) {
+    let line = trimEnd(rawLine)
+    if line.length >= 2 && line[0] == "`" && line[line.length - 1] == "`" {
+        line = trimEnd(line.slice(1, line.length - 1))
+    }
+    if line.indexOf(prefix) != 0 { return { matched: false, payload: "" } }
+    const payload = line.length > prefix.length ? line.slice(prefix.length, line.length) : ""
+    return { matched: true, payload }
+}
+
+fn isFenceLine(rawLine: string): bool {
+    const line = trimEnd(rawLine)
+    return line.indexOf("```") == 0
+}
+
+// 优先匹配最后一个非空行；若末尾被代码块围栏（```）包裹，允许穿透一层围栏。正文原样返回，不截断。
+export fn parseTail(raw: string, nonce: string) {
+    let data = null
+    if nonce == "" {
+        return { found: false, valid: false, data, body: raw, error: "缺少交回标记" }
+    }
+    const prefix = "RBM-" + nonce + " "
+    const lines = split(raw, "\n")
+    // 找到最后一个非空行
+    let last = lines.length - 1
+    while last >= 0 && trimEnd(lines[last]) == "" { last -= 1 }
+    if last < 0 {
+        return { found: false, valid: false, data, body: raw, error: "缺少交回标记" }
+    }
+
+    let matchIdx = -1
+    let payload = ""
+    let cutFrom = last
+    const direct = extractTailLine(lines[last], prefix)
+    if direct.matched {
+        matchIdx = last
+        payload = direct.payload
+        cutFrom = last
+    } else if isFenceLine(lines[last]) {
+        let prev = last - 1
+        while prev >= 0 && trimEnd(lines[prev]) == "" { prev -= 1 }
+        if prev >= 0 {
+            const fenced = extractTailLine(lines[prev], prefix)
+            if fenced.matched {
+                matchIdx = prev
+                payload = fenced.payload
+                cutFrom = prev
+                // 如果紧挨着上一行是开围栏 ```，一并从正文中剥离
+                if prev > 0 && isFenceLine(lines[prev - 1]) { cutFrom = prev - 1 }
+            }
+        }
+    }
+
+    if matchIdx < 0 {
+        return { found: false, valid: false, data, body: raw, error: "缺少交回标记" }
+    }
+    let body = ""
+    for i in 0..cutFrom {
+        if i > 0 { body += "\n" }
+        body += lines[i]
+    }
+    let error = ""
+    if payload == "" || payload[0] != "{" {
+        error = "交回标记后应为 JSON 对象"
+    } else {
+        try { data = JSON.parse(payload) }
+        catch (_) { error = "交回内容不是合法的 JSON" }
+    }
+    return { found: true, valid: error == "", data, body, error }
+}
+
+// ---- 严格 JSON Schema 校验（禁止未声明字段，借鉴 pm-skill API 约束） ----
+
+fn jsonObjectKeys(obj): string[] {
+    const out: string[] = []
+    const s = JSON.stringify(obj)
+    if s.length < 2 || s[0] != "{" { return out }
+    let i = 1
+    let depth = 0
+    let expectKey = true
+    while i < s.length - 1 {
+        const ch = s[i]
+        if ch == " " || ch == "\t" || ch == "\r" || ch == "\n" { i += 1; continue }
+        if ch == "\"" {
+            let j = i + 1
+            while j < s.length {
+                if s[j] == "\\" { j += 2; continue }
+                if s[j] == "\"" { break }
+                j += 1
+            }
+            if depth == 0 && expectKey {
+                try { out.push(String(JSON.parse(s.slice(i, j + 1)))) } catch (_) {}
+                expectKey = false
+            }
+            i = j + 1
+            continue
+        }
+        if ch == "{" || ch == "[" { depth += 1 }
+        else if ch == "}" || ch == "]" { depth -= 1 }
+        else if ch == "," && depth == 0 { expectKey = true }
+        i += 1
+    }
+    return out
+}
+
+fn inList(val: string, allowed: string[]): bool {
+    for i in 0..allowed.length {
+        if allowed[i] == val { return true }
+    }
+    return false
+}
+
+fn unknownKey(obj, allowed: string[]) {
+    const keys = jsonObjectKeys(obj)
+    for i in 0..keys.length {
+        if !inList(keys[i], allowed) { return { found: true, key: keys[i] } }
+    }
+    return { found: false, key: "" }
+}
+
+fn isJsonString(val): bool {
+    if val == null { return false }
+    const s = JSON.stringify(val)
+    return s.length >= 2 && s[0] == "\""
+}
+
+fn checkOptString(obj, key: string, label: string): string {
+    if !JSON.has(obj, key) || obj[key] == null { return "" }
+    if !isJsonString(obj[key]) { return "Schema 校验失败：" + label + " 必须为字符串" }
+    return ""
+}
+
+// 校验总管（intake）尾行动作 JSON Schema：严格校验字段类型与声明集合，拒绝未声明字段与非法类型。
+export fn validateTurnSchema(data): string {
+    if data == null || JSON.stringify(data)[0] != "{" { return "Schema 校验失败：动作内容必须为 JSON 对象" }
+    if !JSON.has(data, "action") || !isJsonString(data.action) { return "Schema 校验失败：缺少有效的 action 字符串" }
+    const act = String(data.action)
+    if act == "propose" {
+        const allowed: string[] = ["action", "explicit", "quote", "after", "title", "brief", "steps"]
+        const extra = unknownKey(data, allowed)
+        if extra.found { return "Schema 校验失败：propose 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
+        let e = checkOptString(data, "quote", "propose.quote")
+        if e != "" { return e }
+        e = checkOptString(data, "after", "propose.after")
+        if e != "" { return e }
+        e = checkOptString(data, "title", "propose.title")
+        if e != "" { return e }
+        e = checkOptString(data, "brief", "propose.brief")
+        if e != "" { return e }
+        if JSON.has(data, "explicit") && data.explicit != null {
+            const es = JSON.stringify(data.explicit)
+            if es != "true" && es != "false" { return "Schema 校验失败：explicit 必须为布尔值" }
+        }
+        if !JSON.has(data, "steps") || data.steps == null || JSON.stringify(data.steps)[0] != "[" {
+            return "Schema 校验失败：propose.steps 必须为数组"
+        }
+        const stepAllowed: string[] = ["role", "text", "needs"]
+        for i in 0..data.steps.length {
+            const st = data.steps[i]
+            if st == null || JSON.stringify(st)[0] != "{" { return "Schema 校验失败：steps[" + String(i) + "] 必须为对象" }
+            const sx = unknownKey(st, stepAllowed)
+            if sx.found { return "Schema 校验失败：steps[" + String(i) + "] 存在未声明字段 " + (sx.key == "" ? "\"\"" : sx.key) }
+            if !JSON.has(st, "role") || !isJsonString(st.role) { return "Schema 校验失败：steps[" + String(i) + "].role 必须为字符串" }
+            if !JSON.has(st, "text") || !isJsonString(st.text) { return "Schema 校验失败：steps[" + String(i) + "].text 必须为字符串" }
+            if JSON.has(st, "needs") && st.needs != null && JSON.stringify(st.needs)[0] != "[" {
+                return "Schema 校验失败：steps[" + String(i) + "].needs 必须为数组"
+            }
+        }
+        return ""
+    }
+    if act == "start_goal" {
+        const allowed: string[] = ["action", "goalId", "quote"]
+        const extra = unknownKey(data, allowed)
+        if extra.found { return "Schema 校验失败：start_goal 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
+        let e = checkOptString(data, "goalId", "start_goal.goalId")
+        if e != "" { return e }
+        return checkOptString(data, "quote", "start_goal.quote")
+    }
+    if act == "answer" {
+        const allowed: string[] = ["action", "stepId", "quote", "text"]
+        const extra = unknownKey(data, allowed)
+        if extra.found { return "Schema 校验失败：answer 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
+        let e = checkOptString(data, "stepId", "answer.stepId")
+        if e != "" { return e }
+        e = checkOptString(data, "quote", "answer.quote")
+        if e != "" { return e }
+        return checkOptString(data, "text", "answer.text")
+    }
+    if act == "retry" {
+        const allowed: string[] = ["action", "stepId", "quote", "note"]
+        const extra = unknownKey(data, allowed)
+        if extra.found { return "Schema 校验失败：retry 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
+        let e = checkOptString(data, "stepId", "retry.stepId")
+        if e != "" { return e }
+        e = checkOptString(data, "quote", "retry.quote")
+        if e != "" { return e }
+        return checkOptString(data, "note", "retry.note")
+    }
+    return "不支持的对话动作 " + act
+}
+
+// 校验子智能体交回 JSON Schema：严格校验类型与枚举，允许 reason 兼容字段，拒绝未声明字段与非字符串注入。
+export fn validateStepSchema(data): string {
+    if data == null || JSON.stringify(data)[0] != "{" { return "Schema 校验失败：交回内容必须为 JSON 对象" }
+    const allowed: string[] = ["status", "verdict", "summary", "question", "reason", "options", "request"]
+    const extra = unknownKey(data, allowed)
+    if extra.found { return "Schema 校验失败：交回 JSON 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
+    const statuses: string[] = ["done", "question", "permission", "blocked"]
+    if !JSON.has(data, "status") || !isJsonString(data.status) { return "Schema 校验失败：status 必须为字符串" }
+    const st = String(data.status)
+    if !inList(st, statuses) { return "Schema 校验失败：status 必须为 done|question|permission|blocked" }
+    let e = checkOptString(data, "summary", "summary")
+    if e != "" { return e }
+    e = checkOptString(data, "question", "question")
+    if e != "" { return e }
+    e = checkOptString(data, "reason", "reason")
+    if e != "" { return e }
+    if JSON.has(data, "verdict") && data.verdict != null {
+        if !isJsonString(data.verdict) { return "Schema 校验失败：verdict 必须为字符串" }
+        const v = String(data.verdict)
+        if v != "" && v != "pass" && v != "fail" && v != "PASS" && v != "FAIL" {
+            return "Schema 校验失败：verdict 必须为 pass 或 fail"
+        }
+    }
+    if JSON.has(data, "options") && data.options != null {
+        if JSON.stringify(data.options)[0] != "[" { return "Schema 校验失败：options 必须为字符串数组" }
+        for i in 0..data.options.length {
+            if !isJsonString(data.options[i]) { return "Schema 校验失败：options[" + String(i) + "] 必须为字符串" }
+        }
+    }
+    if JSON.has(data, "request") && data.request != null {
+        if JSON.stringify(data.request)[0] != "{" { return "Schema 校验失败：request 必须为对象或 null" }
+        const reqAllowed: string[] = ["kind", "scope", "why"]
+        const rx = unknownKey(data.request, reqAllowed)
+        if rx.found { return "Schema 校验失败：request 存在未声明字段 " + (rx.key == "" ? "\"\"" : rx.key) }
+        if !JSON.has(data.request, "kind") || !isJsonString(data.request.kind) { return "Schema 校验失败：request.kind 必须为字符串" }
+        if !JSON.has(data.request, "scope") || !isJsonString(data.request.scope) { return "Schema 校验失败：request.scope 必须为字符串" }
+        e = checkOptString(data.request, "why", "request.why")
+        if e != "" { return e }
+    }
+    return ""
+}

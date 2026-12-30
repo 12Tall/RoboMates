@@ -1,0 +1,229 @@
+import { makeDir, readText } from "std.fs"
+import { processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { split } from "std.string"
+import { blank } from "../text"
+import { validateStepSchema } from "./protocol"
+
+fn readLine(path: string): string {
+    const raw, err = readText(path, 128)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    if err != null { throw err }
+    return split(raw, "\n")[0]
+}
+
+fn readOptionalErr(path: string): string {
+    const raw, err = readText(path, 512)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    if err != null { return "" }
+    const lines = split(raw, "\n")
+    for i in 0..lines.length {
+        if !blank(lines[i]) { return lines[i] }
+    }
+    return ""
+}
+
+export fn snapshotTree(cwd: string, tmpDir: string): string {
+    const _, err = makeDir(tmpDir)
+    if err != null && err != "AlreadyExists" { throw err }
+    const name = "idx-" + String(processId()) + "-" + String(monotonicNanos())
+    // 从仓库根目录暂存完整工作树。复制原索引以保留已跟踪但被 .gitignore 匹配的文件，排除内部状态。
+    // 注意：当 .robomet/ 已被 .gitignore 忽略时，git add 传 :(exclude,...) 会因“路径被忽略”报错退出 1，
+    // 因此先用 git check-ignore 判断，仅在未忽略时传排除路径，并从临时索引中剔除内部目录。
+    // 若 cwd 被仓库忽略或 .git/objects 为只读挂载，返回空串以诚实降级为人工验收而非卡死启动。
+    const script = "set -eu; umask 077\n" +
+        "top=$(git -C \"$1\" rev-parse --show-toplevel 2>/dev/null) || exit 3\n" +
+        "realcwd=$(cd -- \"$1\" && pwd -P)\n" +
+        "if [[ $realcwd != \"$top\" ]] && git -C \"$top\" check-ignore -q -- \"$realcwd\" 2>/dev/null; then exit 3; fi\n" +
+        "tmp=$(cd -- \"$2\" && pwd -P); export GIT_INDEX_FILE=\"$tmp/$3\"\n" +
+        "trap 'rm -f -- \"$GIT_INDEX_FILE\" \"$GIT_INDEX_FILE.lock\"' EXIT\n" +
+        "gitdir=$(git -C \"$top\" rev-parse --git-dir 2>/dev/null || true)\n" +
+        "if [[ -n $gitdir ]]; then\n" +
+        "  [[ $gitdir = /* ]] || gitdir=\"$top/$gitdir\"\n" +
+        "  [[ -d $gitdir/objects && ! -w $gitdir/objects ]] && exit 3\n" +
+        "  [[ -f $gitdir/index ]] && cp -p -- \"$gitdir/index\" \"$GIT_INDEX_FILE\" 2>/dev/null || true\n" +
+        "fi\n" +
+        "cd -- \"$top\"; exclude=$tmp\n" +
+        "if [[ $tmp == */v2/tmp || ( -d $tmp/../events && -f $tmp/../engine.lock ) ]]; then exclude=$(dirname -- \"$tmp\"); fi\n" +
+        "if [[ $exclude == \"$top/\"* ]]; then\n" +
+        "  rel=${exclude#\"$top/\"}\n" +
+        "  if git check-ignore -q -- \"$exclude\" 2>/dev/null; then\n" +
+        "    git add -A 2>\"$GIT_INDEX_FILE.err\"\n" +
+        "  else\n" +
+        "    git add -A -- . \":(exclude,top,literal)$rel\" 2>\"$GIT_INDEX_FILE.err\"\n" +
+        "  fi\n" +
+        "  git rm -r --cached --ignore-unmatch -q -- \"$rel\" 2>/dev/null || true\n" +
+        "else\n" +
+        "  git add -A 2>\"$GIT_INDEX_FILE.err\"\n" +
+        "fi\n" +
+        "git write-tree > \"$GIT_INDEX_FILE.sha\" 2>\"$GIT_INDEX_FILE.err\"\n"
+    const status, failure = runProcess("/bin/bash", ["-c", script, "snapshot", cwd, tmpDir, name])
+    const errDetail = readOptionalErr(tmpDir + "/" + name + ".err")
+    if failure != null { throw failure }
+    if status == 3 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmpDir + "/" + name + ".sha"])
+        return ""
+    }
+    if status != 0 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmpDir + "/" + name + ".sha"])
+        throw errDetail == "" ? "无法生成 Git 工作树快照" : "无法生成 Git 工作树快照：" + errDetail
+    }
+    return readLine(tmpDir + "/" + name + ".sha")
+}
+
+fn parseIntSafe(s: string): i32 {
+    if s == "" { return 0 }
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return 0 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+export fn changedFiles(cwd: string, treeBefore: string, treeAfter: string, limit: i32) {
+    const files: string[] = []
+    const unknown = { total: -1, files, added: 0, deleted: 0 }
+    if treeBefore == "" || treeAfter == "" { return unknown }
+    // Git 仍会转义文件名中的换行。用 --numstat 一次拿到文件名、总文件数和增删行数。
+    const path = "/tmp/rbm-diff-" + String(processId()) + "-" + String(monotonicNanos())
+    const script = "set -o pipefail; set -C; umask 077\n" +
+        "git -C \"$1\" -c core.quotepath=false diff-tree --no-commit-id --numstat -r --end-of-options \"$2\" \"$3\" -- 2>/dev/null | " +
+        "awk -F'\\t' -v n=\"$5\" '{ if ($1 ~ /^[0-9]+$/) a+=$1; if ($2 ~ /^[0-9]+$/) d+=$2; if (NR <= n) print $3 } END { print NR \" \" (a+0) \" \" (d+0) }' > \"$4\""
+    const code, err = runProcess("/bin/bash", ["-c", script, "diff", cwd, treeBefore, treeAfter, path, String(limit)])
+    if err != null { return unknown }
+    const raw, failure = readText(path, 16777216)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    if failure != null { return unknown }
+    if code != 0 { return unknown }
+    const lines = split(raw, "\n")
+    if lines.length < 2 { return unknown }
+    const summaryParts = split(lines[lines.length - 2], " ")
+    if summaryParts.length < 3 { return unknown }
+    const total = parseIntSafe(summaryParts[0])
+    const added = parseIntSafe(summaryParts[1])
+    const deleted = parseIntSafe(summaryParts[2])
+    for i in 0..(lines.length - 2) { files.push(lines[i]) }
+    return { total, files, added, deleted }
+}
+
+// 为只读审核角色提取上下游树之间的代码 diff 摘要，严格清洗非法 UTF-8 字节避免 readText 拒绝整段内容。
+export fn diffExcerpt(cwd: string, treeBefore: string, treeAfter: string, maxChars: i32): string {
+    if treeBefore == "" || treeAfter == "" || treeBefore == treeAfter { return "" }
+    const path = "/tmp/rbm-patch-" + String(processId()) + "-" + String(monotonicNanos())
+    const script = "exec 2>/dev/null; set -C; umask 077\n" +
+        "if command -v python3 >/dev/null 2>&1; then\n" +
+        "  git -C \"$1\" -c core.quotepath=false diff-tree --no-commit-id --stat -p -r --end-of-options \"$2\" \"$3\" -- | head -c \"$5\" | python3 -c \"import sys; sys.stdout.write(sys.stdin.buffer.read().decode('utf-8','replace'))\" > \"$4\" || true\n" +
+        "else\n" +
+        "  git -C \"$1\" -c core.quotepath=false diff-tree --no-commit-id --stat -p -r --end-of-options \"$2\" \"$3\" -- | head -c \"$5\" | (iconv -f UTF-8 -t UTF-8 -c || true) > \"$4\" || true\n" +
+        "fi"
+    const _, err = runProcess("/bin/bash", ["-c", script, "patch", cwd, treeBefore, treeAfter, path, String(maxChars)])
+    if err != null { return "" }
+    const raw, rerr = readText(path, maxChars + 4096)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    if rerr != null { return "" }
+    return raw
+}
+
+export fn changedFilesCount(cwd: string, treeBefore: string, treeAfter: string): i32 {
+    if treeBefore == "" || treeAfter == "" || treeBefore == treeAfter { return 0 }
+    const changes = changedFiles(cwd, treeBefore, treeAfter, 0)
+    if changes.total < 0 { throw "无法比较 Git 工作树快照" }
+    return changes.total
+}
+
+fn field(data, key: string): string {
+    if !JSON.has(data, key) || data[key] == null { return "" }
+    return String(data[key])
+}
+
+fn extractOptions(data): string[] {
+    const out: string[] = []
+    if !JSON.has(data, "options") || data.options == null { return out }
+    if JSON.stringify(data.options)[0] != "[" { return out }
+    for i in 0..data.options.length {
+        if out.length >= 4 { break }
+        const item = String(data.options[i])
+        if !blank(item) { out.push(item) }
+    }
+    return out
+}
+
+fn resultOpts(outcome: string, verdict: string, summary: string, askText: string, permRequest, note: string, options: string[]) {
+    return { outcome, verdict, summary, askText, permRequest, note, options }
+}
+
+fn result(outcome: string, verdict: string, summary: string, askText: string, permRequest, note: string) {
+    const none: string[] = []
+    return resultOpts(outcome, verdict, summary, askText, permRequest, note, none)
+}
+
+export fn judgeStep(db, step, attempt, parsedTail, exitCode: i32, outBody: string, treeAfter: string) {
+    const command = attempt.kind == "verify" || attempt.kind == "release"
+    if exitCode != 0 {
+        const why = exitCode == 124 ? "执行超时" : "执行失败，退出码 " + String(exitCode)
+        if attempt.kind == "verify" && exitCode > 0 && exitCode < 124 {
+            return result("review_fail", "fail", outBody, outBody == "" ? why : outBody, null, why)
+        }
+        return result("failed", "", outBody, why, null, why)
+    }
+    if command { return result("done", "pass", outBody, "", null, "命令执行成功") }
+    if !parsedTail.found {
+        if blank(outBody) { return result("failed", "", "", "执行端没有输出", null, "") }
+        if step.role == "review" {
+            return result("failed", "", outBody, "审核缺少交回标记与明确通过结论，请重试或用 /override 写明原因", null, "")
+        }
+        return result("accept", "", outBody, "缺少交回标记，请人工验收", null, "")
+    }
+    if !parsedTail.valid { return result("failed", "", outBody, "输出格式异常，请重试", null, "") }
+    const data = parsedTail.data
+    const schemaErr = validateStepSchema(data)
+    if schemaErr != "" { return result("failed", "", outBody, schemaErr, null, schemaErr) }
+    const status = field(data, "status")
+    let verdict = field(data, "verdict")
+    if verdict == "PASS" { verdict = "pass" }
+    else if verdict == "FAIL" { verdict = "fail" }
+    const summary = field(data, "summary") == "" ? outBody : field(data, "summary")
+    if status == "permission" {
+        const req = JSON.has(data, "request") ? data.request : null
+        let text = field(data, "question")
+        if text == "" { text = summary }
+        if req == null || JSON.stringify(req)[0] != "{" {
+            return result("failed", verdict, summary, "权限请求格式无效", null, "")
+        }
+        text += " [" + field(req, "kind") + " " + field(req, "scope") + "]"
+        return result(status, verdict, summary, text, req, "")
+    }
+    if status == "question" || status == "blocked" {
+        let text = field(data, "question")
+        if text == "" { text = field(data, "reason") }
+        if text == "" { text = summary }
+        if status == "question" && blank(text) {
+            return result("failed", verdict, summary, "提问缺少具体问题内容", null, "")
+        }
+        const opts = status == "question" ? extractOptions(data) : extractOptions(JSON.parse("{}"))
+        return resultOpts(status, verdict, summary, text, null, "", opts)
+    }
+    if verdict == "fail" && (step.role == "review" || step.role == "test") {
+        return result("review_fail", verdict, summary, summary == "" ? "审核未通过" : summary, null, "")
+    }
+    if status != "done" || verdict == "fail" {
+        return result("failed", verdict, summary, "执行端没有交回有效的完成状态", null, "")
+    }
+    if step.role == "review" && verdict != "pass" {
+        return result("failed", verdict, summary, "审核缺少明确的通过结论", null, "")
+    }
+    if step.role == "test" {
+        return result("accept", verdict, summary, "模型测试需人工验收，或配置核验命令", null, "")
+    }
+    if step.role == "dev" || step.role == "automation" {
+        if attempt.treeBefore == "" || treeAfter == "" {
+            return result("accept", verdict, summary, "缺少 Git 工作树快照，请人工验收", null, "")
+        }
+        if attempt.treeBefore == treeAfter {
+            return result("accept", verdict, summary, "没有代码变更，请人工验收", null, "")
+        }
+    }
+    return result("done", verdict, summary, "", null, "")
+}

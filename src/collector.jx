@@ -3,21 +3,74 @@ import { runProcess } from "std.os"
 import { writeStderr } from "std.io"
 import { snapshot, refresh, commit, getTask } from "./store"
 import { argumentsFor, invoke } from "./agents"
-import { prompt } from "./carrot"
+import { prompt, token } from "./carrot"
+import { blank, excerpt } from "./text"
 
 struct Advice { id: string, version: string, summary: string, agent: string, priority: string, question: string, target: string }
 
 export fn parseAdvice(text) {
-    // 部分模型会加代码围栏。只剥离围栏，内容仍按严格 JSON 解析。
+    // 始终提取首个 { 到最后一个 }，兼容前后附带说明文字的模型输出。
     let body = text
-    if text.indexOf("```") >= 0 {
-        const start = text.indexOf("{")
-        let end = text.length
-        while end > 0 && text[end - 1] != "}" { end -= 1 }
-        if start >= 0 && end > start { body = text.slice(start, end) }
+    const start = text.indexOf("{")
+    let end = text.length
+    while end > 0 && text[end - 1] != "}" { end -= 1 }
+    if start >= 0 && end > start { body = text.slice(start, end) }
+    const raw = JSON.parse(body)
+    const baseJson = JSON.stringify({
+        id: raw.id,
+        version: raw.version,
+        summary: raw.summary,
+        agent: raw.agent,
+        priority: raw.priority,
+        question: raw.question,
+        target: raw.target
+    })
+    const data: Advice = JSON.parse(baseJson)
+    const out = JSON.parse(JSON.stringify(data))
+    if JSON.has(raw, "subtasks") && raw.subtasks != null {
+        out.subtasks = raw.subtasks
     }
-    const data: Advice = JSON.parse(body)
-    return data
+    return out
+}
+
+export fn completeIntake(root, id, expectedToken, expectedFocus, status, raw) {
+    const db = snapshot(root)
+    refresh(db)
+    if !JSON.has(db.tasks, id) { return "stale" }
+    const t = getTask(db, id)
+    if t.state != "proposed" || !t.pending { return "stale" }
+    if token(db, t) != expectedToken || db.focusVersion != expectedFocus { return "stale" }
+    let parseErr = ""
+    if status == 0 && !blank(raw) {
+        try {
+            const data = parseAdvice(raw)
+            const hasSubs = JSON.has(data, "subtasks") && data.subtasks != null && data.subtasks.length > 0
+            if !hasSubs && data.question == "" && data.target == "" && data.agent == "dev" {
+                data.subtasks = [
+                    { text: t.text, agent: "dev", priority: data.priority, after: [] },
+                    { text: "核验并测试：" + excerpt(t.text, 80), agent: "test", priority: data.priority, after: [1] },
+                    { text: "审核改动与验收：" + excerpt(t.text, 80), agent: "review", priority: data.priority, after: [2] }
+                ]
+            }
+            commit(root, { kind: "suggest", id, advice: data })
+            return "ok"
+        } catch (err) {
+            // 建议格式或拆解校验失败时转为待确认问题，避免死循环重试。
+            parseErr = excerpt(String(err), 120)
+        }
+    }
+    const reason = parseErr != "" ? "（" + parseErr + "）" : ""
+    const fallback = {
+        id: t.id,
+        version: token(db, t),
+        summary: t.summary == "" ? excerpt(t.text, 120) : t.summary,
+        agent: t.agent,
+        priority: t.priority,
+        question: "自动需求分析失败" + reason + "，请补充要求后重试，或用 /ok 按原建议继续。",
+        target: ""
+    }
+    commit(root, { kind: "suggest", id, advice: fallback })
+    return "fallback"
 }
 
 fn tell(text) {

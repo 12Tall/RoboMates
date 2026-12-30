@@ -1,0 +1,196 @@
+// JX 侧常驻 TTY 宿主桥接：宿主独占 stdin/stdout/termios，JX 仅通过文件队列交换 JSON 帧。
+import { makeDir, readText, writeTextNew } from "std.fs"
+import { getEnv, processId, runProcess } from "std.os"
+import { monotonicNanos } from "std.time"
+import { whole } from "./policy"
+
+fn findHostPy(): string {
+    const mainEnv, merr = getEnv("RBM_MAIN")
+    let mainPath = ""
+    if merr == null { mainPath = mainEnv }
+    const tmp = "/tmp/rbm-hostpath-" + String(processId()) + "-" + String(monotonicNanos())
+    const script =
+        "parent=$1; mp=$2; out=$3\n" +
+        "if [ -z \"$mp\" ]; then\n" +
+        "  mapfile -d '' -t args < \"/proc/$parent/cmdline\" 2>/dev/null || true\n" +
+        "  if [ \"${#args[@]}\" -ge 3 ] && [ \"${args[1]}\" = \"run\" ]; then mp=\"${args[2]}\"; fi\n" +
+        "fi\n" +
+        "if [ -n \"$mp\" ]; then\n" +
+        "  d=$(dirname -- \"$mp\")\n" +
+        "  if [ -f \"$d/v2/tty_host.py\" ]; then printf '%s' \"$d/v2/tty_host.py\" > \"$out\"; exit 0; fi\n" +
+        "fi\n" +
+        "if [ -f \"src/v2/tty_host.py\" ]; then printf '%s' \"src/v2/tty_host.py\" > \"$out\"; exit 0; fi\n" +
+        "exit 1\n"
+    const code, err = runProcess("/usr/bin/bash", ["-c", script, "find-host", String(processId()), mainPath, tmp])
+    if err != null {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return ""
+    }
+    if code != 0 {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+        return ""
+    }
+    const raw, rerr = readText(tmp, 4096)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", tmp])
+    if rerr != null { return "" }
+    return raw
+}
+
+export fn startHost(tmpDir: string) {
+    const hostPy = findHostPy()
+    if hostPy == "" { return { ok: false, dir: "", pid: "", stty: "", outSeq: 1, inSeq: 1 } }
+    const dir = tmpDir + "/tty-" + String(processId()) + "-" + String(monotonicNanos())
+    const _, _ = makeDir(tmpDir)
+    const _, _ = makeDir(dir)
+    const _, _ = makeDir(dir + "/in")
+    const _, _ = makeDir(dir + "/out")
+    const histFile = tmpDir + "/history.jsonl"
+    const termVal, termErr = getEnv("TERM")
+    let term = "xterm-256color"
+    if termErr == null {
+        if termVal != "" { term = termVal }
+    }
+    const script =
+        "umask 077\n" +
+        "command -v python3 >/dev/null 2>&1 || exit 2\n" +
+        "dir=$1; py=$2; ppid=$3; hf=$4; term=$5; tmpdir=$6\n" +
+        "alive() { [ -n \"$1\" ] && kill -0 \"$1\" 2>/dev/null || return 1; [ -r \"/proc/$1/stat\" ] || return 0; st=$(cat \"/proc/$1/stat\" 2>/dev/null || true); st=${st##*) }; case \"$st\" in Z*) return 1 ;; esac; return 0; }\n" +
+        "for old in \"$tmpdir\"/tty-*; do\n" +
+        "  [ -d \"$old\" ] || continue\n" +
+        "  [ \"$old\" = \"$dir\" ] && continue\n" +
+        "  if [ -f \"$old/pid\" ]; then\n" +
+        "    opid=$(cat \"$old/pid\" 2>/dev/null || true)\n" +
+        "    alive \"$opid\" && continue\n" +
+        "  fi\n" +
+        "  rm -rf -- \"$old\" 2>/dev/null || true\n" +
+        "done\n" +
+        "stty -g <&0 2>/dev/null | tr -d '\\r\\n' >\"$dir/stty\" || true\n" +
+        "saved=$(cat \"$dir/stty\" 2>/dev/null || true)\n" +
+        "mkfifo -- \"$dir/tick\" 2>/dev/null || true\n" +
+        "export LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=\"$term\"\n" +
+        "exec 3<&0 4>&1\n" +
+        "python3 -I \"$py\" \"$dir\" \"$ppid\" \"$hf\" <&3 >&4 2>>\"$dir/host.log\" &\n" +
+        "hpid=$!\n" +
+        "printf '%s' \"$hpid\" >\"$dir/pid\"\n" +
+        "i=0\n" +
+        "while [ $i -lt 50 ]; do\n" +
+        "  [ -f \"$dir/ready\" ] && exit 0\n" +
+        "  if ! alive \"$hpid\"; then\n" +
+        "    printf '\\033[?1049l\\033[?2004l\\033[?7h\\033[?25h' >&4 2>/dev/null || true\n" +
+        "    [ -n \"$saved\" ] && stty \"$saved\" <&3 2>/dev/null || true\n" +
+        "    rm -rf -- \"$dir\" 2>/dev/null || true\n" +
+        "    exit 3\n" +
+        "  fi\n" +
+        "  /bin/sleep 0.05\n" +
+        "  i=$((i + 1))\n" +
+        "done\n" +
+        "kill -TERM \"$hpid\" 2>/dev/null || true\n" +
+        "/bin/sleep 0.1\n" +
+        "kill -KILL \"$hpid\" 2>/dev/null || true\n" +
+        "printf '\\033[?1049l\\033[?2004l\\033[?7h\\033[?25h' >&4 2>/dev/null || true\n" +
+        "[ -n \"$saved\" ] && stty \"$saved\" <&3 2>/dev/null || true\n" +
+        "rm -rf -- \"$dir\" 2>/dev/null || true\n" +
+        "exit 4\n"
+    const code, err = runProcess("/usr/bin/bash", ["-c", script, "start-host", dir, hostPy, String(processId()), histFile, term, tmpDir])
+    if err != null { return { ok: false, dir: "", pid: "", stty: "", outSeq: 1, inSeq: 1 } }
+    if code != 0 { return { ok: false, dir: "", pid: "", stty: "", outSeq: 1, inSeq: 1 } }
+    const pidRaw, perr = readText(dir + "/pid", 32)
+    let pid = ""
+    if perr == null { pid = pidRaw }
+    const sttyRaw, serr = readText(dir + "/stty", 1024)
+    let savedStty = ""
+    if serr == null { savedStty = sttyRaw }
+    return { ok: true, dir, pid, stty: savedStty, outSeq: 1, inSeq: 1 }
+}
+
+export fn hostCols(sess): i32 {
+    if !sess.ok { return 80 }
+    const raw, err = readText(sess.dir + "/cols", 32)
+    if err != null { return 80 }
+    let t = raw
+    let b = t.length
+    while b > 0 && " \t\r\n".indexOf(t[b - 1]) >= 0 { b -= 1 }
+    const c = whole(t.slice(0, b))
+    return c >= 20 ? c : 80
+}
+
+export fn sendFrame(sess, frame): bool {
+    if !sess.ok { return false }
+    const path = sess.dir + "/out/" + String(sess.outSeq) + ".json"
+    const _, err = writeTextNew(path, JSON.stringify(frame))
+    if err != null { return false }
+    sess.outSeq += 1
+    return true
+}
+
+// 零 fork 等待：监听下一个用户输入文件或下一个事件文件出现，任一就绪立即返回（最多等 waitMs）。
+// 返回：0 = 就绪（有输入或新事件），1 = 超时，3 = 宿主已退出。
+export fn waitInput(sess, nextEventFile: string, waitMs: i32): i32 {
+    if !sess.ok { return 3 }
+    const nextIn = sess.dir + "/in/" + String(sess.inSeq) + ".json"
+    const steps = waitMs > 50 ? i32(f64(waitMs - (waitMs % 50)) / 50.0) : 1
+    const script =
+        "dir=$1; hpid=$2; nin=$3; nev=$4; n=$5\n" +
+        "alive() { [ -n \"$1\" ] && kill -0 \"$1\" 2>/dev/null || return 1; [ -r \"/proc/$1/stat\" ] || return 0; st=$(cat \"/proc/$1/stat\" 2>/dev/null || true); st=${st##*) }; case \"$st\" in Z*) return 1 ;; esac; return 0; }\n" +
+        "exec 9<>\"$dir/tick\" 2>/dev/null || true\n" +
+        "i=0\n" +
+        "while [ $i -lt $n ]; do\n" +
+        "  [ -f \"$nin\" ] && exit 0\n" +
+        "  [ -n \"$nev\" ] && [ -f \"$nev\" ] && exit 0\n" +
+        "  alive \"$hpid\" || exit 3\n" +
+        "  read -r -t 0.05 -u 9 2>/dev/null || :\n" +
+        "  i=$((i + 1))\n" +
+        "done\n" +
+        "exit 1\n"
+    const code, err = runProcess("/usr/bin/bash", ["-c", script, "wait-host", sess.dir, sess.pid, nextIn, nextEventFile, String(steps)])
+    if err != null { return 3 }
+    return code
+}
+
+export fn recvInput(sess) {
+    if !sess.ok { return { found: false, kind: "eof", line: "", viewFirst: 0, shownMs: 0 } }
+    const path = sess.dir + "/in/" + String(sess.inSeq) + ".json"
+    const raw, err = readText(path, 262144)
+    if err != null {
+        if err == "NotFound" { return { found: false, kind: "", line: "", viewFirst: 0, shownMs: 0 } }
+        const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+        sess.inSeq += 1
+        const msg = err == "TooLarge" ? "输入内容过大（超过 256 KB），请分段发送" : "读取输入失败（" + err + "），请重试"
+        return { found: true, kind: "error", line: msg, viewFirst: 0, shownMs: 0 }
+    }
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    sess.inSeq += 1
+    try {
+        const obj = JSON.parse(raw)
+        const kind = JSON.has(obj, "kind") ? String(obj.kind) : ""
+        const line = JSON.has(obj, "line") ? String(obj.line) : ""
+        const vf = JSON.has(obj, "viewFirst") ? whole(obj.viewFirst) : 0
+        const sm = JSON.has(obj, "shownMs") ? whole(obj.shownMs) : 0
+        return { found: true, kind, line, viewFirst: vf, shownMs: sm }
+    } catch (_) {
+        return { found: true, kind: "error", line: "输入帧格式损坏，已跳过", viewFirst: 0, shownMs: 0 }
+    }
+}
+
+export fn stopHost(sess) {
+    if !sess.ok { return }
+    const _ = sendFrame(sess, { quit: true })
+    const script =
+        "dir=$1; hpid=$2; saved=$3\n" +
+        "alive() { [ -n \"$1\" ] && kill -0 \"$1\" 2>/dev/null || return 1; [ -r \"/proc/$1/stat\" ] || return 0; st=$(cat \"/proc/$1/stat\" 2>/dev/null || true); st=${st##*) }; case \"$st\" in Z*) return 1 ;; esac; return 0; }\n" +
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n" +
+        "  alive \"$hpid\" || break\n" +
+        "  /bin/sleep 0.05\n" +
+        "done\n" +
+        "if alive \"$hpid\"; then\n" +
+        "  kill -TERM \"$hpid\" 2>/dev/null || true\n" +
+        "  /bin/sleep 0.1\n" +
+        "  kill -KILL \"$hpid\" 2>/dev/null || true\n" +
+        "fi\n" +
+        "printf '\\033[?1049l\\033[?2004l\\033[?7h\\033[?25h' >&1 2>/dev/null || true\n" +
+        "saved=$(printf '%s' \"$saved\" | tr -d '\\r\\n')\n" +
+        "if [ -n \"$saved\" ]; then stty \"$saved\" <&0 2>/dev/null || stty sane <&0 2>/dev/null || true; else stty sane <&0 2>/dev/null || true; fi\n" +
+        "rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    const _, _ = runProcess("/usr/bin/bash", ["-c", script, "stop-host", sess.dir, sess.pid, sess.stty])
+    sess.ok = false
+}

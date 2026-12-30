@@ -12,24 +12,38 @@ fn validArgs(args: string[]): bool {
     const last = args.length - 1
     let pos = 0
     if last >= 6 && args[0] == "-p" && args[1] == "--no-session-persistence" &&
-    args[2] == "--strict-mcp-config" && args[3] == "--tools" && args[4] == "" {
+    args[2] == "--strict-mcp-config" && args[3] == "--tools" {
         // 真实 claude 的 --tools 会吞掉后面的提示词，必须以 -- 隔开。
         if args[last - 1] != "--" { return false }
+        const tools = args[4]
+        if tools != "" && tools != "Read,Glob,Grep" && tools != "Read,Glob,Grep,Bash" && tools != "Read,Edit,Write,Glob,Grep,Bash" { return false }
         pos = 5
+        if tools == "Read,Edit,Write,Glob,Grep,Bash" {
+            if pos + 1 >= last - 1 || args[pos] != "--permission-mode" || args[pos + 1] != "acceptEdits" { return false }
+            pos += 2
+        }
         if pos + 1 < last - 1 && args[pos] == "--model" && args[pos + 1] != "" { pos += 2 }
         return pos == last - 1
     } else if last >= 4 && args[0] == "--no-tools" && args[1] == "--no-extensions" &&
     args[2] == "--no-session" && args[3] == "-p" {
         pos = 4
+    } else if last >= 5 && args[0] == "--no-extensions" && args[1] == "--no-session" &&
+    args[2] == "-p" && args[3] == "--tools" &&
+    (args[4] == "read,grep,find,ls" || args[4] == "read,grep,find,ls,edit,write,bash") {
+        pos = 5
+    } else if last >= 3 && args[0] == "--no-extensions" && args[1] == "--no-session" && args[2] == "-p" {
+        pos = 3
     } else if last >= 5 && args[0] == "exec" && args[1] == "--ephemeral" &&
-    args[2] == "--skip-git-repo-check" && args[3] == "--sandbox" && args[4] == "read-only" {
+    args[2] == "--skip-git-repo-check" && args[3] == "--sandbox" && (args[4] == "read-only" || args[4] == "workspace-write") {
         pos = 5
     } else if last >= 4 && args[0] == "--mode" && args[1] == "plan" &&
     args[2] == "--sandbox" && args[last - 1] == "--print" {
         pos = 3
+    } else if last >= 2 && args[0] == "--sandbox" && args[last - 1] == "--print" {
+        pos = 1
     } else { return false }
     if pos + 1 < last && args[pos] == "--model" && args[pos + 1] != "" { pos += 2 }
-    if args[0] == "--mode" { pos += 1 }
+    if args[last - 1] == "--print" { pos += 1 }
     return pos == last
 }
 
@@ -44,6 +58,23 @@ fn advise(message: string): i32 {
     reply.summary = "确认兼容范围，再由开发角色落实需求"
     reply.priority = "P1"
     reply.question = "需要兼容旧版吗？"
+    if message.indexOf("测试自动拆解") >= 0 {
+        reply.question = ""
+        reply.summary = "已拆解为策划、开发与审核三步"
+        const out = JSON.parse(JSON.stringify(reply))
+        out.subtasks = [
+            { text: "梳理接口规格", agent: "plan", priority: "P1", after: [] },
+            { text: "实现核心逻辑", agent: "dev", priority: "P1", after: [1] },
+            { text: "审核改动，测试审核通过", agent: "review", priority: "P1", after: [2] }
+        ]
+        print(JSON.stringify(out))
+        return 0
+    }
+    if message.indexOf("测试拆解失败") >= 0 { return 2 }
+    if message.indexOf("验证结果查看") >= 0 {
+        reply.question = ""
+        reply.summary = "直接执行验证"
+    }
     if message.indexOf("只支持新版") >= 0 {
         reply.question = ""
         reply.summary = "已明确只支持新版，交由开发角色实现"
@@ -65,38 +96,49 @@ fn main(): i32 {
     const message = args[args.length - 1]
     if message.indexOf("你是宫廷胡萝卜") == 0 { return advise(message) }
     if message.indexOf("你负责") != 0 { return 2 }
-    if message.indexOf("测试失败") >= 0 { return 7 }
-    if message.indexOf("测试慢任务") >= 0 {
+    const jsonAt = message.indexOf("{\"text\":")
+    const taskPart = jsonAt >= 0 ? message.slice(jsonAt, message.length) : message
+    if args[0] == "exec" && taskPart.indexOf("测试备用") >= 0 { print("备用成功🥕"); return 0 }
+    if taskPart.indexOf("测试目录") >= 0 {
+        const code, err = runProcess("/bin/pwd", [])
+        if err != null { return 3 }
+        return code
+    }
+    if taskPart.indexOf("测试失败") >= 0 { return 7 }
+    if taskPart.indexOf("测试慢任务") >= 0 {
         const code, err = runProcess("/bin/sleep", ["2"])
         if err != null { return 3 }
         if code != 0 { return code }
     }
-    if message.indexOf("测试空输出") >= 0 { return 0 }
-    if message.indexOf("测试环境") >= 0 {
+    if taskPart.indexOf("测试空输出") >= 0 { return 0 }
+    if taskPart.indexOf("测试环境") >= 0 {
         const seen, absent = getEnv("ROBO_SEEN")
         const _, hidden = getEnv("ROBO_HIDDEN")
         print("SEEN=" + (absent == null ? seen : "无") + " HIDDEN=" + (hidden == null ? "泄漏" : "无"))
         return 0
     }
-    if message.indexOf("测试判定") >= 0 {
-        if message.indexOf("第二版成果") >= 0 { print("符合要求\n\n**VERDICT: PASS**") }
-        else if message.indexOf("测试无结论") >= 0 { print("看起来不错") }
-        else { print("缺少去空白。规则写着 VERDICT: PASS 才能放行\nVERDICT: FAIL") }
+    if taskPart.indexOf("测试阻塞") >= 0 { print("缺少权限，无法执行\nSTATUS: BLOCKED"); return 0 }
+    if taskPart.indexOf("测试无状态") >= 0 { print("只写了一半，没有状态行"); return 0 }
+    if taskPart.indexOf("测试审核通过") >= 0 { print("符合要求\nVERDICT: PASS\nSTATUS: DONE"); return 0 }
+    if taskPart.indexOf("测试判定") >= 0 {
+        if taskPart.indexOf("第二版成果") >= 0 { print("符合要求\n\n**VERDICT: PASS**\nSTATUS: DONE") }
+        else if taskPart.indexOf("测试无结论") >= 0 { print("看起来不错\nSTATUS: DONE") }
+        else { print("缺少去空白。规则写着 VERDICT: PASS 才能放行\nVERDICT: FAIL\nSTATUS: DONE") }
         return 0
     }
     if message.indexOf("这是返工") >= 0 {
         if message.indexOf("缺少去空白") < 0 || message.indexOf("第一版成果") < 0 { return 9 }
-        print("第二版成果")
+        print("第二版成果\nSTATUS: DONE")
         return 0
     }
-    if message.indexOf("测试初版") >= 0 { print("第一版成果"); return 0 }
-    if message.indexOf("测试交接") >= 0 { print(message); return 0 }
-    if message.indexOf("测试长成果") >= 0 {
+    if taskPart.indexOf("测试初版") >= 0 { print("第一版成果\nSTATUS: DONE"); return 0 }
+    if taskPart.indexOf("测试交接") >= 0 { print(message); return 0 }
+    if taskPart.indexOf("测试长成果") >= 0 {
         for i in 0..2500 { print("第", i, "行内容") }
         print("END-ROBOT")
         return 0
     }
-    print("离线模拟任务已完成")
+    print("离线模拟任务已完成\nSTATUS: DONE")
     return 0
 }
 

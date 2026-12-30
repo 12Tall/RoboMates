@@ -1,10 +1,7 @@
-import { isAscii } from "std.ascii"
+import { utf8Length } from "std.unicode"
 
-// 非 ASCII 按 3 字节估算。四字节表情会略低估，由软上限与 64 KiB 硬上限之间的余量吸收。
 export fn bytes(text) {
-    let n = 0
-    for i in 0..text.length { n += isAscii(text[i]) ? 1 : 3 }
-    return n
+    return utf8Length(text)
 }
 
 export fn excerpt(text, max) {

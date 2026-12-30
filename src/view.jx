@@ -1,0 +1,140 @@
+import { fromCode } from "std.ascii"
+import { rejected } from "./agents"
+import { allOffline } from "./doctor"
+import { excerpt, quotient } from "./text"
+
+fn ansi(code: string): string { return fromCode(27) + "[" + code + "m" }
+
+fn colorIcon(t, colored: bool): string {
+    const sym = icon(t)
+    if !colored { return sym }
+    if t.state == "done" { return ansi("32;1") + sym + ansi("0") }
+    if t.state == "running" { return ansi("36;1") + sym + ansi("0") }
+    if t.state == "waiting" || t.state == "unverified" { return ansi("33;1") + sym + ansi("0") }
+    if t.state == "failed" || (t.state == "reported" && rejected(t)) { return ansi("31;1") + sym + ansi("0") }
+    if t.state == "reported" { return ansi("35;1") + sym + ansi("0") }
+    if t.state == "approved" { return ansi("34;1") + sym + ansi("0") }
+    return ansi("90") + sym + ansi("0")
+}
+
+fn progressBar(done: i32, total: i32): string {
+    const width = 10
+    const filled = total == 0 ? 0 : quotient(done * width, total)
+    let bar = ""
+    for i in 0..width { bar += i < filled ? "█" : "░" }
+    return "[" + bar + "]"
+}
+
+fn icon(t) {
+    if t.state == "done" { return "✓" }
+    if t.state == "running" { return "⠹" }
+    if t.state == "waiting" || t.state == "unverified" { return "?" }
+    if t.state == "failed" || (t.state == "reported" && rejected(t)) { return "✗" }
+    if t.state == "reported" { return "●" }
+    if t.state == "approved" { return "▸" }
+    if t.state == "cancelled" || t.state == "merged" { return "-" }
+    return "·"
+}
+
+fn waitNames(db, t) {
+    let list = ""
+    for i in 0..t.requires.length {
+        const dep = db.tasks[t.requires[i]]
+        if dep == null || dep.state == "done" { continue }
+        if list != "" { list += "、" }
+        list += dep.agent + "(" + excerpt(dep.text, 12) + ")"
+    }
+    return list
+}
+
+fn lineFor(db, t, prefix, colored: bool) {
+    const title = t.summary != "" ? excerpt(t.summary, 32) : excerpt(t.text, 32)
+    let detail = t.agent
+    if t.state == "waiting" { detail += " · 需要你回答" }
+    else if t.state == "unverified" { detail += " · 无返回，需核对" }
+    else if t.state == "reported" && rejected(t) { detail += " · 审核未通过" }
+    else if t.state == "reported" { detail += " · 待验收" }
+    else if t.state == "running" { detail += " · 执行中" }
+    else if t.state == "failed" { detail += " · 失败" }
+    else if t.state == "done" && t.run != null && t.run.provider == "offline" { detail += " · 离线" }
+    else if t.state == "done" && t.run != null && t.run.provider != "" { detail += " · " + t.run.provider }
+    else if t.state != "done" && t.requires.length > 0 {
+        const w = waitNames(db, t)
+        if w != "" { detail += " · 等待：" + w }
+    }
+    if (JSON.has(db, "held") && db.held != null) || (JSON.has(t, "held") && t.held != null) { detail += " · ‖ 已暂停" }
+    if JSON.has(t, "stale") && t.stale { detail += " · 需复核" }
+    const idTag = colored ? ansi("90") + "#" + t.id + " " + ansi("0") : ""
+    const tail = colored ? ansi("90") + "   [" + detail + "]" + ansi("0") : "   [" + detail + "]"
+    return prefix + colorIcon(t, colored) + " " + idTag + title + tail
+}
+
+fn renderTreeImpl(db, title, colored: bool) {
+    let total = 0
+    let done = 0
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "split" || t.state == "merged" || t.state == "cancelled" { continue }
+        total += 1
+        if t.state == "done" { done += 1 }
+    }
+    const pct = total == 0 ? 0 : quotient(done * 100, total)
+    const holdBadge = (JSON.has(db, "held") && db.held != null) ? " · ‖ 已暂停" : ""
+    let out = colored
+        ? ansi("1;36") + "🥕 " + title + ansi("0") + "   " + ansi("32") + progressBar(done, total) + ansi("0") + " " + String(done) + "/" + String(total) + " 完成 · " + String(pct) + "%" + ansi("33;1") + holdBadge + ansi("0") + "\n"
+        : "🥕 " + title + "   " + String(done) + "/" + String(total) + " 完成 · " + String(pct) + "%" + holdBadge + "\n"
+    if db.ids.length == 0 {
+        out += "\n  还没有任务。输入 /task <需求> 创建任务，直接输入问题可对话，输入 ? 查看帮助。\n"
+        if allOffline(db) {
+            out += "\n提示：当前角色均为离线模式（未调用模型）。输入 /setup 可自动检测并绑定执行端。\n"
+        }
+        return out
+    }
+    out += "\n"
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if JSON.has(t, "source") && t.source != "" { continue }
+        if t.state == "merged" || t.state == "cancelled" { continue }
+        if t.state == "split" && JSON.has(t, "children") {
+            let cDone = 0
+            let cTotal = 0
+            for j in 0..t.children.length {
+                const c = db.tasks[t.children[j]]
+                if c == null { continue }
+                cTotal += 1
+                if c.state == "done" { cDone += 1 }
+            }
+            const sym = cDone == cTotal ? "✓" : "▸"
+            out += sym + " " + excerpt(t.text, 36) + "   (" + String(cDone) + "/" + String(cTotal) + ")\n"
+            for j in 0..t.children.length {
+                const c = db.tasks[t.children[j]]
+                if c == null { continue }
+                const branch = j + 1 == t.children.length ? "└─ " : "├─ "
+                out += lineFor(db, c, branch, colored) + "\n"
+            }
+        } else {
+            out += lineFor(db, t, "", colored) + "\n"
+        }
+    }
+    let prompts = ""
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.state == "waiting" {
+            prompts += "  ? [" + t.agent + "] " + t.question + "\n    → 直接输入回答（或 /say #" + t.id + " <内容>）\n"
+        } else if t.state == "reported" && rejected(t) {
+            prompts += "  ✗ [" + t.agent + "] " + excerpt(t.text, 24) + " 审核未通过\n    → /ok #" + t.id + " 例外放行 / /no #" + t.id + " <原因> 退回返工\n"
+        } else if t.state == "reported" {
+            prompts += "  ● [" + t.agent + "] " + excerpt(t.text, 24) + " 已完成\n    → /ok #" + t.id + " 验收通过 / /no #" + t.id + " <原因> 退回\n"
+        } else if t.state == "proposed" {
+            prompts += "  · [" + t.agent + "] " + excerpt(t.text, 24) + " 待批准\n    → /ok #" + t.id + " 批准执行 / /no #" + t.id + " <原因> 取消\n"
+        }
+    }
+    if prompts != "" { out += "\n需要你处理\n" + prompts }
+    if allOffline(db) {
+        out += "\n提示：当前角色均为离线模式（未调用模型）。输入 /setup 可自动检测并绑定执行端。\n"
+    }
+    return out
+}
+
+export fn renderTree(db, title) { return renderTreeImpl(db, title, false) }
+export fn renderTreeColored(db, title) { return renderTreeImpl(db, title, true) }

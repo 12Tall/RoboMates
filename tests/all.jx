@@ -15,8 +15,10 @@ fn run(args: string[]) {
     if status != 0 { throw "未通过 " + JSON.stringify(args) }
 }
 
-const files: string[] = ["src/main.jx", "tests/provider.jx", "tests/cli.jx", "tests/workspace.jx", "tests/board.jx", "tests/ops.jx", "tests/all.jx"]
+const files: string[] = ["src/main.jx", "src/v2/log.jx", "src/v2/model.jx", "src/v2/policy.jx", "src/v2/protocol.jx", "src/v2/adapters.jx", "src/v2/env.jx", "src/v2/evidence.jx", "src/v2/worker.jx", "src/v2/engine.jx", "src/v2/prompts.jx", "src/v2/notice.jx", "src/v2/render.jx", "src/v2/command.jx", "src/v2/ui.jx", "src/v2/migrate.jx", "tests/provider.jx", "tests/cli.jx", "tests/workspace.jx", "tests/board.jx", "tests/ops.jx", "tests/p1.jx", "tests/p2.jx", "tests/ux.jx", "tests/pm_features.jx", "tests/v2_core.jx", "tests/v2_engine.jx", "tests/v2_ui.jx", "tests/all.jx"]
 for i in 0..files.length { run(["check", files[i], "--strict"]) }
-const suites: string[] = ["cli", "workspace", "board", "ops"]
+const suites: string[] = ["cli", "workspace", "board", "ops", "p1", "p2", "ux", "pm_features", "v2_ui"]
 for i in 0..suites.length { run(["run", "tests/" + suites[i] + ".jx", "--", jx]) }
+run(["run", "tests/v2_core.jx"])
+run(["run", "tests/v2_engine.jx"])
 print("全部通过")

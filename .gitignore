@@ -1,4 +1,7 @@
 .pm/
 .robomet/
+dist/
+__pycache__/
+*.pyc
 /*.html
 !/workspace.html

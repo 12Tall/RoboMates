@@ -16,6 +16,123 @@ fn locate(name, path) {
     return ""
 }
 
+// 2 秒超时实测工具是否真正可启动，透传 PATH 与 HOME（避免 runProcess 空环境误杀依赖 node/运行库的 CLI）。
+export fn probeRunnable(file: string): bool {
+    const rawPath, pathErr = getEnv("PATH")
+    const pathVal = pathErr == null ? rawPath : "/usr/local/bin:/usr/bin:/bin"
+    const rawHome, homeErr = getEnv("HOME")
+    const homeVal = homeErr == null ? rawHome : ""
+    const script =
+        "export PATH=\"$2\" HOME=\"$3\"\n" +
+        "TO=/usr/bin/timeout\n" +
+        "if [ ! -x \"$TO\" ]; then TO=timeout; fi\n" +
+        "out=$(\"$TO\" 2 \"$1\" --version 2>&1); rc=$?\n" +
+        "if [ $rc -eq 0 ]; then exit 0; fi\n" +
+        "if [ $rc -eq 124 ] || [ $rc -eq 126 ] || [ $rc -eq 127 ] || [ $rc -ge 128 ]; then exit 1; fi\n" +
+        "out2=$(\"$TO\" 2 \"$1\" --help 2>&1); rc2=$?\n" +
+        "if [ $rc2 -eq 0 ]; then exit 0; fi\n" +
+        "if [ $rc2 -eq 124 ] || [ $rc2 -eq 126 ] || [ $rc2 -eq 127 ] || [ $rc2 -ge 128 ]; then exit 1; fi\n" +
+        "case \"$out $out2\" in\n" +
+        "  *'Cannot find module'*|*'No such file or directory'*|*'not found'*|*'Traceback'*|*'cannot open shared object'*) exit 1 ;;\n" +
+        "esac\n" +
+        "exit 0\n"
+    const code, err = runProcess("/bin/bash", ["-c", script, "probe-cli", file, pathVal, homeVal])
+    if err != null { return false }
+    return code == 0
+}
+
+export fn detectProviders(): string[] {
+    const path, missing = getEnv("PATH")
+    if missing != null { throw missing }
+    const candidates: string[] = ["claude", "agy", "codex", "pi"]
+    const found: string[] = []
+    for i in 0..candidates.length {
+        const file = locate(candidates[i], path)
+        if file != "" && probeRunnable(file) { found.push(candidates[i]) }
+    }
+    return found
+}
+
+export fn allOffline(db): bool {
+    for i in 0..db.names.length {
+        const a = db.agents[db.names[i]]
+        if a.temporary { continue }
+        if a.provider != "offline" { return false }
+    }
+    return true
+}
+
+fn contains(list: string[], item: string): bool {
+    for i in 0..list.length {
+        if list[i] == item { return true }
+    }
+    return false
+}
+
+fn pickProvider(order: string[], available: string[]) {
+    for i in 0..order.length {
+        if contains(available, order[i]) {
+            return { provider: order[i], model: order[i] == "claude" ? "opus" : "" }
+        }
+    }
+    return { provider: "offline", model: "" }
+}
+
+// 按角色定位推荐执行端：复杂推理优先 claude(opus) -> agy -> codex；开发执行优先 codex -> agy -> claude；其余优先 agy -> claude -> codex。
+export fn recommendTarget(role: string, available: string[]) {
+    if available.length == 0 { return { provider: "offline", model: "" } }
+    if role == "intake" || role == "architect" || role == "plan" || role == "security" || role == "review" || role == "test" {
+        return pickProvider(["claude", "agy", "codex", "pi"], available)
+    }
+    if role == "dev" || role == "automation" {
+        return pickProvider(["codex", "agy", "claude", "pi"], available)
+    }
+    return pickProvider(["agy", "claude", "codex", "pi"], available)
+}
+
+fn roleBusyForSwap(db, role: string): bool {
+    for i in 0..db.ids.length {
+        const t = db.tasks[db.ids[i]]
+        if t.agent == role && (t.state == "approved" || t.state == "running") { return true }
+    }
+    return false
+}
+
+// 互换两个同水平角色绑定的执行端/模型；未指定时优先在 dev↔review、plan↔dev 等异构对间自动挑选。
+export fn swapTargets(db, roleA: string, roleB: string) {
+    let a = roleA
+    let b = roleB
+    if a == "" && b == "" {
+        const pairs: string[] = ["dev,review", "plan,dev", "architect,dev", "test,dev"]
+        for i in 0..pairs.length {
+            const p = split(pairs[i], ",")
+            const r1 = p[0]
+            const r2 = p[1]
+            const a1 = db.agents[r1]
+            const a2 = db.agents[r2]
+            if a1.provider != "offline" && a2.provider != "offline" && !roleBusyForSwap(db, r1) && !roleBusyForSwap(db, r2) && (a1.provider != a2.provider || a1.model != a2.model) {
+                a = r1; b = r2; break
+            }
+        }
+        if a == "" { throw "没有可互换的在线异构角色对（需至少两个绑定不同的在线空闲角色）" }
+    }
+    if a == "" || b == "" || a == b { throw "请指定两个不同的角色，如：/swap dev review" }
+    if !JSON.has(db.agents, a) || !JSON.has(db.agents, b) { throw "未知角色：" + (!JSON.has(db.agents, a) ? a : b) }
+    const agA = db.agents[a]
+    const agB = db.agents[b]
+    if agA.temporary || agB.temporary { throw "临时专家角色不参与互换" }
+    if agA.provider == "offline" || agB.provider == "offline" { throw "离线角色不能互换，请先绑定执行端" }
+    if roleBusyForSwap(db, a) || roleBusyForSwap(db, b) { throw "角色正在执行任务中，请稍后再互换" }
+    if agA.provider == agB.provider && agA.model == agB.model { throw a + " 与 " + b + " 当前绑定相同，无需互换" }
+    return { a, b, aProvider: agB.provider, aModel: agB.model, bProvider: agA.provider, bModel: agA.model }
+}
+
+export fn metrics(db) {
+    const m = db.metrics
+    m.failRate = m.total == 0 ? 0.0 : 100.0 * f64(m.failed) / f64(m.total)
+    print(JSON.stringify(m))
+}
+
 // 只做本地检查，不启动模型，也不显示环境变量的值。
 export fn doctor(root, db) {
     let ok = true
@@ -30,12 +147,14 @@ export fn doctor(root, db) {
     const providers: string[] = ["claude", "agy", "pi", "codex"]
     for i in 0..providers.length {
         const file = locate(providers[i], path)
+        const runnable = file != "" && probeRunnable(file)
         let users = ""
         for j in 0..db.names.length {
             if db.agents[db.names[j]].provider == providers[i] { users += " " + db.names[j] }
         }
-        if file == "" && users != "" { ok = false }
-        print("执行端  ", providers[i], file == "" ? "未找到" : file, users == "" ? "" : "· 已绑定" + users)
+        if !runnable && users != "" { ok = false }
+        const statusText = file == "" ? "未找到" : (runnable ? file : file + "（无法启动，可能缺少运行环境）")
+        print("执行端  ", providers[i], statusText, users == "" ? "" : "· 已绑定" + users)
     }
     if db.config.env != "" {
         const names = split(db.config.env, ",")
@@ -61,5 +180,6 @@ export fn doctor(root, db) {
         count += 1
     }
     print(count == 0 ? "任务      没有需要处理的项" : "任务      需要关注 " + String(count) + " 项")
+    metrics(db)
     return ok ? 0 : 1
 }

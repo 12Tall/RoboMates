@@ -1,0 +1,585 @@
+// 调度规则。只读取 db，不修改。本模块不依赖其他 v2 模块，model.jx 单向引用它。
+
+// 序号可能来自 JSON，统一转成 i32 再作比较和下标。
+export fn whole(val): i32 {
+    const s = String(val)
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return 0 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+// 毫秒时间戳超过 i32，用 i64 解析避免溢出。
+export fn parseMs(val): i64 {
+    const s = String(val)
+    let n: i64 = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return 0 }
+        n = n * 10 + i64(d)
+    }
+    return n
+}
+
+// 总管离线时使用 plan 的执行端。model.effectiveBinding 由此导出。
+export fn resolveBinding(db, role: string) {
+    if !JSON.has(db.bindings, role) { throw "未知角色 " + role }
+    let b = db.bindings[role]
+    if role == "intake" && b.provider == "offline" { b = db.bindings["plan"] }
+    return { provider: b.provider, model: b.model }
+}
+
+fn stepOf(db, stepId: string) {
+    if !JSON.has(db.steps, stepId) { throw "步骤不存在 " + stepId }
+    return db.steps[stepId]
+}
+
+// 统一解析步骤实际生效的执行端：stick（备用端问答/授权后保持）优先于角色绑定。
+export fn effectiveStepBinding(db, step) {
+    if step != null && JSON.has(step, "stick") && step.stick != null && String(step.stick.provider) != "" {
+        return { provider: String(step.stick.provider), model: String(step.stick.model) }
+    }
+    return resolveBinding(db, String(step.role))
+}
+
+// 推导发布步骤对应的上游已审核/已产出代码树，确保授权后若工作树变化必须重新确认。
+export fn expectedReleaseTree(db, step): string {
+    if step == null || step.role != "release" { return "" }
+    let bestVer = 0
+    let bestTree = ""
+    for i in 0..step.needs.length {
+        const prev = stepOf(db, step.needs[i])
+        if prev.evidence != null {
+            const t = prev.evidence.treeAfter != "" ? String(prev.evidence.treeAfter) : String(prev.evidence.treeBefore)
+            const v = whole(prev.version)
+            if t != "" && v >= bestVer { bestVer = v; bestTree = t }
+        }
+    }
+    return bestTree
+}
+
+// 仅纳入会改变本次确认含义的内容（含角色当前实际执行端与已有授权），避免换端或授权变更后旧卡片仍生效。
+export fn stepStamp(db, stepId: string): string {
+    const step = stepOf(db, stepId)
+    const revs = JSON.parse("{}")
+    for i in 0..step.needs.length {
+        const id = step.needs[i]
+        revs[id] = stepOf(db, id).rev
+    }
+    const release = step.role == "release" ? db.config.release : ""
+    const relTree = step.role == "release" ? expectedReleaseTree(db, step) : ""
+    const binding = effectiveStepBinding(db, step)
+    return JSON.stringify({ version: step.version, revs, release, relTree, binding, grants: step.grants })
+}
+
+fn checking(role: string): bool { return role == "test" || role == "review" }
+
+fn hasGrant(step, kind: string): bool {
+    for i in 0..step.grants.length {
+        const g = JSON.parse(step.grants[i])
+        if g.kind == kind { return true }
+    }
+    return false
+}
+
+// release 授权绑定当前步骤版本、前置步骤版本、发布命令与已审核代码树，防止上游返工或外部改动后复用旧授权。
+export fn hasValidReleaseGrant(db, step): bool {
+    if step.role != "release" { return false }
+    const wantTree = expectedReleaseTree(db, step)
+    for i in 0..step.grants.length {
+        const g = JSON.parse(step.grants[i])
+        if g.kind != "release" { continue }
+        if JSON.has(g, "rev") && whole(g.rev) != whole(step.rev) { continue }
+        if JSON.has(g, "command") && String(g.command) != String(db.config.release) { continue }
+        if JSON.has(g, "inputRevs") && !revsMatch(db, step, g.inputRevs) { continue }
+        if JSON.has(g, "tree") && String(g.tree) != "" && wantTree != "" && String(g.tree) != wantTree { continue }
+        return true
+    }
+    return false
+}
+
+fn writes(step): bool {
+    return step.role == "dev" || step.role == "automation" || hasGrant(step, "write")
+}
+
+// verify/release 命令以及 auto 模式下可写测试均与写步骤互斥，防止污染代码快照与核验证据。
+fn exclusiveWorkdir(db, step): bool {
+    if writes(step) { return true }
+    if step.role == "release" { return true }
+    if step.role == "test" && (db.config.verify != "" || String(db.config.perm) == "auto") { return true }
+    return false
+}
+
+// 检查下游是否存在非取消的 review 步骤依赖当前步骤（直接或间接）。
+export fn hasReviewAfter(db, stepId: string): bool {
+    const target = stepOf(db, stepId)
+    const reached = JSON.parse("{}")
+    reached[stepId] = true
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..db.stepIds.length {
+            const s = db.steps[db.stepIds[i]]
+            if s.goalId != target.goalId || s.state == "cancelled" || JSON.has(reached, s.id) { continue }
+            for j in 0..s.needs.length {
+                if JSON.has(reached, s.needs[j]) {
+                    reached[s.id] = true
+                    changed = true
+                    if s.role == "review" { return true }
+                    break
+                }
+            }
+        }
+    }
+    return false
+}
+
+// 记录的前置版本与当前版本是否一致。
+fn revsMatch(db, step, revs): bool {
+    for i in 0..step.needs.length {
+        const id = step.needs[i]
+        if !JSON.has(revs, id) { return false }
+        if String(revs[id]) != String(stepOf(db, id).rev) { return false }
+    }
+    return true
+}
+
+fn needsReadyMemo(db, stepId: string, memo): bool {
+    const step = stepOf(db, stepId)
+    for i in 0..step.needs.length {
+        if !isFreshMemo(db, step.needs[i], memo) { return false }
+    }
+    return true
+}
+
+export fn needsReady(db, stepId: string): bool {
+    return needsReadyMemo(db, stepId, JSON.parse("{}"))
+}
+
+// 写角色本来就会改变代码树，所以要求测试和审核启动前看到的代码树（treeBefore）与上游写步骤产出一致。
+// 沿全部前置依赖链查找最新写步骤（覆盖 dev -> test -> review 间接链路）。
+// 若前置核验命令（如 cargo test）生成了 Cargo.lock 等文件，只要核验前树等于上游产出，审核看到核验后的树也视为有效。
+fn treeMatches(db, step): bool {
+    const mine = step.evidence.treeBefore != "" ? step.evidence.treeBefore : step.evidence.treeAfter
+    const lvl = String(step.evidence.level)
+    if !checking(step.role) || lvl == "user" || lvl == "override" || mine == "" { return true }
+    let latest = 0
+    let expected = ""
+    const queue: string[] = []
+    const seen = JSON.parse("{}")
+    for i in 0..step.needs.length {
+        queue.push(step.needs[i])
+        seen[step.needs[i]] = true
+    }
+    let pos = 0
+    while pos < queue.length {
+        const prev = stepOf(db, queue[pos])
+        pos += 1
+        if writes(prev) && prev.evidence != null && prev.evidence.treeAfter != "" {
+            const at = whole(prev.version)
+            if at >= latest { latest = at; expected = prev.evidence.treeAfter }
+        }
+        for j in 0..prev.needs.length {
+            const nid = prev.needs[j]
+            if !JSON.has(seen, nid) { seen[nid] = true; queue.push(nid) }
+        }
+    }
+    if expected == "" || expected == mine { return true }
+    // 检查是否有前置核验（test）基于 expected 运行并产生新树（如生成 lockfile / 缓存）
+    for i in 0..step.needs.length {
+        const prev = stepOf(db, step.needs[i])
+        if prev.role == "test" && prev.evidence != null && prev.evidence.level == "verified" &&
+           prev.evidence.treeBefore == expected && prev.evidence.treeAfter == mine {
+            return true
+        }
+    }
+    for i in 0..db.stepIds.length {
+        const other = db.steps[db.stepIds[i]]
+        if other.id == step.id || !writes(other) || other.evidence == null { continue }
+        if whole(other.version) > latest && other.evidence.treeAfter == mine { return true }
+    }
+    return false
+}
+
+// 记忆化版本，将密集 DAG 下的 O(2^n) 降为 O(V+E)。
+fn isFreshMemo(db, stepId: string, memo): bool {
+    if JSON.has(memo, stepId) { return memo[stepId] == true }
+    const step = stepOf(db, stepId)
+    let ok = true
+    if step.state != "done" || step.evidence == null { ok = false }
+    else if !revsMatch(db, step, step.evidence.inputRevs) { ok = false }
+    else if !needsReadyMemo(db, stepId, memo) { ok = false }
+    else if !treeMatches(db, step) { ok = false }
+    memo[stepId] = ok
+    return ok
+}
+
+// 前置失效会逐级传递，避免下游使用间接过期的成果。
+export fn isFresh(db, stepId: string): bool {
+    return isFreshMemo(db, stepId, JSON.parse("{}"))
+}
+
+export fn isHeld(db, stepId: string): bool {
+    if db.held != null { return true }
+    return stepOf(db, stepId).held != null
+}
+
+export fn isOpenGoal(g): bool {
+    return g != null && (g.state == "active" || g.state == "proposed")
+}
+
+export fn isOpenStep(db, s): bool {
+    if s == null || !JSON.has(db.goals, s.goalId) { return false }
+    return isOpenGoal(db.goals[s.goalId]) && s.state != "done" && s.state != "cancelled"
+}
+
+fn hasWriteStep(db, g): bool {
+    for i in 0..g.stepIds.length {
+        const s = db.steps[g.stepIds[i]]
+        if s != null && s.state != "cancelled" && writes(s) { return true }
+    }
+    return false
+}
+
+// 寻找目标的前序阻断目标（若前序目标仍在进行/待启动则返回其编号；已取消则沿其 after 继续追溯）。
+export fn goalBlocker(db, goalId: string): string {
+    if !JSON.has(db.goals, goalId) { return "" }
+    const startGoal = db.goals[goalId]
+    // 只有真正启动过自动执行（存在 attempt）的目标才跳过后补等待，避免手工 /ok 绕过整个目标的 after。
+    for i in 0..startGoal.stepIds.length {
+        const s = db.steps[startGoal.stepIds[i]]
+        if s != null && s.lastAttemptId != "" { return "" }
+    }
+    const visited = JSON.parse("{}")
+    visited[goalId] = true
+    let cur = JSON.has(startGoal, "after") ? String(startGoal.after) : ""
+    while cur != "" && !JSON.has(visited, cur) {
+        visited[cur] = true
+        if !JSON.has(db.goals, cur) { return "" }
+        const pg = db.goals[cur]
+        if pg.state == "done" { return "" }
+        if pg.state == "active" || pg.state == "proposed" { return String(pg.id) }
+        cur = JSON.has(pg, "after") ? String(pg.after) : ""
+    }
+    return ""
+}
+
+// 新目标含写步骤时，默认接在最近一个含写步骤的 active 目标之后，避免在半成品工作区抢跑。
+export fn defaultAfter(db, steps): string {
+    let wantWrite = false
+    for i in 0..steps.length {
+        const r = String(steps[i].role)
+        if r == "dev" || r == "automation" { wantWrite = true; break }
+    }
+    if !wantWrite { return "" }
+    let i = db.goalIds.length - 1
+    while i >= 0 {
+        const g = db.goals[db.goalIds[i]]
+        if g.state == "active" && hasWriteStep(db, g) { return String(g.id) }
+        i -= 1
+    }
+    return ""
+}
+
+// /res、/log 无参默认目标：优先未结束的待处理/运行中步骤，避免误选中最老的已完成 S1。
+export fn defaultStep(db, kind: string): string {
+    let i = db.stepIds.length - 1
+    while i >= 0 {
+        const s = db.steps[db.stepIds[i]]
+        if isOpenStep(db, s) && s.state == "needs_user" && (s.lastAttemptId != "" || s.lastResult != "") { return String(s.id) }
+        i -= 1
+    }
+    i = db.stepIds.length - 1
+    while i >= 0 {
+        const s = db.steps[db.stepIds[i]]
+        if isOpenStep(db, s) && s.state == "running" && s.lastAttemptId != "" { return String(s.id) }
+        i -= 1
+    }
+    // 其次取最近一次实际执行过的步骤（按 attemptIds 逆序，先开放目标后历史目标）
+    let j = db.attemptIds.length - 1
+    while j >= 0 {
+        const a = db.attempts[db.attemptIds[j]]
+        if a.stepId != "" && JSON.has(db.steps, a.stepId) {
+            const s = db.steps[a.stepId]
+            if isOpenGoal(db.goals[s.goalId]) && (kind == "log" ? s.lastAttemptId != "" : (s.lastAttemptId != "" || s.lastResult != "")) {
+                return String(s.id)
+            }
+        }
+        j -= 1
+    }
+    j = db.attemptIds.length - 1
+    while j >= 0 {
+        const a = db.attempts[db.attemptIds[j]]
+        if a.stepId != "" && JSON.has(db.steps, a.stepId) {
+            const s = db.steps[a.stepId]
+            const g = db.goals[s.goalId]
+            if g != null && g.state != "cancelled" && s.state != "cancelled" && (kind == "log" ? s.lastAttemptId != "" : (s.lastAttemptId != "" || s.lastResult != "")) {
+                return String(s.id)
+            }
+        }
+        j -= 1
+    }
+    i = db.stepIds.length - 1
+    while i >= 0 {
+        const s = db.steps[db.stepIds[i]]
+        const g = db.goals[s.goalId]
+        if g != null && g.state != "cancelled" && s.state != "cancelled" && (kind == "log" ? s.lastAttemptId != "" : (s.lastAttemptId != "" || s.lastResult != "")) {
+            return String(s.id)
+        }
+        i -= 1
+    }
+    return ""
+}
+
+// planned 是同一轮里已经排定、尚未写入事件的步骤。
+fn startCheck(db, stepId: string, planned: string[]): string {
+    if !JSON.has(db.steps, stepId) { return "步骤不存在 " + stepId }
+    const step = db.steps[stepId]
+    if step.state != "queued" { return "步骤 " + stepId + " 不在排队状态" }
+    if db.goals[step.goalId].state != "active" { return "目标 " + step.goalId + " 尚未启动或已结束" }
+    if isHeld(db, stepId) { return "已暂停，请先 /resume" }
+    const blocker = goalBlocker(db, step.goalId)
+    if blocker != "" { return "等待前序目标 " + blocker + " 完成（/go " + step.goalId + " 可不等）" }
+    for i in 0..step.needs.length {
+        const prev = stepOf(db, step.needs[i])
+        if prev.state != "done" { return "等待前置步骤 " + prev.id }
+        if !isFresh(db, prev.id) { return "前置步骤 " + prev.id + " 的成果已失效" }
+    }
+    if step.role == "release" {
+        if !hasValidReleaseGrant(db, step) { return "发布需要用户明确授权" }
+    } else {
+        const useCommand = step.role == "test" && db.config.verify != ""
+        if !useCommand && resolveBinding(db, step.role).provider == "offline" { return "角色 " + step.role + " 尚未绑定执行端" }
+    }
+    // 按在途的执行计数。目标取消后，进程退出前仍占用名额和写权限。
+    // 在途互斥依据 attempt 启动时的实际 kind，不因运行期间关闭 verify 而提前释放互斥。
+    const busy: string[] = []
+    let busyExclusiveStep = ""
+    for i in 0..planned.length {
+        busy.push(planned[i])
+        if busyExclusiveStep == "" && exclusiveWorkdir(db, stepOf(db, planned[i])) { busyExclusiveStep = planned[i] }
+    }
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.state == "running" && a.stepId != "" {
+            busy.push(a.stepId)
+            const runStep = stepOf(db, a.stepId)
+            if busyExclusiveStep == "" && (a.kind == "verify" || a.kind == "release" || exclusiveWorkdir(db, runStep)) {
+                busyExclusiveStep = a.stepId
+            }
+        }
+    }
+    if db.config.parallel > 0 && busy.length >= db.config.parallel { return "已达到并行上限 " + String(db.config.parallel) }
+    if exclusiveWorkdir(db, step) && busyExclusiveStep != "" {
+        return "步骤 " + busyExclusiveStep + " 正在占用工作区"
+    }
+    return ""
+}
+
+export fn canStart(db, stepId: string) {
+    const none: string[] = []
+    const reason = startCheck(db, stepId, none)
+    return { ok: reason == "", reason }
+}
+
+// 逐层向上找返工对象。同一层优先选写角色。
+export fn reworkTarget(db, step): string {
+    let level: string[] = []
+    for i in 0..step.needs.length { level.push(step.needs[i]) }
+    const seen = JSON.parse("{}")
+    while level.length > 0 {
+        let first = ""
+        const next: string[] = []
+        for i in 0..level.length {
+            const id = level[i]
+            if JSON.has(seen, id) { continue }
+            seen[id] = true
+            const prev = stepOf(db, id)
+            if checking(prev.role) {
+                for j in 0..prev.needs.length { next.push(prev.needs[j]) }
+                continue
+            }
+            if writes(prev) { return id }
+            if first == "" { first = id }
+        }
+        if first != "" { return first }
+        level = next
+    }
+    return ""
+}
+
+fn attemptRevs(db, step) {
+    if step.lastAttemptId == "" { return JSON.parse("{}") }
+    return db.attempts[step.lastAttemptId].inputRevs
+}
+
+// 可自动处理的返工或复核。没有时返回空字符串。
+fn autoRedo(db, stepId: string): string {
+    const step = stepOf(db, stepId)
+    if db.goals[step.goalId].state != "active" || isHeld(db, stepId) { return "" }
+    if !needsReady(db, stepId) { return "" }
+    if step.state == "done" {
+        if isFresh(db, stepId) { return "" }
+        // 上游已返工升版时，下游非 release 步骤（含 dev→dev→review 链路的第二个 dev）自动重跑，避免停滞。
+        if step.evidence != null && !revsMatch(db, step, step.evidence.inputRevs) && step.role != "release" && step.redoCount < 2 {
+            return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置步骤已返工更新，自动重新执行" })
+        }
+        if !checking(step.role) { return "" }
+        // 代码树不一致可能来自用户在外部的修改，重跑也未必消除；若 review 已基于外部改动通过且连续两次见到同一外部树，不再空跑第 3 次。
+        if step.evidence != null && revsMatch(db, step, step.evidence.inputRevs) {
+            if step.role == "review" && step.evidence.verdict == "pass" && step.redoCount >= 1 { return "" }
+            if step.redoCount >= 2 { return "" }
+        }
+        return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置成果或代码已更新，需要重新核验" })
+    }
+    if !checking(step.role) { return "" }
+    if step.state != "needs_user" || step.ask == null || step.ask.kind != "review_fail" { return "" }
+    // 前置已经返工完成，原来的不通过结论只针对旧版本。
+    if !revsMatch(db, step, attemptRevs(db, step)) {
+        return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置已返工，需要重新核验" })
+    }
+    const targetId = reworkTarget(db, step)
+    if targetId == "" { return "" }
+    const dest = stepOf(db, targetId)
+    if dest.state != "done" || dest.redoCount >= 2 || isHeld(db, targetId) { return "" }
+    return JSON.stringify({ kind: "redo", stepId, targetId, reason: step.ask.text })
+}
+
+export fn nextActions(db): string[] {
+    const out: string[] = []
+    let turnBusy = false
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.kind == "turn" && a.state == "running" { turnBusy = true }
+    }
+    if db.held == null && !turnBusy && resolveBinding(db, "intake").provider != "offline" {
+        const msgIds: string[] = []
+        for i in 0..db.messages.length {
+            const m = JSON.parse(db.messages[i])
+            if m.role == "user" && !m.processed { msgIds.push(m.id) }
+        }
+        if msgIds.length > 0 { out.push(JSON.stringify({ kind: "turn", msgIds })) }
+    }
+    // 两个审核可能指向同一个前置，一轮只退回一次。
+    const redone = JSON.parse("{}")
+    for i in 0..db.stepIds.length {
+        const raw = autoRedo(db, db.stepIds[i])
+        if raw == "" { continue }
+        const action = JSON.parse(raw)
+        if action.kind == "redo" {
+            if JSON.has(redone, action.targetId) { continue }
+            redone[action.targetId] = true
+        }
+        out.push(raw)
+    }
+    const planned: string[] = []
+    for i in 0..db.stepIds.length {
+        const stepId = db.stepIds[i]
+        if startCheck(db, stepId, planned) != "" { continue }
+        planned.push(stepId)
+        const useCommand = db.steps[stepId].role == "test" && db.config.verify != ""
+        const kind = useCommand ? "verify" : "step"
+        out.push(JSON.stringify({ kind, stepId }))
+    }
+    return out
+}
+
+// 即将自动返工的步骤不打扰用户。
+export fn openAsks(db): string[] {
+    const out: string[] = []
+    for i in 0..db.stepIds.length {
+        const id = db.stepIds[i]
+        const step = db.steps[id]
+        if step.state == "queued" && step.role == "release" {
+            if (db.goals[step.goalId].state == "active" && !hasValidReleaseGrant(db, step) && needsReady(db, id) && goalBlocker(db, step.goalId) == "") {
+                out.push(id)
+            }
+        } else if step.state == "needs_user" {
+            // 上游返工期间 autoRedo 尚不能安排复核，旧结论也不应要求用户处理。
+            if step.ask != null && step.ask.kind == "review_fail" && !needsReady(db, id) { continue }
+            if autoRedo(db, id) == "" { out.push(id) }
+        }
+    }
+    return out
+}
+
+// 兜底诊断：找出所有 active 但既无在途任务、也无下一步动作、又无待处理卡片的停滞目标，杜绝静默卡死。
+// 若仅因其他目标正在占用工作区或并行上限而正常排队，不算停滞。
+export fn stallReasons(db): string[] {
+    const out: string[] = []
+    let anyRunning = false
+    for i in 0..db.attemptIds.length {
+        if db.attempts[db.attemptIds[i]].state == "running" { anyRunning = true; break }
+    }
+    const asks = openAsks(db)
+    const askMap = JSON.parse("{}")
+    for i in 0..asks.length { askMap[asks[i]] = true }
+    const acts = nextActions(db)
+    const actGoal = JSON.parse("{}")
+    for i in 0..acts.length {
+        const a = JSON.parse(acts[i])
+        const sid = JSON.has(a, "stepId") ? String(a.stepId) : ""
+        if sid != "" && JSON.has(db.steps, sid) { actGoal[db.steps[sid].goalId] = true }
+    }
+    for i in 0..db.goalIds.length {
+        const g = db.goals[db.goalIds[i]]
+        if g.state != "active" { continue }
+        if JSON.has(actGoal, g.id) { continue }
+        if goalBlocker(db, g.id) != "" { continue }
+        let busy = false
+        let hasAsk = false
+        let normalQueue = false
+        let reason = ""
+        let holdTarget = ""
+        let staleStep = ""
+        for j in 0..g.stepIds.length {
+            const s = db.steps[g.stepIds[j]]
+            if s.state == "running" { busy = true; break }
+            if JSON.has(askMap, s.id) { hasAsk = true; break }
+            if reason == "" {
+                if s.state == "queued" {
+                    if isHeld(db, s.id) {
+                        if db.held != null {
+                            holdTarget = "all"
+                            reason = s.id + " 已暂停（全局暂停），输入 /resume 恢复"
+                        } else {
+                            holdTarget = String(s.id)
+                            reason = s.id + " 已暂停，输入 /resume " + s.id + " 恢复"
+                        }
+                    } else if needsReady(db, s.id) {
+                        const gate = canStart(db, s.id)
+                        if !gate.ok {
+                            if anyRunning && (gate.reason.indexOf("并行上限") >= 0 || gate.reason.indexOf("占用工作区") >= 0) {
+                                normalQueue = true
+                            } else {
+                                reason = s.id + "：" + gate.reason
+                            }
+                        }
+                    }
+                } else if s.state == "done" && !isFresh(db, s.id) {
+                    staleStep = String(s.id)
+                    reason = s.id + " 完成后工作区文件发生过外部修改；如确认无误可按 1 直接通过，或输入 /no " + s.id + " 重做"
+                }
+            }
+        }
+        if !busy && !hasAsk && !normalQueue {
+            if reason == "" { reason = "存在未满足依赖或已暂停，输入 /status 查看详情" }
+            out.push(JSON.stringify({ goalId: g.id, title: g.title, reason, holdTarget, staleStep }))
+        }
+    }
+    return out
+}
+
+// 返回约束的 JSON 文本，格式与 db.constraints 相同。
+export fn activeConstraints(db, goalId: string, stepId: string): string[] {
+    const out: string[] = []
+    for i in 0..db.constraints.length {
+        const c = JSON.parse(db.constraints[i])
+        if c.status != "confirmed" { continue }
+        if c.scope == "all" || c.scope == goalId || c.scope == stepId { out.push(db.constraints[i]) }
+    }
+    return out
+}

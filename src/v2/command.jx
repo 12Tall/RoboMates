@@ -1,0 +1,832 @@
+// v2 命令解析与执行：CLI 与终端 UI 共用同一入口，绝不劫持普通对话。
+import { readText } from "std.fs"
+import { split } from "std.string"
+import { detectProviders, recommendTarget } from "../doctor"
+import { blank } from "../text"
+import { recordWorkspaceLearning, renderEnvDetail, renderEnvOneLiner, surveyWorkspaceEnv } from "./env"
+import { append, load } from "./log"
+import { effectiveBinding } from "./model"
+import { cards } from "./notice"
+import { defaultAfter, defaultStep, openAsks, whole } from "./policy"
+import { renderCard, renderHistory, renderLog, renderPlanDetail, renderPlanDetailScope, renderResult, renderStatus } from "./render"
+import { migrateV1 } from "./migrate"
+import { stopAttempt } from "./worker"
+
+fn trim(s: string): string {
+    let a = 0
+    while a < s.length && " \t\r\n".indexOf(s[a]) >= 0 { a += 1 }
+    let b = s.length
+    while b > a && " \t\r\n".indexOf(s[b - 1]) >= 0 { b -= 1 }
+    return s.slice(a, b)
+}
+
+export fn fileExists(path: string): bool {
+    const _, err = readText(path, 1)
+    return err == null || err == "TooLarge"
+}
+
+// 自动探测常见项目测试命令（只作建议或经用户确认后启用，不静默执行未信任脚本）。
+export fn detectVerifyCandidate(cwd: string): string {
+    if fileExists(cwd + "/scripts/verify.sh") { return "sh scripts/verify.sh" }
+    if fileExists(cwd + "/Cargo.toml") { return "cargo test" }
+    if fileExists(cwd + "/go.mod") { return "go test ./..." }
+    if fileExists(cwd + "/package.json") {
+        const raw, err = readText(cwd + "/package.json", 65536)
+        if err == null {
+            try {
+                const pkg = JSON.parse(raw)
+                if JSON.has(pkg, "scripts") && pkg.scripts != null && JSON.has(pkg.scripts, "test") {
+                    const script = String(pkg.scripts.test)
+                    if !blank(script) && script.indexOf("no test specified") < 0 {
+                        if fileExists(cwd + "/pnpm-lock.yaml") { return "pnpm test" }
+                        if fileExists(cwd + "/yarn.lock") { return "yarn test" }
+                        return "npm test"
+                    }
+                }
+            } catch (_) {}
+        }
+    }
+    if fileExists(cwd + "/pytest.ini") { return "python3 -m pytest" }
+    if fileExists(cwd + "/pyproject.toml") {
+        const raw, err = readText(cwd + "/pyproject.toml", 65536)
+        if err == null {
+            if raw.indexOf("pytest") >= 0 { return "python3 -m pytest" }
+        }
+    }
+    return ""
+}
+
+// 共用的推荐分工绑定：冷启动（force=false，仅从未绑定过时触发）和 /setup（force=true）共用。
+export fn autoSetupV2(v2root: string, cwd: string, title: string, force: bool): string {
+    const db = load(v2root, cwd, title)
+    if !force && db.bindSeen { return "" }
+    const avail = detectProviders()
+    if avail.length == 0 {
+        if force { throw "未检测到可用的执行端（claude / agy / codex / pi）" }
+        return ""
+    }
+    const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    let summary = force ? "已完成推荐分工绑定：" : "🥕 已自动配置分工："
+    for i in 0..roles.length {
+        const rec = recommendTarget(roles[i], avail)
+        append(v2root, cwd, title, { kind: "bind", role: roles[i], provider: rec.provider, model: rec.model })
+        if roles[i] == "intake" || roles[i] == "dev" || roles[i] == "review" {
+            summary += " " + roles[i] + "→" + rec.provider + (rec.model == "" ? "" : ":" + rec.model)
+        }
+    }
+    let fbNote = ""
+    if db.config.fallback == "" && avail.length >= 2 {
+        append(v2root, cwd, title, { kind: "config", key: "fallback", value: "auto" })
+        fbNote = " · 失败自动换端"
+    }
+    let verifyTip = ""
+    const envProf = surveyWorkspaceEnv(v2root, cwd, load(v2root, cwd, title), true)
+    const envLine = renderEnvOneLiner(envProf)
+    if db.config.verify == "" {
+        const cand = String(envProf.verifyCandidate) != "" ? String(envProf.verifyCandidate) : detectVerifyCandidate(cwd)
+        if cand != "" {
+            verifyTip = "\n   检测到测试命令 `" + cand + "`，输入 /verify " + cand + " 即可开启自动核验（更改绑定用 /bind 或 /use）。"
+        }
+    }
+    return summary + fbNote + (envLine == "" ? "" : "\n   " + envLine) + verifyTip
+}
+
+fn words(s: string): string[] {
+    const out: string[] = []
+    let cur = ""
+    for i in 0..s.length {
+        const ch = s[i]
+        if " \t\r\n".indexOf(ch) >= 0 {
+            if cur != "" { out.push(cur); cur = "" }
+        } else {
+            cur += ch
+        }
+    }
+    if cur != "" { out.push(cur) }
+    return out
+}
+
+fn splitHead(s: string) {
+    const t = trim(s)
+    let i = 0
+    while i < t.length && " \t\r\n".indexOf(t[i]) < 0 { i += 1 }
+    return { head: t.slice(0, i), rest: trim(t.slice(i, t.length)) }
+}
+
+fn isDigits(s: string): bool {
+    if s == "" { return false }
+    for i in 0..s.length {
+        if "0123456789".indexOf(s[i]) < 0 { return false }
+    }
+    return true
+}
+
+fn isWordChar(ch: string): bool {
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".indexOf(ch) >= 0
+}
+
+fn containsWord(text: string, word: string): bool {
+    if word == "" || text.length < word.length { return false }
+    let start = 0
+    while start <= text.length - word.length {
+        const sub = text.slice(start, text.length)
+        const idx = sub.indexOf(word)
+        if idx < 0 { return false }
+        const pos = start + idx
+        const leftOk = pos == 0 || !isWordChar(text[pos - 1])
+        const rightPos = pos + word.length
+        const rightOk = rightPos >= text.length || !isWordChar(text[rightPos])
+        if leftOk && rightOk { return true }
+        start = pos + 1
+    }
+    return false
+}
+
+fn normStepId(tok: string): string {
+    if tok == "" { return "" }
+    let t = tok
+    if t[0] == "#" { t = t.slice(1, t.length) }
+    if t.length < 2 { return "" }
+    if (t[0] == "s" || t[0] == "S") && isDigits(t.slice(1, t.length)) {
+        return "S" + t.slice(1, t.length)
+    }
+    return ""
+}
+
+fn normGoalId(tok: string): string {
+    if tok == "" { return "" }
+    let t = tok
+    if t[0] == "#" { t = t.slice(1, t.length) }
+    if t.length < 2 { return "" }
+    if (t[0] == "g" || t[0] == "G") && isDigits(t.slice(1, t.length)) {
+        return "G" + t.slice(1, t.length)
+    }
+    return ""
+}
+
+fn looksLikeId(tok: string): bool {
+    if tok == "" { return false }
+    if tok[0] == "#" || isDigits(tok) { return true }
+    if tok.length >= 2 && ("SsGg".indexOf(tok[0]) >= 0) && isDigits(tok.slice(1, tok.length)) { return true }
+    return false
+}
+
+// 用户看到卡片时的版本戳。未展示过的步骤返回空字符串，不作校验。
+fn stampOf(seen, sid: string): string {
+    return JSON.has(seen, sid) ? String(seen[sid]) : ""
+}
+
+// 省略编号时，只能落到已经展示过的步骤上。
+fn pickAskStep(db, explicit: string, wantKind: string, seen, strictSeen: bool): string {
+    const sid = findAskStep(db, explicit, wantKind)
+    if explicit == "" && (strictSeen || JSON.stringify(seen) != "{}") && !JSON.has(seen, sid) {
+        throw "待处理步骤尚未展示或刚刚发生变化，请核对后明确指定编号（" + sid + "）"
+    }
+    return sid
+}
+
+fn patternsText(db): string {
+    const roles: string[] = ["plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    const keys: string[] = []
+    const names: string[] = []
+    for i in 0..roles.length {
+        keys.push("run:" + roles[i] + ":fail"); names.push(roles[i] + " 执行失败")
+        keys.push("run:" + roles[i] + ":blocked"); names.push(roles[i] + " 执行受阻")
+        keys.push("verdict:" + roles[i] + ":fail"); names.push(roles[i] + " 结论为不通过")
+    }
+    let top = 0
+    for i in 0..keys.length {
+        if JSON.has(db.patterns, keys[i]) {
+            const n = whole(db.patterns[keys[i]].count)
+            if n > top { top = n }
+        }
+    }
+    if top == 0 { return "暂无失败或受阻记录。" }
+    let out = "── 反复错误（按次数排列）──\n"
+    let level = top
+    while level > 0 {
+        for i in 0..keys.length {
+            if !JSON.has(db.patterns, keys[i]) { continue }
+            const p = db.patterns[keys[i]]
+            if whole(p.count) != level { continue }
+            let ids = ""
+            for j in 0..p.steps.length {
+                if j > 0 { ids += "、" }
+                ids += String(p.steps[j])
+            }
+            out += (level > 1 ? "⚠ " : "  ") + String(level) + " 次 · " + names[i] + " · 涉及 " + ids + "\n"
+        }
+        level -= 1
+    }
+    return out + "用 /res <S编号> 查看详情；可用 /must <规则> 把教训登记为约束。"
+}
+
+fn findAskStep(db, explicit: string, wantKind: string): string {
+    if explicit != "" { return explicit }
+    const asks = openAsks(db)
+    const hits: string[] = []
+    for i in 0..asks.length {
+        const s = db.steps[asks[i]]
+        if s == null || s.ask == null { continue }
+        if wantKind == "" || s.ask.kind == wantKind { hits.push(s.id) }
+    }
+    if hits.length == 0 { throw "当前没有对应的待处理步骤" }
+    if hits.length > 1 { throw "有多个待处理步骤，请明确指定步骤编号（如 " + hits[0] + "）" }
+    return hits[0]
+}
+
+fn pickActiveOrProposedGoal(db, explicit: string): string {
+    if explicit != "" { return explicit }
+    const hits: string[] = []
+    for i in 0..db.goalIds.length {
+        const g = db.goals[db.goalIds[i]]
+        if g.state == "active" || g.state == "proposed" { hits.push(g.id) }
+    }
+    if hits.length == 0 { throw "当前没有可取消的进行中或待启动目标" }
+    if hits.length > 1 { throw "有多个进行中/待启动目标，请指定编号（如 /cancel " + hits[0] + "）" }
+    return hits[0]
+}
+
+fn findAllowStep(db, explicit: string, seen, strictSeen: bool): string {
+    if explicit != "" {
+        if strictSeen && !JSON.has(seen, explicit) {
+            throw "请先查看 " + explicit + " 的授权卡片后再批准（输入 pending）"
+        }
+        return explicit
+    }
+    const asks = openAsks(db)
+    const hits: string[] = []
+    for i in 0..asks.length {
+        const s = db.steps[asks[i]]
+        if s == null { continue }
+        if (s.ask != null && s.ask.kind == "permission") || (s.role == "release" && s.state == "queued") {
+            hits.push(s.id)
+        }
+    }
+    if hits.length == 0 { throw "当前没有待授权的步骤" }
+    if hits.length > 1 { throw "有多个待授权步骤，请明确指定步骤编号（如 /allow " + hits[0] + "）" }
+    if (strictSeen || JSON.stringify(seen) != "{}") && !JSON.has(seen, hits[0]) {
+        throw "待授权步骤尚未展示或刚刚发生变化，请先查看待确认卡片（输入 pending）"
+    }
+    return hits[0]
+}
+
+fn pickRedoStep(db, explicit: string, seen, strictSeen: bool): string {
+    if explicit != "" { return explicit }
+    const asks = openAsks(db)
+    const hits: string[] = []
+    for i in 0..asks.length {
+        const s = db.steps[asks[i]]
+        if s != null && s.ask != null && (s.ask.kind == "accept" || s.ask.kind == "review_fail" || s.ask.kind == "failure") {
+            hits.push(s.id)
+        }
+    }
+    if hits.length == 1 {
+        if (strictSeen || JSON.stringify(seen) != "{}") && !JSON.has(seen, hits[0]) {
+            throw "待处理步骤尚未展示或刚刚发生变化，请核对后明确指定编号（" + hits[0] + "）"
+        }
+        return hits[0]
+    }
+    if hits.length > 1 { throw "有多个待处理步骤，请明确指定步骤编号（如 /no " + hits[0] + " <原因>）" }
+    // 若没有待处理步骤，但刚好有唯一一个正在运行的步骤，支持省略编号直接中途纠偏。
+    const running: string[] = []
+    for i in 0..db.stepIds.length {
+        const s = db.steps[db.stepIds[i]]
+        if s != null && s.state == "running" { running.push(s.id) }
+    }
+    if running.length == 1 { return running[0] }
+    throw "请指定要打回返工的步骤编号：/no <S编号> <返工原因>"
+}
+
+fn pickProposedGoal(db, explicit: string): string {
+    if explicit != "" { return explicit }
+    let i = db.goalIds.length - 1
+    while i >= 0 {
+        const g = db.goals[db.goalIds[i]]
+        if g.state == "proposed" { return g.id }
+        i -= 1
+    }
+    throw "当前没有待启动的目标提案"
+}
+
+fn helpText(): string {
+    return "🥕 常用操作指南：\n" +
+        "【日常对话与选择】\n" +
+        "  直接打字                和宫廷胡萝卜聊天、提需求或接着优化\n" +
+        "  按 1~4（不用回车）      成员给你出选项时，直接按数字就能选\n" +
+        "  plan / status           查看当前任务进度（加 all 看全部历史，按 Esc 返回）\n" +
+        "  history / PgUp          翻看完整聊天记录（按 Esc 返回）\n" +
+        "  res / log               查看详细产出内容或运行报错日志（按 Esc 返回）\n" +
+        "  pending                 重新查看正在等你确认的事项\n" +
+        "  stop                    停掉正在跑的任务或思考\n" +
+        "  q / Ctrl+D              退出\n" +
+        "\n【任务控制】\n" +
+        "  /go [编号]              开始执行待确认任务（或跳过前序等待）\n" +
+        "  /ok [编号]              确认这一步没问题\n" +
+        "  /no <编号> <意见>       让成员按你的意见回去修改\n" +
+        "  /retry [编号] [说明]    让这一步重新试一次（可附补充说明）\n" +
+        "  /cancel <编号>          取消整个任务\n" +
+        "  /hold / /resume         暂停或继续任务\n" +
+        "  /allow / /deny          同意或拒绝权限与发布请求\n" +
+        "  /chat <内容>            有提问等待时，改与宫廷胡萝卜聊别的事\n" +
+        "\n【进阶设置】\n" +
+        "  /tools [scan]           查看或重新扫描项目环境与本机专业工具\n" +
+        "  /setup                  自动检测并配置本机可用模型与工具\n" +
+        "  /verify <命令>          配置自动测试命令（完成后自动跑测试）\n" +
+        "  /must <规矩>            记一条永久遵守的规矩（/constraints 查看）\n" +
+        "  !perm auto|strict       切换权限模式（默认 auto 自动授权）\n" +
+        "  /bind / /use / /swap    调整成员使用的模型"
+}
+
+export fn executeInput(v2root: string, cwd: string, title: string, rawLine: string) {
+    return executeSeen(v2root, cwd, title, rawLine, JSON.parse("{}"))
+}
+
+// seen 为 { S1: stamp }。步骤在展示后又有变化时，由 model 拒绝本次确认。
+export fn normalizeBareCommand(line: string): string {
+    if line == "" || line[0] == "/" || line[0] == "!" || line[0] == "#" { return line }
+    const sp = splitHead(line)
+    const h = sp.head
+    if h == "plan" && (sp.rest == "" || sp.rest == "all") { return "/" + line }
+    if h == "tools" && (sp.rest == "" || sp.rest == "scan") { return "/" + line }
+    if h == "exit" || h == "quit" || h == "q" || h == "help" || h == "status" || h == "ls" ||
+       h == "history" || h == "hist" || h == "chatlog" || h == "constraints" ||
+       h == "pending" || h == "patterns" || h == "setup" || h == "swap" || h == "scan" {
+        if sp.rest == "" { return "/" + h }
+    }
+    if h == "ok" || h == "go" || h == "res" || h == "detail" || h == "log" || h == "stop" || h == "retry" || h == "hold" || h == "resume" {
+        if sp.rest == "" || normStepId(sp.rest) != "" || normGoalId(sp.rest) != "" { return "/" + line }
+    }
+    if h == "allow" {
+        if sp.rest == "" || sp.rest == "goal" || normStepId(splitHead(sp.rest).head) != "" { return "/" + line }
+    }
+    if h == "deny" {
+        if sp.rest == "" || normStepId(splitHead(sp.rest).head) != "" { return "/" + line }
+    }
+    if h == "cancel" {
+        if sp.rest == "" || normGoalId(splitHead(sp.rest).head) != "" { return "/" + line }
+    }
+    if (h == "say" || h == "no") && sp.rest != "" && normStepId(splitHead(sp.rest).head) != "" { return "/" + line }
+    return line
+}
+
+fn cmdResult(quit: bool, lines: string[], detailKind: string, detailTitle: string) {
+    return { quit, lines, detailKind, detailTitle, detailTarget: "" }
+}
+
+fn cmdResultTarget(quit: bool, lines: string[], detailKind: string, detailTitle: string, detailTarget: string) {
+    return { quit, lines, detailKind, detailTitle, detailTarget }
+}
+
+export fn executeSeen(v2root: string, cwd: string, title: string, rawLine: string, seen) {
+    return executeSeenStrict(v2root, cwd, title, rawLine, seen, false)
+}
+
+export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine: string, seen, strictSeen: bool) {
+    const line = normalizeBareCommand(trim(rawLine))
+    const lines: string[] = []
+    if line == "" { return cmdResult(false, lines, "", "") }
+
+    if line == "?" || line == "/help" || line == "help" {
+        lines.push(helpText())
+        return cmdResult(false, lines, "", "")
+    }
+    if line == "/exit" || line == "/quit" || line == "/q" {
+        return cmdResult(true, lines, "", "")
+    }
+
+    // ! 配置读写
+    if line[0] == "!" {
+        const body = trim(line.slice(1, line.length))
+        if body == "" {
+            const db = load(v2root, cwd, title)
+            lines.push("当前配置：" + JSON.stringify(db.config))
+            return cmdResult(false, lines, "", "")
+        }
+        const sp = splitHead(body)
+        if sp.rest == "" {
+            const db = load(v2root, cwd, title)
+            const cfg = JSON.parse(JSON.stringify(db.config))
+            lines.push(JSON.has(cfg, sp.head) ? sp.head + " = " + JSON.stringify(cfg[sp.head]) : "未知配置项：" + sp.head)
+            return cmdResult(false, lines, "", "")
+        }
+        append(v2root, cwd, title, { kind: "config", key: sp.head, value: sp.rest })
+        if sp.head == "verify" || sp.head == "release" {
+            try { recordWorkspaceLearning(v2root, cwd, load(v2root, cwd, title), "cmd", sp.rest) } catch (_) {}
+        } else if sp.head == "env" {
+            try { recordWorkspaceLearning(v2root, cwd, load(v2root, cwd, title), "note", "环境变量白名单：" + sp.rest) } catch (_) {}
+        }
+        lines.push("已更新配置 !" + sp.head + " = " + sp.rest)
+        return cmdResult(false, lines, "", "")
+    }
+
+    // #S<id> <回答> 直接回答等待提问的步骤
+    if line[0] == "#" {
+        const sp = splitHead(line)
+        const sid = normStepId(sp.head)
+        if sid != "" {
+            if sp.rest == "" { throw "请填写回答内容：#" + sid + " <回答>" }
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "answer", text: sp.rest, expect: stampOf(seen, sid) })
+            lines.push("✓ 已回答 " + sid + "，马上继续")
+            return cmdResult(false, lines, "", "")
+        }
+    }
+
+    // 斜杠命令
+    if line[0] == "/" {
+        const sp = splitHead(line.slice(1, line.length))
+        const cmd = sp.head
+        const rest = sp.rest
+        const db = load(v2root, cwd, title)
+
+        if cmd == "chat" {
+            if blank(rest) { throw "用法：/chat <与总管对话的内容>" }
+            const intake = effectiveBinding(db, "intake")
+            append(v2root, cwd, title, { kind: "message", role: "user", text: rest })
+            if db.held != null { lines.push("‖ 当前全局已暂停，消息已排队，输入 /resume 后处理。") }
+            else if intake.provider == "offline" { lines.push("🥕 [离线] 已记录你的消息。输入 /setup 绑定在线模型后即可实时对话与编排。") }
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "status" || cmd == "ls" {
+            lines.push(renderStatus(db, false))
+            return cmdResult(false, lines, "plan", "计划与工作区状态")
+        }
+        if cmd == "plan" {
+            const showAll = rest == "all"
+            lines.push(renderPlanDetailScope(db, false, showAll))
+            return cmdResult(false, lines, showAll ? "plan_all" : "plan", showAll ? "完整计划与历史目标" : "计划与工作区状态")
+        }
+        if cmd == "history" || cmd == "hist" || cmd == "chatlog" || cmd == "msgs" {
+            lines.push(renderHistory(db, false))
+            return cmdResult(false, lines, "history", "会话记录（共 " + String(db.messages.length) + " 条）")
+        }
+        if cmd == "pending" {
+            const list = cards(db)
+            if list.length == 0 { lines.push("当前没有待确认事项。") }
+            for i in 0..list.length { lines.push(renderCard(list[i], false, false)) }
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "tools" || cmd == "scan" {
+            const doForce = cmd == "scan" || rest == "scan"
+            const prof = surveyWorkspaceEnv(v2root, cwd, db, doForce)
+            lines.push(renderEnvDetail(prof, db))
+            return cmdResult(false, lines, "tools", "项目环境与本机专业工具")
+        }
+        if cmd == "patterns" {
+            lines.push(patternsText(db))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "res" || cmd == "result" || cmd == "detail" {
+            const sid = normStepId(rest)
+            if rest != "" && sid == "" { throw "无效的步骤编号：" + rest + "（格式如 S1）" }
+            const effSid = sid == "" ? defaultStep(db, "res") : sid
+            const out = renderResult(db, effSid)
+            lines.push(out)
+            const dtitle = effSid == "" ? "最近步骤完整输出" : effSid + " 完整输出"
+            return cmdResultTarget(false, lines, out == "暂无可查看的步骤输出。" ? "" : "res", dtitle, effSid)
+        }
+        if cmd == "log" {
+            const sid = normStepId(rest)
+            if rest != "" && sid == "" { throw "无效的步骤编号：" + rest + "（格式如 S1）" }
+            const effSid = sid == "" ? defaultStep(db, "log") : sid
+            const out = renderLog(db, effSid)
+            lines.push(out)
+            const dtitle = effSid == "" ? "最近步骤执行日志" : effSid + " 执行日志"
+            return cmdResultTarget(false, lines, out.indexOf("暂无可查看") == 0 ? "" : "log", dtitle, effSid)
+        }
+        if cmd == "stop" {
+            let sid = normStepId(rest)
+            if rest != "" && sid == "" { throw "无效的步骤编号：" + rest + "（格式如 S1）" }
+            if sid == "" {
+                const running: string[] = []
+                for i in 0..db.stepIds.length {
+                    const st = db.steps[db.stepIds[i]]
+                    if st.state == "running" { running.push(st.id) }
+                }
+                if running.length == 0 {
+                    // 若没有运行中的步骤但总管对话正挂起，允许直接 /stop 解锁对话。
+                    let runTurnId = ""
+                    for i in 0..db.attemptIds.length {
+                        const a = db.attempts[db.attemptIds[i]]
+                        if a.kind == "turn" && a.state == "running" { runTurnId = a.id; break }
+                    }
+                    if runTurnId != "" {
+                        append(v2root, cwd, title, { kind: "attempt.stop", attemptId: runTurnId })
+                        stopAttempt(db.attempts[runTurnId].dir)
+                        lines.push("⏹ 已中止正在思考中的宫廷胡萝卜，现在可以继续输入对话")
+                        return cmdResult(false, lines, "", "")
+                    }
+                    throw "当前没有运行中的步骤或对话"
+                }
+                if running.length > 1 { throw "有多个运行中的步骤，请指定编号（如 /stop " + running[0] + "）" }
+                sid = running[0]
+            }
+            if !JSON.has(db.steps, sid) { throw "步骤不存在：" + sid }
+            const st = db.steps[sid]
+            if st.state != "running" || st.lastAttemptId == "" || !JSON.has(db.attempts, st.lastAttemptId) {
+                throw "步骤 " + sid + " 当前未在运行"
+            }
+            // 先持久化停止意图，再发信号，杜绝备用端把手动中止当成普通失败重跑。
+            append(v2root, cwd, title, { kind: "attempt.stop", attemptId: st.lastAttemptId })
+            stopAttempt(db.attempts[st.lastAttemptId].dir)
+            lines.push("⏹ 已向 " + sid + " 发送中止信号（不会自动切换备用端）")
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "go" {
+            const gid = normGoalId(rest)
+            if rest != "" && gid == "" { throw "无效的目标编号：" + rest + "（格式如 G1）" }
+            const targetGid = pickProposedGoal(db, gid)
+            append(v2root, cwd, title, { kind: "goal.start", goalId: targetGid })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "say" {
+            if blank(rest) { throw "用法：/say [S编号] <回答内容>" }
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            const sid = pickAskStep(db, exp, "question", seen, strictSeen)
+            const answerText = exp != "" ? p.rest : rest
+            if blank(answerText) { throw "用法：/say [S编号] <回答内容>" }
+            const askQ = (JSON.has(db.steps, sid) && db.steps[sid].ask != null) ? String(db.steps[sid].ask.text) : ""
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "answer", text: answerText, expect: stampOf(seen, sid) })
+            if answerText.indexOf("不安装") >= 0 || answerText.indexOf("不装") >= 0 {
+                try {
+                    const fresh = load(v2root, cwd, title)
+                    const checkTools: string[] = ["rg", "fd", "jq", "gh", "clippy", "pytest", "ruff", "eslint"]
+                    const combined = askQ + " " + answerText
+                    for ti in 0..checkTools.length {
+                        if containsWord(combined, checkTools[ti]) {
+                            recordWorkspaceLearning(v2root, cwd, fresh, "decline", checkTools[ti])
+                        }
+                    }
+                    if answerText.indexOf("jx") >= 0 || answerText.indexOf("JX") >= 0 {
+                        recordWorkspaceLearning(v2root, cwd, fresh, "note", "缺工具时偏好用 jx 脚本实现")
+                    }
+                } catch (_) {}
+            }
+            lines.push("✓ 已回答 " + sid + "，马上继续")
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "ok" {
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            if p.head != "" && exp == "" && looksLikeId(p.head) { throw "无效的步骤编号：" + p.head + "（格式如 S1）" }
+            const sid = pickAskStep(db, exp, "accept", seen, strictSeen)
+            const note = exp != "" ? (p.rest == "" ? "用户验收" : p.rest) : (rest == "" ? "用户验收" : rest)
+            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note, override: false, expect: stampOf(seen, sid) })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "override" {
+            const p = splitHead(rest)
+            const sid = normStepId(p.head)
+            if sid == "" || blank(p.rest) { throw "用法：/override <S编号> <放行原因>" }
+            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note: p.rest, override: true, expect: stampOf(seen, sid) })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "no" || cmd == "redo" {
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            const sid = pickRedoStep(db, exp, seen, strictSeen)
+            const reason = exp != "" ? p.rest : rest
+            if blank(reason) { throw "用法：/no [S编号] <修改意见>" }
+            // 支持运行中直接纠偏：先记录带 redoReason 的中止意图并停掉旧进程，收尾后引擎自动按新意见重做。
+            if JSON.has(db.steps, sid) && db.steps[sid].state == "running" {
+                const st = db.steps[sid]
+                if st.lastAttemptId != "" && JSON.has(db.attempts, st.lastAttemptId) {
+                    append(v2root, cwd, title, { kind: "attempt.stop", attemptId: st.lastAttemptId, redoReason: reason })
+                    stopAttempt(db.attempts[st.lastAttemptId].dir)
+                    lines.push("↻ 已叫停 " + sid + "，马上按你的新意见重新修改：" + reason)
+                    return cmdResult(false, lines, "", "")
+                }
+            }
+            append(v2root, cwd, title, { kind: "step.redo", stepId: sid, reason, auto: false, expect: stampOf(seen, sid) })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "allow" {
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            if p.head != "" && exp == "" && p.head != "goal" { throw "无效的步骤编号：" + p.head + "（格式如 /allow S1 [goal]）" }
+            const sid = findAllowStep(db, exp, seen, strictSeen)
+            if !JSON.has(db.steps, sid) { throw "步骤不存在：" + sid }
+            const s = db.steps[sid]
+            const tail = exp != "" ? p.rest : rest
+            const scope = tail == "goal" ? "goal" : "step"
+            let grantStr = ""
+            let noteText = ""
+            if s.role == "release" && s.state == "queued" {
+                if blank(db.config.release) { throw "尚未配置发布命令，请先用 !release <命令> 配置；若已手工发布，用 /ok " + sid + " <说明>" }
+                grantStr = JSON.stringify({ kind: "release", scope: "release" })
+                noteText = "用户批准发布授权"
+            } else {
+                if s.ask == null || s.ask.kind != "permission" || s.ask.request == null {
+                    throw "步骤 " + sid + " 当前没有权限请求"
+                }
+                const req = s.ask.request
+                grantStr = JSON.stringify({ kind: req.kind, scope: req.scope })
+                noteText = "用户批准 " + req.kind + ":" + req.scope
+            }
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "allow", text: noteText, grant: grantStr, scope, expect: stampOf(seen, sid) })
+            try { recordWorkspaceLearning(v2root, cwd, load(v2root, cwd, title), "note", noteText) } catch (_) {}
+            lines.push("✓ 已批准授权 " + sid + "，马上继续")
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "deny" {
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            if p.head != "" && exp == "" && looksLikeId(p.head) { throw "无效的步骤编号：" + p.head + "（格式如 S1）" }
+            const sid = pickAskStep(db, exp, "permission", seen, strictSeen)
+            const reason = exp != "" ? (p.rest == "" ? "用户拒绝授权" : p.rest) : (rest == "" ? "用户拒绝授权" : rest)
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "deny", text: reason, expect: stampOf(seen, sid) })
+            lines.push("✗ 已拒绝 " + sid + " 的请求（想重试输入 /retry，取消输入 /cancel）")
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "retry" {
+            const p = splitHead(rest)
+            const exp = normStepId(p.head)
+            if p.head != "" && exp == "" && looksLikeId(p.head) { throw "无效的步骤编号：" + p.head + "（格式如 S1）" }
+            const targetSid = pickAskStep(db, exp, "", seen, strictSeen)
+            const noteText = exp != "" ? (blank(p.rest) ? "手动重试" : p.rest) : (blank(rest) ? "手动重试" : rest)
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: targetSid, action: "retry", text: noteText, expect: stampOf(seen, targetSid) })
+            lines.push("↻ 已让 " + targetSid + " 重新试一次" + (noteText == "手动重试" ? "" : "（" + noteText + "）"))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "verify" {
+            if rest != "" && normStepId(rest) == "" {
+                append(v2root, cwd, title, { kind: "config", key: "verify", value: rest })
+                try { recordWorkspaceLearning(v2root, cwd, load(v2root, cwd, title), "cmd", rest) } catch (_) {}
+                lines.push("已设置核验命令 verify = " + rest)
+                return cmdResult(false, lines, "", "")
+            }
+            const sid = normStepId(rest)
+            if sid == "" {
+                lines.push(db.config.verify == "" ? "当前未配置 verify 命令（用法：/verify <命令> 或 /verify S编号）" : "当前 verify = " + db.config.verify)
+                return cmdResult(false, lines, "", "")
+            }
+            if !JSON.has(db.steps, sid) { throw "步骤不存在：" + sid }
+            if db.steps[sid].role != "test" { throw "只有 test 步骤可以使用 /verify 重新核验" }
+            append(v2root, cwd, title, { kind: "step.redo", stepId: sid, reason: "手动触发重新核验", auto: false, expect: stampOf(seen, sid) })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "cancel" {
+            const p = splitHead(rest)
+            const exp = normGoalId(p.head)
+            if p.head != "" && exp == "" && looksLikeId(p.head) { throw "无效的目标编号：" + p.head + "（格式如 G1）" }
+            const gid = pickActiveOrProposedGoal(db, exp)
+            const reason = exp != "" ? (p.rest == "" ? "用户取消" : p.rest) : (rest == "" ? "用户取消" : rest)
+            append(v2root, cwd, title, { kind: "goal.cancel", goalId: gid, reason })
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "hold" {
+            const p = splitHead(rest)
+            const sid = normStepId(p.head)
+            if p.head != "" && sid == "" && looksLikeId(p.head) { throw "无效的步骤编号：" + p.head }
+            const target = sid == "" ? "all" : sid
+            const note = sid == "" ? rest : p.rest
+            append(v2root, cwd, title, { kind: "hold", target, note })
+            lines.push(target == "all" ? "‖ 已暂停，输入 /resume 可继续" : "‖ 已暂停 " + target)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "resume" {
+            const sid = normStepId(rest)
+            if rest != "" && sid == "" { throw "无效的步骤编号：" + rest + "（留空恢复全局，或传 S编号）" }
+            const target = sid == "" ? "all" : sid
+            append(v2root, cwd, title, { kind: "resume", target })
+            lines.push(target == "all" ? "▶ 已恢复，继续推进" : "▶ 已恢复 " + target)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "must" {
+            const p = splitHead(rest)
+            const gid = normGoalId(p.head)
+            const sid = normStepId(p.head)
+            const scope = gid != "" ? gid : (sid != "" ? sid : "all")
+            const rule = (gid != "" || sid != "") ? p.rest : rest
+            if blank(rule) { throw "用法：/must [G编号|S编号] <必须遵守的规则>" }
+            const res = append(v2root, cwd, title, { kind: "constrain", rule, scope, quote: "" })
+            lines.push("✓ 已登记约束 C" + String(res.event.seq) + " (" + scope + ")：" + rule)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "constraints" {
+            if db.constraints.length == 0 {
+                lines.push("当前暂无约束。")
+                return cmdResult(false, lines, "", "")
+            }
+            let out = "── 约束台账 ──\n"
+            for i in 0..db.constraints.length {
+                const c = JSON.parse(db.constraints[i])
+                out += "[" + c.id + "] (" + c.status + " · " + c.scope + ") " + c.rule + "\n"
+            }
+            lines.push(out)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "retire" {
+            const p = splitHead(rest)
+            if p.head == "" { throw "用法：/retire <C编号> [原因]" }
+            append(v2root, cwd, title, { kind: "retire", cid: p.head, reason: p.rest == "" ? "用户停用" : p.rest })
+            lines.push("已停用约束 " + p.head)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "setup" {
+            lines.push(autoSetupV2(v2root, cwd, title, true))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "use" {
+            const ws = words(rest)
+            if ws.length == 0 { throw "用法：/use <claude|agy|codex|pi|offline> [model]" }
+            const prov = ws[0]
+            const mdl = ws.length > 1 ? ws[1] : (prov == "claude" ? "opus" : "")
+            const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+            for i in 0..roles.length {
+                append(v2root, cwd, title, { kind: "bind", role: roles[i], provider: prov, model: mdl })
+            }
+            lines.push("已将全部角色绑定到 " + prov + (mdl == "" ? "" : ":" + mdl))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "bind" {
+            const ws = words(rest)
+            if ws.length < 2 { throw "用法：/bind <角色> <执行端> [模型]" }
+            const mdl = ws.length > 2 ? ws[2] : (ws[1] == "claude" ? "opus" : "")
+            append(v2root, cwd, title, { kind: "bind", role: ws[0], provider: ws[1], model: mdl })
+            lines.push("已绑定 " + ws[0] + " → " + ws[1] + (mdl == "" ? "" : ":" + mdl))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "swap" {
+            const ws = words(rest)
+            let r1 = ""
+            let r2 = ""
+            if ws.length == 0 {
+                const pairs: string[] = ["dev,review", "plan,dev", "architect,dev", "test,dev"]
+                for i in 0..pairs.length {
+                    const pr = split(pairs[i], ",")
+                    const b1 = db.bindings[pr[0]]
+                    const b2 = db.bindings[pr[1]]
+                    if b1 != null && b2 != null && b1.provider != "offline" && b2.provider != "offline" && (b1.provider != b2.provider || b1.model != b2.model) {
+                        r1 = pr[0]; r2 = pr[1]; break
+                    }
+                }
+                if r1 == "" { throw "没有可互换的在线异构角色对" }
+            } else if ws.length == 2 {
+                r1 = ws[0]; r2 = ws[1]
+            } else {
+                throw "用法：/swap [角色A 角色B]"
+            }
+            const a1 = db.bindings[r1]
+            const a2 = db.bindings[r2]
+            if a1 == null || a2 == null { throw "未知角色" }
+            if a1.provider == "offline" || a2.provider == "offline" { throw "离线角色不能互换" }
+            append(v2root, cwd, title, { kind: "bind", role: r1, provider: a2.provider, model: a2.model })
+            append(v2root, cwd, title, { kind: "bind", role: r2, provider: a1.provider, model: a1.model })
+            lines.push("⇄ 已互换 " + r1 + " ↔ " + r2)
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "migrate" {
+            const home = v2root.slice(0, v2root.length - 3)
+            lines.push(migrateV1(home, v2root, cwd, title))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "task" {
+            if blank(rest) { throw "用法：/task [--after G编号] <任务描述>" }
+            let afterGoal = ""
+            let taskText = rest
+            const tp = splitHead(rest)
+            if tp.head == "--after" {
+                const tp2 = splitHead(tp.rest)
+                afterGoal = normGoalId(tp2.head)
+                if afterGoal == "" || blank(tp2.rest) { throw "用法：/task --after <G编号> <任务描述>" }
+                if !JSON.has(db.goals, afterGoal) { throw "前序目标不存在：" + afterGoal }
+                taskText = tp2.rest
+            }
+            const refs: string[] = []
+            const emptyNeeds: i32[] = []
+            const n0: i32[] = [0]
+            const n1: i32[] = [1]
+            let stepsJson = ""
+            if db.config.verify != "" {
+                stepsJson = JSON.stringify([
+                    { role: "dev", text: taskText, needs: emptyNeeds },
+                    { role: "test", text: "核验并测试：" + taskText, needs: n0 },
+                    { role: "review", text: "审核改动与验收：" + taskText, needs: n1 }
+                ])
+            } else {
+                stepsJson = JSON.stringify([
+                    { role: "dev", text: taskText, needs: emptyNeeds },
+                    { role: "review", text: "审核改动与验收：" + taskText, needs: n0 }
+                ])
+            }
+            const parsedSteps = JSON.parse(stepsJson)
+            if afterGoal == "" { afterGoal = defaultAfter(db, parsedSteps) }
+            append(v2root, cwd, title, { kind: "goal.propose", title: taskText, brief: taskText, refs, after: afterGoal, steps: parsedSteps, autoStart: true })
+            return cmdResult(false, lines, "", "")
+        }
+        throw "未知命令 /" + cmd + "（输入 /help 查看帮助）"
+    }
+
+    // 普通自然语言输入：保留原始正文，始终作为 user Message 交给宫廷胡萝卜多轮协调。
+    const db = load(v2root, cwd, title)
+    const intake = effectiveBinding(db, "intake")
+    append(v2root, cwd, title, { kind: "message", role: "user", text: rawLine })
+    if db.held != null {
+        lines.push("‖ 当前全局已暂停，消息已排队，输入 /resume 后自动处理。")
+    } else if intake.provider == "offline" {
+        lines.push("🥕 [离线] 已记录你的消息。输入 /setup 绑定在线模型后即可由宫廷胡萝卜实时对话与编排。")
+    }
+    return cmdResult(false, lines, "", "")
+}
