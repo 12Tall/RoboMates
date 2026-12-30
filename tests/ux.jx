@@ -1,5 +1,5 @@
 // 在项目根目录执行 jx run tests/ux.jx -- /absolute/path/to/jx
-// 覆盖任务树展示、免序号 ok/no/say/go、自动驾驶循环与分组 help。
+// 覆盖旧版任务树展示、免序号 ok/no/say/go、自动驾驶循环与分组 help。
 import { makeDir, readText } from "std.fs"
 import { currentDir, processId, runProcess } from "std.os"
 import { arg, argCount } from "std.process"
@@ -66,10 +66,10 @@ has(ok(["help", "all"]), "workspace create")
 // 2. 自动驾驶单任务与任务树展示
 fresh("auto")
 ok(["bind", "dev", "codex"])
-const tree1 = ok(["go", "开发离线搜索"])
+const tree1 = ok(["v1", "go", "开发离线搜索"])
 has(tree1, "1/1 完成 · 100%")
 has(tree1, "✓")
-has(ok(["status"]), "1/1 完成 · 100%")
+has(ok(["v1", "status"]), "1/1 完成 · 100%")
 
 // 3. 免序号 _input（有追问时回答，无追问时新建）+ split 任务树 + release 停等 ok
 fresh("repl-flow")
@@ -81,7 +81,7 @@ ok(["bind", "release", "codex"])
 
 const q1 = JSON.parse(ok(["add", "开发导出功能"])).id
 ok(["ask", q1, "导出哪种格式？"])
-const paused = ok(["status"])
+const paused = ok(["v1", "status"])
 has(paused, "需要你处理")
 has(paused, "导出哪种格式？")
 
@@ -92,15 +92,15 @@ has(afterAnswer, "1/1 完成 · 100%")
 // 拆分流水线：design -> dev -> release 自动停在 release（需要人工 ok）
 const p2 = JSON.parse(ok(["add", "发布新版本"])).id
 ok(["split", p2, "design,dev,release"])
-const tree2 = ok(["go"])
+const tree2 = ok(["v1", "go"])
 has(tree2, "(2/3)")
 has(tree2, "待批准")
 has(tree2, "需要你处理")
 
 // 用户只需敲 ok 即可批准并推进 release
-const tree3 = ok(["ok"])
+const tree3 = ok(["v1", "ok"])
 has(tree3, "待验收")
-const tree4 = ok(["ok", "确认发布"])
+const tree4 = ok(["v1", "ok", "确认发布"])
 has(tree4, "100%")
 
 // 4. 审核失败自动返工（最多 2 次），以及 no 命令打回
@@ -111,35 +111,35 @@ const d1 = JSON.parse(ok(["add", "开发，测试初版"])).id
 const r1 = JSON.parse(ok(["add", "审核，测试判定"])).id
 ok(["after", r1, d1])
 // dev 通过，review 返回 VERDICT: FAIL，触发自动返工，dev 重跑“这是返工”->“第二版成果”，再审 PASS -> 自动全部完成
-const doneTree = ok(["go"])
+const doneTree = ok(["v1", "go"])
 has(doneTree, "2/2 完成 · 100%")
 
 // no 命令无需序号取消待批准任务
 const c1 = JSON.parse(ok(["add", "临时任务"])).id
 ok(["ask", c1, "是否保留？"])
-const afterNo = ok(["no", "不需要了"])
+const afterNo = ok(["v1", "no", "不需要了"])
 has(afterNo, "2/2 完成 · 100%")
 
 // 5. 自动检测、推荐分工绑定、use 一键绑定与 res 结果查看
 fresh("setup")
-has(ok(["status"]), "离线模式")
-const checkJson = JSON.parse(ok(["setup", "--check"]))
+has(ok(["v1", "status"]), "离线模式")
+const checkJson = JSON.parse(ok(["v1", "setup", "--check"]))
 if !checkJson.allOffline { throw "新工作区应为全离线" }
 if checkJson.available.length != 4 { throw "应检测到 4 个测试执行端" }
-const setupOut = ok(["setup"])
+const setupOut = ok(["v1", "setup"])
 has(setupOut, "plan → claude:opus")
 has(setupOut, "dev → codex")
 has(setupOut, "design → agy")
-const afterSetup = JSON.parse(ok(["setup", "--check"]))
+const afterSetup = JSON.parse(ok(["v1", "setup", "--check"]))
 if afterSetup.allOffline { throw "绑定后不应再提示全离线" }
 
-const useOut = ok(["use", "agy"])
+const useOut = ok(["v1", "use", "agy"])
 has(useOut, "绑定到 agy")
-const resEmpty = ok(["res"])
+const resEmpty = ok(["v1", "res"])
 has(resEmpty, "暂无执行结果")
 
-ok(["go", "验证结果查看"])
-const resOut = ok(["res"])
+ok(["v1", "go", "验证结果查看"])
+const resOut = ok(["v1", "res"])
 has(resOut, "验证结果查看")
 has(resOut, "agy")
 
@@ -167,7 +167,7 @@ ok(["bind", "intake", "claude"])
 ok(["bind", "plan", "codex"])
 ok(["bind", "dev", "codex"])
 ok(["bind", "review", "claude"])
-const goDecompose = ok(["go", "测试自动拆解并交付"])
+const goDecompose = ok(["v1", "go", "测试自动拆解并交付"])
 has(goDecompose, "intake 需求分析中")
 has(goDecompose, "梳理接口规格")
 has(goDecompose, "实现核心逻辑")
@@ -179,7 +179,7 @@ for i in 0..parentShow.children.length {
     if child.state != "done" { throw "子任务应全部自动执行并验收完成：" + child.id + "=" + child.state }
 }
 
-const goFail = ok(["go", "测试拆解失败场景"])
+const goFail = ok(["v1", "go", "测试拆解失败场景"])
 has(goFail, "自动需求分析失败")
 
 must("/bin/rm", ["-rf", temp])

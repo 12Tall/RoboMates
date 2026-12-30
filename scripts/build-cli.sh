@@ -21,13 +21,9 @@ trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
 cp -L "$JX_BIN" "$STAGE_DIR/jx"
 chmod +x "$STAGE_DIR/jx"
-cp -R "$ROOT_DIR/src" "$STAGE_DIR/src"
-cp -R "$ROOT_DIR/assets" "$STAGE_DIR/assets"
-find "$STAGE_DIR/src" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-find "$STAGE_DIR/src" \( -name '*.pyc' -o -name '*.pyo' \) -type f -delete 2>/dev/null || true
-
 TAR_GZ="$STAGE_DIR/payload.tar.gz"
-tar -C "$STAGE_DIR" -czf "$TAR_GZ" jx src assets
+tar -czf "$TAR_GZ" --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
+    -C "$STAGE_DIR" jx -C "$ROOT_DIR" src assets
 
 if command -v sha256sum >/dev/null 2>&1; then
     PAYLOAD_ID=$(sha256sum "$TAR_GZ" | cut -c1-16)

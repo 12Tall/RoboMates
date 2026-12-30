@@ -38,7 +38,9 @@ resolve_jx() {
 
 JX_BIN=$(resolve_jx)
 echo "[1/4] Python 语法检查..."
-python3 -m py_compile src/v2/tty_host.py tests/v2_pty.py
+python3 -c 'import sys, pathlib
+for path in sys.argv[1:]:
+    compile(pathlib.Path(path).read_bytes(), path, "exec")' src/v2/tty_host.py tests/v2_pty.py
 
 echo "[2/4] JX 严格检查（入口、全量 v2 模块与全部测试）..."
 for f in src/main.jx src/doctor.jx src/v2/*.jx tests/*.jx; do
@@ -46,20 +48,16 @@ for f in src/main.jx src/doctor.jx src/v2/*.jx tests/*.jx; do
     "$JX_BIN" check "$f" --strict >/dev/null
 done
 
-echo "[3/4] 离线回归测试..."
 if [ "$FULL" -eq 1 ]; then
+    echo "[3-4/4] 全量离线回归、临时打包与真实终端（PTY）测试..."
     "$JX_BIN" run tests/all.jx -- "$JX_BIN"
 else
+    echo "[3/4] 新版离线回归测试..."
     "$JX_BIN" run tests/v2_core.jx
     "$JX_BIN" run tests/v2_engine.jx
     "$JX_BIN" run tests/v2_ui.jx -- "$JX_BIN"
+    echo "[4/4] 临时打包并运行真实终端（PTY）测试..."
+    python3 tests/v2_pty.py --build "$JX_BIN"
 fi
-
-echo "[4/4] 独立临时目录打包并运行真实终端（PTY）测试（不修改工作区）..."
-TMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
-TMP_RBM="$TMP_DIR/rbm"
-JX="$JX_BIN" sh "$ROOT_DIR/scripts/build-cli.sh" "$TMP_RBM" >/dev/null
-python3 "$ROOT_DIR/tests/v2_pty.py" "$TMP_RBM"
 
 echo "✓ 自举核验全部通过（JX=$JX_BIN）"

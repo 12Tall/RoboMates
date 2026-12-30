@@ -1,5 +1,5 @@
 // 在项目根目录执行 jx run tests/all.jx -- /absolute/path/to/jx
-// 依次做严格检查和全部离线回归，不调用在线模型。
+// 依次做严格检查、全部离线回归和临时打包的真实终端测试，不调用在线模型。
 import { runProcess } from "std.os"
 import { arg, argCount } from "std.process"
 
@@ -15,10 +15,14 @@ fn run(args: string[]) {
     if status != 0 { throw "未通过 " + JSON.stringify(args) }
 }
 
-const files: string[] = ["src/main.jx", "src/v2/log.jx", "src/v2/model.jx", "src/v2/policy.jx", "src/v2/protocol.jx", "src/v2/adapters.jx", "src/v2/env.jx", "src/v2/evidence.jx", "src/v2/worker.jx", "src/v2/engine.jx", "src/v2/prompts.jx", "src/v2/notice.jx", "src/v2/render.jx", "src/v2/command.jx", "src/v2/ui.jx", "src/v2/migrate.jx", "tests/provider.jx", "tests/cli.jx", "tests/workspace.jx", "tests/board.jx", "tests/ops.jx", "tests/p1.jx", "tests/p2.jx", "tests/ux.jx", "tests/pm_features.jx", "tests/v2_core.jx", "tests/v2_engine.jx", "tests/v2_ui.jx", "tests/all.jx"]
+const files: string[] = ["src/main.jx", "src/doctor.jx", "src/v2/log.jx", "src/v2/model.jx", "src/v2/policy.jx", "src/v2/protocol.jx", "src/v2/adapters.jx", "src/v2/env.jx", "src/v2/evidence.jx", "src/v2/worker.jx", "src/v2/engine.jx", "src/v2/prompts.jx", "src/v2/notice.jx", "src/v2/render.jx", "src/v2/pager.jx", "src/v2/tty.jx", "src/v2/command.jx", "src/v2/ui.jx", "src/v2/migrate.jx", "tests/provider.jx", "tests/cli.jx", "tests/workspace.jx", "tests/board.jx", "tests/ops.jx", "tests/p1.jx", "tests/p2.jx", "tests/ux.jx", "tests/pm_features.jx", "tests/v2_core.jx", "tests/v2_engine.jx", "tests/v2_ui.jx", "tests/all.jx"]
 for i in 0..files.length { run(["check", files[i], "--strict"]) }
 const suites: string[] = ["cli", "workspace", "board", "ops", "p1", "p2", "ux", "pm_features", "v2_ui"]
 for i in 0..suites.length { run(["run", "tests/" + suites[i] + ".jx", "--", jx]) }
 run(["run", "tests/v2_core.jx"])
 run(["run", "tests/v2_engine.jx"])
+print("临时打包并运行真实终端（PTY）测试...")
+const ptyStatus, ptyError = runProcess("/usr/bin/env", ["python3", "tests/v2_pty.py", "--build", jx])
+if ptyError != null { throw ptyError }
+if ptyStatus != 0 { throw "真实终端测试未通过，退出码 " + String(ptyStatus) }
 print("全部通过")

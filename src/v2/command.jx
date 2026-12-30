@@ -7,7 +7,7 @@ import { recordWorkspaceLearning, renderEnvDetail, renderEnvOneLiner, surveyWork
 import { append, load } from "./log"
 import { effectiveBinding } from "./model"
 import { cards } from "./notice"
-import { defaultAfter, defaultStep, openAsks, whole } from "./policy"
+import { defaultAfter, defaultStep, openAsks, stepStamp, whole } from "./policy"
 import { renderCard, renderHistory, renderLog, renderPlanDetail, renderPlanDetailScope, renderResult, renderStatus } from "./render"
 import { migrateV1 } from "./migrate"
 import { stopAttempt } from "./worker"
@@ -56,6 +56,26 @@ export fn detectVerifyCandidate(cwd: string): string {
     return ""
 }
 
+fn bindingRoles(): string[] {
+    const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    return roles
+}
+
+export fn setupCheckV2(db): string {
+    const available = detectProviders()
+    const roles = bindingRoles()
+    let offline = true
+    let plan = "["
+    for i in 0..roles.length {
+        const role = roles[i]
+        if db.bindings[role].provider != "offline" { offline = false }
+        const rec = recommendTarget(role, available)
+        if i > 0 { plan += "," }
+        plan += JSON.stringify({ role, provider: rec.provider, model: rec.model })
+    }
+    return JSON.stringify({ available, allOffline: offline, plan: JSON.parse(plan + "]") })
+}
+
 // 共用的推荐分工绑定：冷启动（force=false，仅从未绑定过时触发）和 /setup（force=true）共用。
 export fn autoSetupV2(v2root: string, cwd: string, title: string, force: bool): string {
     const db = load(v2root, cwd, title)
@@ -65,7 +85,7 @@ export fn autoSetupV2(v2root: string, cwd: string, title: string, force: bool): 
         if force { throw "未检测到可用的执行端（claude / agy / codex / pi）" }
         return ""
     }
-    const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+    const roles = bindingRoles()
     let summary = force ? "已完成推荐分工绑定：" : "🥕 已自动配置分工："
     for i in 0..roles.length {
         const rec = recommendTarget(roles[i], avail)
@@ -174,6 +194,19 @@ fn looksLikeId(tok: string): bool {
 // 用户看到卡片时的版本戳。未展示过的步骤返回空字符串，不作校验。
 fn stampOf(seen, sid: string): string {
     return JSON.has(seen, sid) ? String(seen[sid]) : ""
+}
+
+// 显式编号可处理普通步骤，但不能代替查看发布卡。写入时再校验解析命令时的版本。
+fn decisionStamp(db, sid: string, seen, strictSeen: bool): string {
+    if !JSON.has(db.steps, sid) { throw "步骤不存在：" + sid }
+    const step = db.steps[sid]
+    if step.ask != null && step.ask.kind == "permission" { throw "权限请求请用 /allow 或 /deny 处理" }
+    const shown = stampOf(seen, sid)
+    if shown != "" { return shown }
+    if strictSeen && step.role == "release" {
+        throw "请在交互界面查看 " + sid + " 的发布卡片后再处理"
+    }
+    return stepStamp(db, sid)
 }
 
 // 省略编号时，只能落到已经展示过的步骤上。
@@ -336,6 +369,20 @@ fn helpText(): string {
         "  /must <规矩>            记一条永久遵守的规矩（/constraints 查看）\n" +
         "  !perm auto|strict       切换权限模式（默认 auto 自动授权）\n" +
         "  /bind / /use / /swap    调整成员使用的模型"
+}
+
+// 独立进程没有终端卡片的展示记录。普通操作明确指定步骤，授权仍须回到交互界面。
+export fn executeCli(v2root: string, cwd: string, title: string, op: string, text: string) {
+    let line = "/" + op + " " + text
+    if op == "v2-cmd" { line = text }
+    else if op == "go" {
+        line = (normGoalId(trim(text)) == "" ? "/task " : "/go ") + text
+    } else if op == "ok" || op == "no" || op == "say" {
+        if normStepId(splitHead(text).head) == "" {
+            throw "请先用 rbm status 核对步骤编号，再输入 rbm " + op + " S编号 和相应内容"
+        }
+    }
+    return executeSeenStrict(v2root, cwd, title, line, JSON.parse("{}"), true)
 }
 
 export fn executeInput(v2root: string, cwd: string, title: string, rawLine: string) {
@@ -547,7 +594,7 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             const answerText = exp != "" ? p.rest : rest
             if blank(answerText) { throw "用法：/say [S编号] <回答内容>" }
             const askQ = (JSON.has(db.steps, sid) && db.steps[sid].ask != null) ? String(db.steps[sid].ask.text) : ""
-            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "answer", text: answerText, expect: stampOf(seen, sid) })
+            append(v2root, cwd, title, { kind: "ask.resolve", stepId: sid, action: "answer", text: answerText, expect: decisionStamp(db, sid, seen, strictSeen) })
             if answerText.indexOf("不安装") >= 0 || answerText.indexOf("不装") >= 0 {
                 try {
                     const fresh = load(v2root, cwd, title)
@@ -572,14 +619,14 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             if p.head != "" && exp == "" && looksLikeId(p.head) { throw "无效的步骤编号：" + p.head + "（格式如 S1）" }
             const sid = pickAskStep(db, exp, "accept", seen, strictSeen)
             const note = exp != "" ? (p.rest == "" ? "用户验收" : p.rest) : (rest == "" ? "用户验收" : rest)
-            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note, override: false, expect: stampOf(seen, sid) })
+            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note, override: false, expect: decisionStamp(db, sid, seen, strictSeen) })
             return cmdResult(false, lines, "", "")
         }
         if cmd == "override" {
             const p = splitHead(rest)
             const sid = normStepId(p.head)
             if sid == "" || blank(p.rest) { throw "用法：/override <S编号> <放行原因>" }
-            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note: p.rest, override: true, expect: stampOf(seen, sid) })
+            append(v2root, cwd, title, { kind: "step.accept", stepId: sid, note: p.rest, override: true, expect: decisionStamp(db, sid, seen, strictSeen) })
             return cmdResult(false, lines, "", "")
         }
         if cmd == "no" || cmd == "redo" {
@@ -598,7 +645,7 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
                     return cmdResult(false, lines, "", "")
                 }
             }
-            append(v2root, cwd, title, { kind: "step.redo", stepId: sid, reason, auto: false, expect: stampOf(seen, sid) })
+            append(v2root, cwd, title, { kind: "step.redo", stepId: sid, reason, auto: false, expect: decisionStamp(db, sid, seen, strictSeen) })
             return cmdResult(false, lines, "", "")
         }
         if cmd == "allow" {
@@ -733,7 +780,7 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             if ws.length == 0 { throw "用法：/use <claude|agy|codex|pi|offline> [model]" }
             const prov = ws[0]
             const mdl = ws.length > 1 ? ws[1] : (prov == "claude" ? "opus" : "")
-            const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
+            const roles = bindingRoles()
             for i in 0..roles.length {
                 append(v2root, cwd, title, { kind: "bind", role: roles[i], provider: prov, model: mdl })
             }
@@ -768,9 +815,11 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             } else {
                 throw "用法：/swap [角色A 角色B]"
             }
+            if r1 == r2 { throw "请指定两个不同的角色" }
+            if !JSON.has(db.bindings, r1) || !JSON.has(db.bindings, r2) { throw "未知角色" }
             const a1 = db.bindings[r1]
             const a2 = db.bindings[r2]
-            if a1 == null || a2 == null { throw "未知角色" }
+            if a1.provider == a2.provider && a1.model == a2.model { throw "两个角色绑定相同，无需互换" }
             if a1.provider == "offline" || a2.provider == "offline" { throw "离线角色不能互换" }
             append(v2root, cwd, title, { kind: "bind", role: r1, provider: a2.provider, model: a2.model })
             append(v2root, cwd, title, { kind: "bind", role: r2, provider: a1.provider, model: a1.model })

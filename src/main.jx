@@ -15,7 +15,7 @@ import { board } from "./board"
 import { doctor, metrics, detectProviders, allOffline, recommendTarget, swapTargets } from "./doctor"
 import { renderTree } from "./view"
 import { runTui } from "./tui"
-import { autoSetupV2, executeInput as v2Exec, fileExists as v2FileExists } from "./v2/command"
+import { executeCli, fileExists as v2FileExists, setupCheckV2 } from "./v2/command"
 import { pump as v2Pump } from "./v2/engine"
 import { load as v2Load } from "./v2/log"
 import { migrateV1 } from "./v2/migrate"
@@ -335,6 +335,110 @@ fn pilotLoop(root, title) {
     return 0
 }
 
+// 旧任务的状态机与新版步骤不兼容，仅在显式选择 v1 时使用。
+fn legacyCommand(root, title, n) {
+    const op = need(n + 1)
+    const id = optional(n + 2)
+    const value = optional(n + 3)
+    if op == "status" || op == "ls" {
+        const db = snapshot(root)
+        refresh(db)
+        print(renderTree(db, title))
+        return 0
+    }
+    if op == "setup" { return runSetup(root, id) }
+    if op == "use" { return runUse(root, need(n + 2), value) }
+    if op == "swap" {
+        const db = snapshot(root)
+        refresh(db)
+        const sw = swapTargets(db, id, value)
+        commit(root, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
+        commit(root, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel })
+        const lblA = sw.aProvider + (sw.aModel == "" ? "" : ":" + sw.aModel)
+        const lblB = sw.bProvider + (sw.bModel == "" ? "" : ":" + sw.bModel)
+        print("⇄ 已互换角色绑定：" + sw.a + " → " + lblA + " | " + sw.b + " → " + lblB)
+        return 0
+    }
+    if op == "res" {
+        const db = snapshot(root)
+        refresh(db)
+        printResult(root, db, id)
+        return 0
+    }
+    if op == "go" {
+        if id != "" { commit(root, { kind: "add", text: id, topic: value }) }
+        return pilotLoop(root, title)
+    }
+    if op == "ok" {
+        const db = snapshot(root)
+        refresh(db)
+        const picked = resolveOk(db, "")
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "approve" { ev.agent = "" }
+        else { ev.note = id == "" ? "已验收" : id }
+        commit(root, ev)
+        return pilotLoop(root, title)
+    }
+    if op == "no" {
+        const reason = need(n + 2)
+        const db = snapshot(root)
+        refresh(db)
+        const picked = resolveNo(db, "")
+        const ev = JSON.parse("{}")
+        ev.kind = picked.kind
+        ev.id = picked.id
+        if picked.kind == "rework" { ev.target = "" }
+        else if picked.kind == "reopen" { ev.token = getTask(db, picked.id).version; ev.note = reason }
+        else { ev.note = reason }
+        commit(root, ev)
+        return pilotLoop(root, title)
+    }
+    if op == "say" {
+        const text = need(n + 2)
+        const db = snapshot(root)
+        refresh(db)
+        const wid = resolveSay(db, "")
+        commit(root, { kind: "answer", id: wid, text })
+        return pilotLoop(root, title)
+    }
+    throw "未知旧版命令，查看 help all"
+}
+
+fn commandText(start: i32): string {
+    let text = ""
+    for i in start..argCount() {
+        if i > start { text += " " }
+        text += need(i)
+    }
+    return text
+}
+
+// 在写入用户决定前记下已完成的目标，最后一步手工验收也能得到完成汇报。
+fn advance(root, cwd, title, op: string, text: string) {
+    const before = v2Load(root, cwd, title)
+    if op != "v2-go" && (op != "go" || text != "") {
+        const res = executeCli(root, cwd, title, op, text)
+        for i in 0..res.lines.length { print(res.lines[i]) }
+    }
+    try { v2Pump(root, cwd, title, true) }
+    catch (err) {
+        if String(err) != "此工作区已有引擎在运行" { throw err }
+        print("工作区已有引擎在运行，将由它继续推进。")
+    }
+    const after = v2Load(root, cwd, title)
+    print(v2RenderStatus(after, false))
+    for i in 0..after.goalIds.length {
+        const gid = String(after.goalIds[i])
+        const key = v2GoalDoneKey(after, gid)
+        if key != "" && key != v2GoalDoneKey(before, gid) { print(v2RenderGoalReport(after, gid, false)) }
+    }
+    const pending = v2Cards(after)
+    for i in 0..pending.length { print(v2RenderCard(pending[i], false, false)) }
+    return 0
+}
+
 fn main() {
     let root = ".robomet"
     let n = 0
@@ -345,6 +449,7 @@ fn main() {
     if op == "" || op == "help" {
         if optional(n + 1) == "all" {
             print("🥕 RoboMates · 群英荟萃 · 宫廷胡萝卜   [--home DIR] COMMAND")
+            print("v1 go|ok|no|say|res|swap|status|setup|use  仅操作旧版工作区")
             print("workspace create ID TITLE | workspace list | --workspace ID COMMAND | workspace show")
             print("board FILE.html [team|tasks] [light] [share]")
             print("config [KEY VALUE] | doctor | metrics | cancel ID REASON | unafter ID PREREQUISITE | waive ID REASON")
@@ -364,11 +469,12 @@ fn main() {
         }
         print("🥕 RoboMates (rbm) · 直接运行 rbm 进入 TUI 大循环（底部常驻输入，后台不中断）")
         print("  status | ls          查看任务树与进度（无需序号）")
-        print("  go [需求文本]        创建或自动推进全部就绪任务")
-        print("  ok [备注]            批准或验收当前待处理任务")
-        print("  no <原因>            打回返工或取消当前任务")
-        print("  say <内容>           回答当前待追问的问题")
-        print("  res [ID]             查看最近（或指定）任务的执行结果")
+        print("  go [需求文本|G编号]  创建任务、启动指定目标，或推进就绪步骤")
+        print("  ok S编号 [备注]      验收指定步骤（权限与发布授权请在交互界面处理）")
+        print("  no S编号 <原因>      打回返工或纠正运行中的步骤")
+        print("  say S编号 <内容>     回答指定步骤的普通提问")
+        print("  res [S编号]          查看最近或指定步骤的执行结果")
+        print("  swap [角色A 角色B]   互换两个角色的执行端与模型")
         print("  setup | use <端>     自动检测并按推荐绑定 / 一键绑定执行端")
         print("  doctor | help all    环境检查 / 查看全部底层命令")
         return 0
@@ -410,117 +516,51 @@ fn main() {
         skillCommand(root, need(n + 1), need(n + 2), optional(n + 3))
         return 0
     }
-    if op == "v2" {
-        const v2root = root + "/v2"
-        const wsCwd = workspace == "" ? "." : root + "/work"
+    const v2root = root + "/v2"
+    const wsCwd = workspace == "" ? "." : root + "/work"
+    if op == "v1" { return legacyCommand(root, ws.title, n) }
+    if op == "v2" || op == "go" || op == "swap" || op == "use" || (op == "setup" && id != "--check") {
         if !v2FileExists(v2root + "/events/1.json") && v2FileExists(root + "/1.json") {
             print(migrateV1(root, v2root, wsCwd, ws.title))
         }
-        return v2RunLoop(v2root, wsCwd, ws.title)
     }
+    if op == "v2" { return v2RunLoop(v2root, wsCwd, ws.title) }
     if op == "v2-engine-dir" {
         v2Pump(need(n + 1), need(n + 2), need(n + 3), false)
         return 0
     }
     if op == "v2-engine" {
-        const wsCwd = workspace == "" ? "." : root + "/work"
-        v2Pump(root + "/v2", wsCwd, ws.title, false)
+        v2Pump(v2root, wsCwd, ws.title, false)
         return 0
     }
     if op == "migrate" {
-        const wsCwd = workspace == "" ? "." : root + "/work"
-        print(migrateV1(root, root + "/v2", wsCwd, ws.title))
+        print(migrateV1(root, v2root, wsCwd, ws.title))
         return 0
     }
-    if op == "v2-status" {
-        const wsCwd = workspace == "" ? "." : root + "/work"
-        print(v2RenderStatus(v2Load(root + "/v2", wsCwd, ws.title), false))
+    if op == "status" || op == "ls" || op == "v2-status" {
+        if op != "v2-status" && !v2FileExists(v2root + "/events/1.json") && v2FileExists(root + "/1.json") {
+            const db = snapshot(root)
+            refresh(db)
+            print(renderTree(db, ws.title))
+            return 0
+        }
+        print(v2RenderStatus(v2Load(v2root, wsCwd, ws.title), false))
         return 0
     }
-    if op == "v2-go" {
-        const wsCwd = workspace == "" ? "." : root + "/work"
-        const before = v2Load(root + "/v2", wsCwd, ws.title)
-        const reported = JSON.parse("{}")
-        for i in 0..before.goalIds.length {
-            const key = v2GoalDoneKey(before, String(before.goalIds[i]))
-            if key != "" { reported[key] = true }
-        }
-        v2Pump(root + "/v2", wsCwd, ws.title, true)
-        const after = v2Load(root + "/v2", wsCwd, ws.title)
-        print(v2RenderStatus(after, false))
-        for i in 0..after.goalIds.length {
-            const gid = String(after.goalIds[i])
-            const key = v2GoalDoneKey(after, gid)
-            if key != "" && !JSON.has(reported, key) { print(v2RenderGoalReport(after, gid, false)) }
-        }
-        const pending = v2Cards(after)
-        for i in 0..pending.length { print(v2RenderCard(pending[i], false, false)) }
+    if op == "go" || op == "v2-go" || op == "ok" || op == "no" || op == "say" {
+        return advance(v2root, wsCwd, ws.title, op, commandText(n + 1))
+    }
+    if op == "setup" && id == "--check" {
+        print(setupCheckV2(v2Load(v2root, wsCwd, ws.title)))
         return 0
     }
-    if op == "v2-cmd" {
-        const wsCwd = workspace == "" ? "." : root + "/work"
-        let cmdLine = ""
-        for i in (n + 1)..argCount() {
-            if i > n + 1 { cmdLine += " " }
-            cmdLine += need(i)
-        }
-        const res = v2Exec(root + "/v2", wsCwd, ws.title, cmdLine)
+    if op == "v2-cmd" || op == "res" || op == "swap" || op == "setup" || op == "use" {
+        const res = executeCli(v2root, wsCwd, ws.title, op, commandText(n + 1))
         for i in 0..res.lines.length { print(res.lines[i]) }
         return 0
     }
     if op == "tui" || op == "loop" {
         return runTui(root, ws.title)
-    }
-    if op == "status" || op == "ls" {
-        if v2FileExists(root + "/v2/events/1.json") {
-            const wsCwd = workspace == "" ? "." : root + "/work"
-            print(v2RenderStatus(v2Load(root + "/v2", wsCwd, ws.title), false))
-            return 0
-        }
-        const db = snapshot(root)
-        refresh(db)
-        print(renderTree(db, ws.title))
-        return 0
-    }
-    if op == "setup" {
-        if id != "--check" && v2FileExists(root + "/v2/events/1.json") {
-            const wsCwd = workspace == "" ? "." : root + "/work"
-            print(autoSetupV2(root + "/v2", wsCwd, ws.title, true))
-            return 0
-        }
-        return runSetup(root, id)
-    }
-    if op == "use" {
-        if v2FileExists(root + "/v2/events/1.json") {
-            const wsCwd = workspace == "" ? "." : root + "/work"
-            const res = v2Exec(root + "/v2", wsCwd, ws.title, "/use " + need(n + 1) + (optional(n + 2) == "" ? "" : " " + optional(n + 2)))
-            for i in 0..res.lines.length { print(res.lines[i]) }
-            return 0
-        }
-        return runUse(root, need(n + 1), optional(n + 2))
-    }
-    if op == "swap" {
-        const a = optional(n + 1)
-        const b = optional(n + 2)
-        const db = snapshot(root)
-        refresh(db)
-        const sw = swapTargets(db, a, b)
-        commit(root, { kind: "bind", id: sw.a, provider: sw.aProvider, model: sw.aModel })
-        commit(root, { kind: "bind", id: sw.b, provider: sw.bProvider, model: sw.bModel })
-        const lblA = sw.aProvider + (sw.aModel == "" ? "" : ":" + sw.aModel)
-        const lblB = sw.bProvider + (sw.bModel == "" ? "" : ":" + sw.bModel)
-        print("⇄ 已互换角色绑定：" + sw.a + " → " + lblA + " | " + sw.b + " → " + lblB)
-        return 0
-    }
-    if op == "res" {
-        const db = snapshot(root)
-        refresh(db)
-        printResult(root, db, id)
-        return 0
-    }
-    if op == "go" {
-        if id != "" { commit(root, { kind: "add", text: id, topic: value }) }
-        return pilotLoop(root, ws.title)
     }
     if op == "_input" {
         const line = need(n + 1)
@@ -535,40 +575,6 @@ fn main() {
             if String(err) != "当前没有待回答的问题" { throw err }
         }
         if !answered { commit(root, { kind: "add", text: line, topic: "" }) }
-        return pilotLoop(root, ws.title)
-    }
-    if op == "ok" {
-        const db = snapshot(root)
-        refresh(db)
-        const picked = resolveOk(db, "")
-        const ev = JSON.parse("{}")
-        ev.kind = picked.kind
-        ev.id = picked.id
-        if picked.kind == "approve" { ev.agent = "" }
-        else { ev.note = id == "" ? "已验收" : id }
-        commit(root, ev)
-        return pilotLoop(root, ws.title)
-    }
-    if op == "no" {
-        const reason = need(n + 1)
-        const db = snapshot(root)
-        refresh(db)
-        const picked = resolveNo(db, "")
-        const ev = JSON.parse("{}")
-        ev.kind = picked.kind
-        ev.id = picked.id
-        if picked.kind == "rework" { ev.target = "" }
-        else if picked.kind == "reopen" { ev.token = getTask(db, picked.id).version; ev.note = reason }
-        else { ev.note = reason }
-        commit(root, ev)
-        return pilotLoop(root, ws.title)
-    }
-    if op == "say" {
-        const text = need(n + 1)
-        const db = snapshot(root)
-        refresh(db)
-        const wid = resolveSay(db, "")
-        commit(root, { kind: "answer", id: wid, text })
         return pilotLoop(root, ws.title)
     }
     if op == "memories" {

@@ -476,4 +476,112 @@ const _, _ = runProcess("/bin/sh", ["-c", "printf '#!/bin/sh\\nexit 0\\n' > \"$1
 check(detectVerifyCandidate(r20) == "sh scripts/verify.sh", "detectVerifyCandidate 应识别 scripts/verify.sh")
 check(surveyWorkspaceEnv(r20 + "/v2", r20, load(r20 + "/v2", r20, "自举区"), true).verifyCandidate == "sh scripts/verify.sh", "surveyWorkspaceEnv 应识别 scripts/verify.sh")
 
+// 16. 独立 CLI 进程与交互界面共用 v2 事件。切换到临时目录并隔离执行端。
+fn cli(home: string, args: string[], success: bool): string {
+    const out = temp + "/cli-output"
+    const argv: string[] = ["-c",
+        "main=$PWD/src/main.jx; cd \"$1\" || exit 2; export PATH=/usr/bin:/bin HOME=$1; " +
+        "out=$2; runner=$3; shift 3; exec \"$runner\" run \"$main\" -- \"$@\" >\"$out\" 2>&1",
+        "cli", temp, out, jx, "--home", home]
+    for i in 0..args.length { argv.push(args[i]) }
+    const status, err = runProcess("/bin/bash", argv)
+    if err != null { throw err }
+    const body, readErr = readText(out, 1048576)
+    if readErr != null { throw readErr }
+    check((status == 0) == success, "CLI 退出码异常 " + JSON.stringify(args) + "：" + body)
+    return body
+}
+
+const cliHome = temp + "/cli"
+const cliRoot = cliHome + "/v2"
+const created = cli(cliHome, ["go", "离线搜索", "保留 空格"], true)
+const progress = cli(cliHome, ["status"], true)
+check(progress.indexOf("G1 [进行中] 离线搜索 保留 空格") >= 0 && created.indexOf(progress) == 0, "go 创建的目标须立即在 status 可见")
+check(cli(cliHome, ["ls"], true) == progress && cli(cliHome, ["v2-status"], true) == progress, "ls/status 与 v2-status 须一致")
+cli(cliHome, ["go"], true)
+const createdDb = load(cliRoot, temp, "默认工作区")
+check(createdDb.goalIds.length == 1 && createdDb.messages.length == 0 && createdDb.stepIds.length == 2, "go 不应重复创建或另发对话")
+cli(cliHome, ["ok", "S2"], false)
+cli(cliHome, ["ok", "S1", "手工核对", "第一版"], true)
+const firstResult = cli(cliHome, ["res"], true)
+check(firstResult.indexOf("手工核对 第一版") >= 0 && firstResult == cli(cliHome, ["res", "S1"], true), "res 应显示相同的新版步骤结果")
+cli(cliHome, ["res", "G1"], false)
+cli(cliHome, ["no", "S1"], false)
+cli(cliHome, ["no", "S1", "补上", "空输入"], true)
+const redoDb = load(cliRoot, temp, "默认工作区")
+check(redoDb.steps.S1.rev == 2 && redoDb.steps.S1.state == "queued" && cli(cliHome, ["status"], true).indexOf("[返工原因] 补上 空输入") >= 0, "no 应把完整原因交给新版步骤返工")
+cli(cliHome, ["ok", "S1", "已补齐"], true)
+const completed = cli(cliHome, ["ok", "S2", "审核通过"], true)
+check(completed.indexOf("🏁 G1") >= 0 && cli(cliHome, ["status"], true).indexOf("已完成 1 项") >= 0, "最后一次 ok 应输出完成汇报并更新 status")
+check(cli(cliHome, ["go"], true).indexOf("🏁 G1") < 0, "已汇报的目标不应重复汇报")
+
+propose(cliRoot, "dev")
+put(cliRoot, ending(begin(cliRoot, "S3", "step", "dev"), "question", "导出什么格式？"))
+put(cliRoot, { kind: "hold", target: "all", note: "离线测试" })
+cli(cliHome, ["say", "用 JSON"], false)
+cli(cliHome, ["ok", "S3"], false)
+cli(cliHome, ["say", "S3", "用", "JSON"], true)
+const answerDb = load(cliRoot, temp, "默认工作区")
+check(answerDb.steps.S3.ask == null && answerDb.steps.S3.state == "queued" && answerDb.steps.S3.text.indexOf("[用户答复] 用 JSON") >= 0, "say 应回答指定提问并保留暂停状态")
+check(cli(cliHome, ["status"], true).indexOf("用 JSON") >= 0, "status 应显示新版回答")
+put(cliRoot, { kind: "bind", role: "review", provider: "claude", model: "opus" })
+cli(cliHome, ["swap", "dev", "review"], true)
+const swapped = load(cliRoot, temp, "默认工作区")
+check(!JSON.parse(cli(cliHome, ["setup", "--check"], true)).allOffline && load(cliRoot, temp, "默认工作区").seq == swapped.seq, "setup --check 应只读新版绑定")
+check(swapped.bindings.dev.provider == "claude" && swapped.bindings.dev.model == "opus" && swapped.bindings.review.provider == "codex", "swap 应同时互换新版执行端与模型")
+cli(cliHome, ["swap"], true)
+check(load(cliRoot, temp, "默认工作区").bindings.dev.provider == "codex", "无参 swap 应自动选择异构角色对")
+cli(cliHome, ["swap", "dev", "dev"], false)
+const _, legacyErr = readText(cliHome + "/1.json", 1048576)
+if legacyErr != null { check(legacyErr == "NotFound", "检查旧事件失败") }
+else { throw "六个顶层命令不能向旧日志写入事件" }
+
+const safeHome = temp + "/cli-safe"
+const safeRoot = safeHome + "/v2"
+cli(safeHome, ["use", "offline"], true)
+check(load(safeRoot, temp, "默认工作区").bindSeen, "空工作区 use 应直接写新版绑定")
+propose(safeRoot, "plan")
+const cliAsk = ending(begin(safeRoot, "S1", "step", "plan"), "permission", "需要权限")
+cliAsk.permRequest = JSON.parse("{\"kind\":\"shell\",\"scope\":\"npm test\",\"why\":\"检查\"}")
+put(safeRoot, cliAsk)
+put(safeRoot, { kind: "config", key: "release", value: "false" })
+const releaseProposal = put(safeRoot, { kind: "goal.propose", title: "等待授权", brief: "", refs: noRefs, autoStart: false,
+    steps: [{ role: "release", text: "测试发布卡", needs: noNeeds }] })
+const releaseId = String(releaseProposal.db.goalIds[1])
+const waiting = cli(safeHome, ["go", releaseId], true)
+check(waiting.indexOf("等待你授权发布") >= 0 && waiting.indexOf("npm test") >= 0, "go G编号 应启动提案并展示待授权卡片")
+const waitingDb = load(safeRoot, temp, "默认工作区")
+cli(safeHome, ["ok"], false)
+cli(safeHome, ["ok", "S1"], false)
+cli(safeHome, ["no", "S1", "重做"], false)
+cli(safeHome, ["say", "S1", "1"], false)
+cli(safeHome, ["ok", "S2"], false)
+cli(safeHome, ["v2-cmd", "/allow S2"], false)
+const stillWaiting = load(safeRoot, temp, "默认工作区")
+check(stillWaiting.seq == waitingDb.seq && stillWaiting.steps.S1.ask.kind == "permission" && stillWaiting.steps.S2.state == "queued" && stillWaiting.steps.S2.grants.length == 0, "独立 CLI 不得跳过权限、发布卡展示或代用户验收")
+
+cli(cliHome, ["workspace", "create", "sub", "子工作区"], true)
+cli(cliHome, ["--workspace", "sub", "use", "offline"], true)
+cli(cliHome, ["--workspace", "sub", "go", "独立目标"], true)
+check(cli(cliHome, ["--workspace", "sub", "status"], true).indexOf("独立目标") >= 0 && cli(cliHome, ["status"], true).indexOf("独立目标") < 0, "命名工作区与默认工作区应隔离")
+
+// 旧工作区首次 go 先导入未完成任务，不擅自启动旧任务或改写旧日志。
+const oldHome = temp + "/cli-old"
+cli(oldHome, ["add", "旧需求"], true)
+cli(oldHome, ["go", "新需求"], true)
+const migratedStatus = cli(oldHome, ["status"], true)
+check(migratedStatus.indexOf("旧需求") >= 0 && migratedStatus.indexOf("新需求") >= 0, "首次新建任务不能隐藏旧任务")
+const migratedDb = load(oldHome + "/v2", temp, "默认工作区")
+check(migratedDb.goalIds.length == 2 && migratedDb.goals[migratedDb.goalIds[0]].state == "proposed", "迁移的旧任务应保持待启动")
+check(cli(oldHome, ["v1", "status"], true).indexOf("新需求") < 0, "新需求不应写入旧任务树")
+
+// 通过离线核验命令验证 ok 确实驱动引擎，并在需要人工处理时停下。
+const verifyHome = temp + "/cli-verify"
+cli(verifyHome, ["v2-cmd", "/verify printf verified"], true)
+cli(verifyHome, ["go", "离线核验"], true)
+cli(verifyHome, ["ok", "S1", "已完成"], true)
+const verifiedDb = load(verifyHome + "/v2", temp, "默认工作区")
+check(verifiedDb.steps.S2.state == "done" && verifiedDb.steps.S2.evidence.command == "printf verified" && verifiedDb.steps.S3.state == "queued", "验收后应自动核验并停在未完成的审核步骤")
+check(cli(verifyHome, ["res", "S2"], true).indexOf("verified") >= 0, "res 应读取真实核验结果")
+
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

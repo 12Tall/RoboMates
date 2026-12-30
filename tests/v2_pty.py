@@ -68,9 +68,9 @@ def set_winsize(fd: int, rows: int, cols: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def test_sigkill_restore(rbm: str) -> None:
+def test_sigkill_restore(rbm: str, parent=None) -> None:
     """Verify SIGKILL on tty_host.py still restores termios via JX stopHost."""
-    tmp = tempfile.mkdtemp(prefix="rbm-v2-kill-")
+    tmp = tempfile.mkdtemp(prefix="rbm-v2-kill-", dir=parent)
     home = os.path.join(tmp, ".robomet")
     evdir = os.path.join(home, "v2", "events")
     os.makedirs(evdir, exist_ok=True)
@@ -107,9 +107,8 @@ def test_sigkill_restore(rbm: str) -> None:
         os.close(master)
 
 
-def main() -> int:
-    rbm = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "dist/rbm")
-    tmp = tempfile.mkdtemp(prefix="rbm-v2-pty-")
+def run_tests(rbm: str, parent=None) -> int:
+    tmp = tempfile.mkdtemp(prefix="rbm-v2-pty-", dir=parent)
     home = os.path.join(tmp, ".robomet")
     evdir = os.path.join(home, "v2", "events")
     os.makedirs(evdir, exist_ok=True)
@@ -456,7 +455,7 @@ def main() -> int:
         assert (final_attrs[3] & termios.ICANON) != 0, "ICANON was NOT restored on exit!"
 
         # 18. SIGKILL on tty_host still restores termios via JX stopHost!
-        test_sigkill_restore(rbm)
+        test_sigkill_restore(rbm, parent)
         print("ALL 18 REAL-PTY SINGLE-OWNER HOST TESTS PASSED 100%!")
         return 0
     finally:
@@ -467,6 +466,20 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
         os.close(master)
+
+
+def main() -> int:
+    if sys.argv[1:2] != ["--build"]:
+        return run_tests(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "dist/rbm"))
+    if len(sys.argv) != 3:
+        sys.exit("Usage: v2_pty.py --build /absolute/path/to/jx")
+
+    # Keep the bundle, extraction cache and both PTY workspaces together.
+    with tempfile.TemporaryDirectory(prefix="rbm-v2-build-") as tmp:
+        rbm = os.path.join(tmp, "rbm")
+        os.environ.update(JX=sys.argv[2], HOME=tmp, XDG_CACHE_HOME=os.path.join(tmp, "cache"))
+        subprocess.run(["sh", "scripts/build-cli.sh", rbm], check=True)
+        return run_tests(rbm, tmp)
 
 
 if __name__ == "__main__":
