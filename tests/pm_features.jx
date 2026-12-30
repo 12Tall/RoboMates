@@ -6,6 +6,7 @@ import { arg, argCount } from "std.process"
 import { monotonicNanos } from "std.time"
 import { argumentsForRole, argumentsForTask, permissionOf, statusOf, workerPrompt } from "../src/agents"
 import { route } from "../src/carrot"
+import { parseInput } from "../src/input"
 import { swapTargets } from "../src/doctor"
 import { intakeAgent, nextAuto } from "../src/pilot"
 import { commit, getTask, refresh, snapshot } from "../src/store"
@@ -144,6 +145,18 @@ try {
     workerPrompt(db, db.agents["dev"], getTask(db, cTask), 100)
 } catch (_) { threwLimit = true }
 check(threwLimit, "约束和任务超过上下文上限时应报错而非截断")
+const rawRule = "/must 记得保留日志"
+const requested = parseInput(db, rawRule)
+db = commit(ws3, { kind: "constrain", scope: requested.scope, rule: requested.rule, status: "requested", source: "", quote: rawRule })
+const ruleId = String(JSON.parse(db.constraints[1]).id)
+let refusedRaw = false
+try { commit(ws3, { kind: "confirm", id: ruleId }) } catch (_) { refusedRaw = true }
+check(refusedRaw, "旧版原话不得直接确认")
+const manual = parseInput(db, "/draft " + ruleId + " 不删除日志文件")
+db = commit(ws3, { kind: manual.kind, id: manual.id, rule: manual.rule })
+check(workerPrompt(db, db.agents["dev"], getTask(db, cTask), 49152).indexOf("不删除日志文件") < 0, "旧版整理稿未确认不注入")
+db = commit(ws3, { kind: "confirm", id: ruleId })
+check(JSON.parse(db.constraints[1]).quote == rawRule && workerPrompt(db, db.agents["dev"], getTask(db, cTask), 49152).indexOf("不删除日志文件") >= 0, "旧版只注入已确认的整理稿并保留原话")
 
 // 4. 反复错误沉淀 + TUI /verify /must /patterns 集成
 const ws4 = temp + "/ws4"

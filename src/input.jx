@@ -192,6 +192,11 @@ export fn parseInput(db, raw: string) {
         if cmd == "constraints" {
             return { kind: "constraints" }
         }
+        if cmd == "draft" {
+            const sp = firstWhitespace(rest)
+            if sp < 1 { throw "用法：/draft C编号 <整理稿>" }
+            return { kind: "draft", id: rest.slice(0, sp), rule: trim(rest.slice(sp + 1, rest.length)) }
+        }
         if cmd == "patterns" {
             return { kind: "patterns" }
         }
@@ -338,7 +343,10 @@ export fn candidatesFor(db, buf: string, cwd: string) {
             "/verify|运行实测核验命令",
             "/hold|暂停自动调度（可指定 #ID）",
             "/resume|恢复自动调度（可指定 #ID）",
-            "/must|添加必须遵守的约束",
+            "/must|提出约束，待整理确认",
+            "/draft|填写约束整理稿",
+            "/confirm|确认约束",
+            "/retire|放弃或停用约束",
             "/constraints|查看约束台账",
             "/patterns|查看反复错误统计",
             "/swap|互换同水平角色模型绑定",

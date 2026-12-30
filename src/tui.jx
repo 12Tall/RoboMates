@@ -888,16 +888,22 @@ fn handleCommand(root: string, line: string, jobs: string[]): string {
         return parsed.id == "all" ? "▶ 已恢复全局自动调度" : "▶ 已恢复 #" + parsed.id
     }
     if parsed.kind == "must" {
-        const after = commit(root, { kind: "constrain", scope: parsed.scope, rule: parsed.rule, status: "confirmed", source: "", quote: "" })
+        const after = commit(root, { kind: "constrain", scope: parsed.scope, rule: parsed.rule, status: "requested", source: "", quote: line })
         const last = JSON.parse(after.constraints[after.constraints.length - 1])
-        return "✓ 已登记约束 " + last.id + " (" + last.scope + "): " + last.rule
+        return last.id + " 待整理，尚未生效。请输入 /draft " + last.id + " <整理稿>"
+    }
+    if parsed.kind == "draft" {
+        commit(root, { kind: "draft", id: parsed.id, rule: parsed.rule })
+        return parsed.id + " 整理稿：" + parsed.rule + "。核对后输入 /confirm " + parsed.id
     }
     if parsed.kind == "constraints" {
         if !JSON.has(db, "constraints") || db.constraints.length == 0 { return "当前暂无约束。" }
         let out = "── 约束台账 ──\n"
         for i in 0..db.constraints.length {
             const c = JSON.parse(db.constraints[i])
-            out += "[" + c.id + "] (" + c.status + " · " + c.scope + ") " + c.rule + "\n"
+            const state = c.status == "requested" ? "待整理" : (c.status == "proposed" ? "待确认" : (c.status == "confirmed" ? "已生效" : "已停用"))
+            out += "[" + c.id + "] (" + state + " · " + c.scope + ") " + c.rule + "\n"
+            if c.quote != "" && c.status != "requested" { out += "原话：" + c.quote + "\n" }
         }
         return out
     }

@@ -170,6 +170,15 @@ export fn validateTurnSchema(data): string {
     if data == null || JSON.stringify(data)[0] != "{" { return "Schema 校验失败：动作内容必须为 JSON 对象" }
     if !JSON.has(data, "action") || !isJsonString(data.action) { return "Schema 校验失败：缺少有效的 action 字符串" }
     const act = String(data.action)
+    if act == "draft_constraint" {
+        const keys: string[] = ["action", "quote", "scope", "rule"]
+        const extra = unknownKey(data, keys)
+        if extra.found { return "Schema 校验失败：draft_constraint 存在未声明字段 " + extra.key }
+        if !JSON.has(data, "quote") || !isJsonString(data.quote) { return "Schema 校验失败：draft_constraint.quote 必须为字符串" }
+        if !JSON.has(data, "scope") || !isJsonString(data.scope) { return "Schema 校验失败：draft_constraint.scope 必须为字符串" }
+        if !JSON.has(data, "rule") || !isJsonString(data.rule) { return "Schema 校验失败：draft_constraint.rule 必须为字符串" }
+        return ""
+    }
     if act == "propose" {
         const allowed: string[] = ["action", "explicit", "quote", "after", "title", "brief", "steps"]
         const extra = unknownKey(data, allowed)

@@ -69,7 +69,7 @@ fn findMessage(db, id: string): i32 {
     return -1
 }
 
-fn findConstraint(db, id: string): i32 {
+export fn findConstraint(db, id: string): i32 {
     for i in 0..db.constraints.length {
         if JSON.parse(db.constraints[i]).id == id { return i }
     }
@@ -195,7 +195,9 @@ fn checkStart(db, e) {
         if ids.length == 0 { throw "对话执行需要至少一条消息" }
         checkMessages(db, ids, true)
         for i in 0..ids.length {
-            if JSON.parse(db.messages[findMessage(db, ids[i])]).processed { throw "消息已处理 " + ids[i] }
+            const m = JSON.parse(db.messages[findMessage(db, ids[i])])
+            if m.processed { throw "消息已处理 " + ids[i] }
+            if JSON.has(m, "cid") && ids.length != 1 { throw "约束必须单独整理" }
         }
         for i in 0..db.attemptIds.length {
             const a = db.attempts[db.attemptIds[i]]
@@ -364,15 +366,31 @@ export fn check(db, e) {
     else if k == "hold" || k == "resume" {
         const dest = field(ev, "target")
         if dest != "all" { stepOf(db, dest) }
-    } else if k == "constrain" {
-        if blank(field(ev, "rule")) { throw "约束内容不能为空" }
+    } else if k == "constrain" || k == "constraint.request" || (k == "constraint.draft" && field(ev, "cid") == "") {
+        if k != "constraint.request" && blank(field(ev, "rule")) { throw "约束内容不能为空" }
+        if k != "constrain" && blank(field(ev, "quote")) { throw "缺少约束原话" }
+        if k == "constraint.draft" {
+            const at = findMessage(db, field(ev, "mid"))
+            if at < 0 { throw "约束来源消息不存在" }
+            const source = JSON.parse(db.messages[at])
+            if source.role != "user" || source.text != ev.quote || JSON.has(source, "cid") { throw "约束来源与用户原话不符" }
+        }
         const scope = field(ev, "scope")
+        if k != "constrain" && blank(scope) { throw "缺少约束范围" }
         if scope != "" && scope != "all" && !JSON.has(db.goals, scope) && !JSON.has(db.steps, scope) { throw "约束范围不存在 " + scope }
-    } else if k == "retire" {
+    } else if k == "retire" || k == "constraint.draft" || k == "constraint.confirm" {
         const at = findConstraint(db, field(ev, "cid"))
         if at < 0 { throw "约束不存在 " + field(ev, "cid") }
-        if JSON.parse(db.constraints[at]).status == "retired" { throw "约束已停用 " + field(ev, "cid") }
-        if blank(field(ev, "reason")) { throw "请填写停用原因" }
+        const c = JSON.parse(db.constraints[at])
+        if c.status == "retired" { throw "约束已停用 " + c.id }
+        if k == "retire" {
+            if blank(field(ev, "reason")) { throw "请填写停用原因" }
+        } else {
+            if c.status == "confirmed" { throw "约束已生效 " + c.id }
+            if k == "constraint.confirm" && c.status != "pending" { throw "请先整理约束 " + c.id }
+            if k == "constraint.draft" && blank(field(ev, "rule")) { throw "整理稿不能为空" }
+            if field(ev, "expect") != c.version { throw "约束版本已变化，请输入 /pending 核对后再操作" }
+        }
     } else { throw "未知事件 " + k }
 }
 
@@ -738,14 +756,29 @@ export fn apply(db, e) {
             if dest == "all" { db.held = held } else { stepOf(db, dest).held = held }
         } else if dest == "all" { db.held = null }
         else { stepOf(db, dest).held = null }
-    } else if k == "constrain" {
+    } else if k == "constrain" || k == "constraint.request" || (k == "constraint.draft" && field(ev, "cid") == "") {
+        // 旧日志和 v1 迁移的 constrain 已确认。新输入先保留原话，只有整理稿才可确认。
         const scope = field(ev, "scope") == "" ? "all" : field(ev, "scope")
-        db.constraints.push(JSON.stringify({ id: "C" + String(seq), rule: field(ev, "rule"), scope, status: "confirmed", quote: field(ev, "quote"), reason: "" }))
-    } else if k == "retire" {
+        const cid = "C" + String(seq)
+        const quote = field(ev, "quote")
+        const status = k == "constrain" ? "confirmed" : (k == "constraint.request" ? "requested" : "pending")
+        const mid = k == "constraint.request" ? "M" + String(seq) : field(ev, "mid")
+        db.constraints.push(JSON.stringify({ id: cid, rule: field(ev, "rule"), scope, status, quote, reason: "", mid, version: String(seq) }))
+        if k == "constraint.request" {
+            db.messages.push(JSON.stringify({ id: mid, role: "user", text: quote, at, attemptId: "", processed: false, cid, scope }))
+        }
+    } else if k == "retire" || k == "constraint.draft" || k == "constraint.confirm" {
         const idx = findConstraint(db, field(ev, "cid"))
         const c = JSON.parse(db.constraints[idx])
-        c.status = "retired"
-        c.reason = field(ev, "reason")
+        if c.status == "requested" { markProcessed(db, [String(c.mid)]) }
+        if k == "retire" {
+            c.status = "retired"
+            c.reason = field(ev, "reason")
+        } else if k == "constraint.draft" {
+            c.rule = field(ev, "rule")
+            c.status = "pending"
+        } else { c.status = "confirmed" }
+        c.version = String(seq)
         db.constraints[idx] = JSON.stringify(c)
     } else { throw "未知事件 " + k }
     db.seq = seq + 1

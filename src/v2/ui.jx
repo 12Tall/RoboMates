@@ -471,8 +471,11 @@ fn buildCommandMeta() {
         "{\"cmd\":\"/cancel\",\"desc\":\"取消这个任务\"}," +
         "{\"cmd\":\"/task\",\"desc\":\"直接下达一项任务\"}," +
         "{\"cmd\":\"/verify\",\"desc\":\"设置自动测试命令\"}," +
-        "{\"cmd\":\"/must\",\"desc\":\"记一条始终遵守的规矩\"}," +
-        "{\"cmd\":\"/constraints\",\"desc\":\"查看记下的规矩\"}," +
+        "{\"cmd\":\"/must\",\"desc\":\"提出约束，整理并确认后生效\"}," +
+        "{\"cmd\":\"/draft\",\"desc\":\"手动整理或修改约束草稿\"}," +
+        "{\"cmd\":\"/confirm\",\"desc\":\"确认卡片上的约束\"}," +
+        "{\"cmd\":\"/constraints\",\"desc\":\"查看约束原话、整理稿和状态\"}," +
+        "{\"cmd\":\"/retire\",\"desc\":\"放弃草稿或停用约束\"}," +
         "{\"cmd\":\"/patterns\",\"desc\":\"查看反复出错的问题\"}," +
         "{\"cmd\":\"/tools\",\"desc\":\"查看或重扫项目与本机工具\"}," +
         "{\"cmd\":\"/setup\",\"desc\":\"自动配置可用的 AI 模型\"}," +
@@ -626,7 +629,7 @@ fn buildCompletionList(db, cwd: string): string[] {
     const words: string[] = [
         "/plan", "/history", "/hist", "/status", "/pending", "/patterns", "/res", "/detail", "/log", "/stop", "/say", "/chat", "/go", "/ok", "/no", "/override",
         "/allow", "/deny", "/retry", "/cancel", "/hold", "/resume",
-        "/must", "/constraints", "/retire", "/verify", "/setup",
+        "/must", "/draft", "/confirm", "/constraints", "/retire", "/verify", "/setup",
         "/use", "/bind", "/swap", "/task", "/migrate", "/help", "/exit",
         "plan", "history", "status", "pending", "patterns", "res", "log", "go", "ok", "no", "allow", "deny", "retry", "stop", "hold", "resume", "cancel", "setup", "swap",
         "!perm", "!timeout", "!context", "!parallel", "!verify", "!release",

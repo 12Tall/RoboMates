@@ -73,10 +73,14 @@ On first launch, `rbm` automatically:
 | `/retry` · `/stop` · `/cancel` | Retry / stop running step or thinking turn / cancel goal |
 | `/allow` · `/deny` | Explicitly approve or reject permission and release requests |
 | `/verify <cmd>` · `!release <cmd>` | Configure automated verification command / human-gated release command |
-| `/must <rule>` · `/constraints` | Record and inspect permanent workspace constraints |
+| `/must [G#\|S#] <rule>` · `/constraints` | Propose a rule and inspect its source, wording, scope and status. The default scope is the workspace. |
+| `/draft C# <wording>` · `/confirm C#` | Write or revise a draft, then confirm the latest card |
+| `/retire C# [reason]` | Discard a draft or deactivate a rule |
 | `!perm auto\|strict` · `!fallback auto` | Switch permission mode / enable automatic cross-provider fallback |
 | `/setup` · `/bind` · `/swap` · `/use` | Auto-bind, rebind a role, swap two roles, or unify providers |
 | `q` / `Ctrl+D` | Exit cleanly |
+
+For example, `/must G3 Keep the old API` asks Royal Carrot to draft a rule for G3. You can also ask to save a rule in chat. Both paths require explicit confirmation. Use `/pending` to review the original text, scope and draft. If offline or revising the wording, enter `/draft C12 Preserve all public API endpoints` with the ID on your card. Type `/confirm C12` and press Enter in the interactive terminal to apply that version to future steps in G3. Legacy `rbm tui` requires a manual draft before confirmation. Existing confirmed rules retain their status.
 
 > Legacy v1 subcommands (`init`, `add`, `board`, `step`, `fuse`, `export` MCP server, etc.) remain available via `rbm <subcommand>` or `"$JX" run src/main.jx -- <subcommand>`.
 

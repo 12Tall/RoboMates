@@ -9,7 +9,8 @@ import { detectVerifyCandidate, executeInput, executeSeen, executeSeenStrict } f
 import { append, load } from "../src/v2/log"
 import { migrateV1 } from "../src/v2/migrate"
 import { cards, goalDoneKey, goalReport, stepReport } from "../src/v2/notice"
-import { nextActions, whole } from "../src/v2/policy"
+import { activeConstraints, nextActions, whole } from "../src/v2/policy"
+import { buildStepPrompt, buildTurnPrompt } from "../src/v2/prompts"
 import { clampDisp, dispWidth, renderCard, renderEventNotice, renderHistory, renderMarkdown, renderMarkdownCols, renderPlanDetail } from "../src/v2/render"
 import { bottomStatusLine, collectHeartbeats, directAnswer, flushNewEvents, hasPreTyped, quickChoice } from "../src/v2/ui"
 import { envPromptBlock, recordWorkspaceLearning, surveyWorkspaceEnv } from "../src/v2/env"
@@ -61,6 +62,62 @@ check(threwBadResume, "/resume G1 应拒绝无效编号")
 executeInput(r1, temp, "测试区", "/must should keep backwards compat")
 db = load(r1, temp, "测试区")
 check(db.constraints.length == 1 && JSON.parse(db.constraints[0]).scope == "all", "/must should 不得误判为步骤编号")
+check(activeConstraints(db, "", "").length == 0, "在线 /must 也不能直接生效")
+
+fn deniedConstraint(root: string, cmd: string, seen, message: string) {
+    const before = load(root, temp, "测试区").seq
+    let error = ""
+    try { executeSeenStrict(root, temp, "测试区", cmd, seen, true) } catch (err) { error = String(err) }
+    check(error.indexOf(message) >= 0 && load(root, temp, "测试区").seq == before, cmd + " 应拒绝写入，实际：" + error)
+}
+
+fn constraintCommands(root: string) {
+    const empty = JSON.parse("{}")
+    const ids: string[] = []
+    executeInput(root, temp, "测试区", "/task 更新文档")
+    deniedConstraint(root, "/must G999 不许删文件", empty, "范围不存在")
+    deniedConstraint(root, "/must S1", empty, "用法")
+    const offline = executeInput(root, temp, "测试区", "/must #s1 不许删文件")
+    check(offline.lines[0].indexOf("/draft C2") >= 0, "离线提示手动整理")
+    let cur = load(root, temp, "测试区")
+    const req = JSON.parse(cards(cur)[0])
+    check(req.id == "C2" && req.body.indexOf("/must #s1 不许删文件") >= 0 && req.choices.length == 0, "待整理卡完整展示原话且没有快捷键")
+    const seen = JSON.parse("{}")
+    seen.C2 = req.stamp
+    deniedConstraint(root, "/confirm C2", seen, "请先整理")
+    executeSeenStrict(root, temp, "测试区", "/draft C2 保留文件", seen, true)
+    cur = load(root, temp, "测试区")
+    const draft = JSON.parse(cards(cur)[0])
+    check(draft.body.indexOf("保留文件") >= 0 && draft.hint.indexOf("/confirm C2") >= 0 && draft.choices.length == 0, "确认卡显示整理稿且没有数字快捷键")
+    check(JSON.parse(cur.messages[0]).processed && activeConstraints(cur, "G1", "S1").length == 0, "手动整理取消排队，草稿尚未生效")
+    deniedConstraint(root, "/confirm C2", empty, "请先")
+    deniedConstraint(root, "/confirm C2", seen, "版本已变化")
+    seen.C2 = draft.stamp
+    executeSeenStrict(root, temp, "测试区", "/draft C2 禁止删除文档文件", seen, true)
+    deniedConstraint(root, "/confirm C2", seen, "版本已变化")
+    cur = load(root, temp, "测试区")
+    check(buildStepPrompt(cur, "S1", "abcd").indexOf("禁止删除文档文件") < 0, "未确认不得传给步骤")
+    seen.C2 = JSON.parse(cards(cur)[0]).stamp
+    // 绑定开发角色消除无关的离线停滞卡，保留原先看到的约束版本。
+    executeInput(root, temp, "测试区", "/bind dev codex")
+    executeSeenStrict(root, temp, "测试区", "/confirm C2", seen, true)
+    cur = load(root, temp, "测试区")
+    check(cards(cur).length == 0 && buildStepPrompt(cur, "S1", "abcd").indexOf("[C2] 禁止删除文档文件") >= 0, "确认后只传整理稿并移除卡片")
+    check(buildStepPrompt(cur, "S2", "abcd").indexOf("禁止删除文档文件") < 0 && buildTurnPrompt(cur, ids, "abcd").indexOf("不许删文件") < 0, "步骤约束不得外溢")
+    deniedConstraint(root, "/confirm C2", seen, "已生效")
+    deniedConstraint(root, "/draft C2 偷改", seen, "已生效")
+    executeInput(root, temp, "测试区", "/retire C2 需求已变")
+    const list = executeInput(root, temp, "测试区", "/constraints").lines[0]
+    check(list.indexOf("已停用") >= 0 && list.indexOf("需求已变") >= 0 && list.indexOf("不许删文件") >= 0, "保留停用原因和原话")
+    executeInput(root, temp, "测试区", "/bind dev offline")
+    const nextId = "C" + String(load(root, temp, "测试区").seq)
+    executeInput(root, temp, "测试区", "/must G1 待放弃")
+    executeInput(root, temp, "测试区", "/retire " + nextId)
+    executeInput(root, temp, "测试区", "/bind intake codex")
+    cur = load(root, temp, "测试区")
+    check(nextActions(cur).length == 0 && activeConstraints(cur, "G1", "S1").length == 0, "放弃原话后绑定模型不再补跑且停用不再注入")
+}
+constraintCommands(temp + "/constraints")
 
 // 2. /hold 后全局暂停阻断 turn 调度
 executeInput(r1, temp, "测试区", "你好，聊聊方案")

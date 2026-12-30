@@ -378,6 +378,16 @@ fn goalCard(db, g): string {
     return card("goal", id, "", id + " 准备开始：" + oneLine(g.title, 80), body, choices, "有想法直接打字告诉我")
 }
 
+export fn constraintText(c): string {
+    const scope = c.scope == "all" ? "全局" : String(c.scope)
+    const state = c.status == "requested" ? "待整理" : (c.status == "pending" ? "待确认" : (c.status == "confirmed" ? "已生效" : "已停用"))
+    let text = "[" + c.id + " · " + scope + " · " + state + "]"
+    if c.quote != "" { text += "\n原话：" + exact(String(c.quote)) }
+    if c.rule != "" { text += (c.status == "pending" ? "\n整理稿：" : "\n规则：") + exact(String(c.rule)) }
+    if c.reason != "" { text += "\n原因：" + exact(String(c.reason)) }
+    return text
+}
+
 export fn cards(db): string[] {
     const out: string[] = []
     const asks = openAsks(db)
@@ -401,6 +411,15 @@ export fn cards(db): string[] {
     for i in 0..db.goalIds.length {
         const g = db.goals[db.goalIds[i]]
         if g.state == "proposed" { out.push(goalCard(db, g)) }
+    }
+    for i in 0..db.constraints.length {
+        const c = JSON.parse(db.constraints[i])
+        if c.status != "pending" && c.status != "requested" { continue }
+        const cid = String(c.id)
+        const choices: string[] = []
+        const hint = (c.status == "pending" ? "/confirm " + cid + " 确认生效 · " : "") +
+            "/draft " + cid + " <整理稿> · /retire " + cid + " 放弃"
+        out.push(card("constraint", cid, String(c.version), "约束尚未生效", constraintText(c), choices, hint))
     }
     const stalls = stallReasons(db)
     for i in 0..stalls.length {

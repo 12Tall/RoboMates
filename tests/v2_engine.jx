@@ -255,6 +255,9 @@ fn fakeProvider(): string {
         "marker=RBM-${BASH_REMATCH[0]}\n" +
         "if [[ $prompt == 你是宫廷胡萝卜* ]]; then\n" +
         "  case ${prompt##*用户本轮最新输入：} in\n" +
+        "    *永远不要删表*) reply='{\"action\":\"draft_constraint\",\"scope\":\"all\",\"quote\":\"永远不要删表\",\"rule\":\"禁止删除数据库表。\"}';;\n" +
+        "    *只许改网页*) reply='{\"action\":\"draft_constraint\",\"scope\":\"S1\",\"quote\":\"只许改网页\",\"rule\":\"仅修改前端页面。\"}';;\n" +
+        "    *伪造原话*) reply='{\"action\":\"draft_constraint\",\"scope\":\"all\",\"quote\":\"永远不要删表\",\"rule\":\"旧消息\"}';;\n" +
         "    *无引用启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\"}';;\n" +
         "    *引用上轮*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"无引用启动\"}';;\n" +
         "    *确认启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"确认启动\"}';;\n" +
@@ -406,6 +409,39 @@ fn turnActions(temp: string) {
     expect(a.kind == "release" && a.state == "failed" && a.changes.files[0] == "发布.txt" && db.attemptIds.length == 4, "发布失败保留变更且不切备用")
     db = turn(temp, root, "再发布")
     expect(db.steps.S1.ask.kind == "failure" && db.steps.S1.lastAttemptId == a.id && db.attemptIds.length == 5, "总管引用原话也不能重试发布")
+}
+
+fn constraintTurns(temp: string) {
+    const root = temp + "/constraint-turns"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "goal.propose", title: "范围", brief: "", refs, autoStart: false,
+        steps: [{ role: "dev", text: "更新页面", needs }] })
+    put(root, { kind: "bind", role: "intake", provider: "codex", model: "" })
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    executeInput(root, temp, "测试", "/must S1 只许改网页")
+    executeInput(root, temp, "测试", "/must 永远不要删表")
+    let db = turn(temp, root, "普通聊天")
+    expect(db.attemptIds.length == 3 && db.constraints.length == 2, "两次 /must 和普通聊天分别处理")
+    const first = JSON.parse(db.constraints[0])
+    const second = JSON.parse(db.constraints[1])
+    expect(first.scope == "S1" && first.status == "pending" && first.rule == "仅修改前端页面。" && first.quote == "/must S1 只许改网页", "保留指定范围及原话，只生成整理稿")
+    expect(second.scope == "all" && second.status == "pending" && second.rule == "禁止删除数据库表。", "全局约束仍需确认")
+    const prompt = read(db.attempts[db.attemptIds[2]].dir + "/prompt.txt")
+    expect(prompt.indexOf("只许改网页") < 0 && prompt.indexOf("禁止删除数据库表。") < 0, "待确认约束不进入后续对话")
+    db = turn(temp, root, "请记住，永远不要删表，临时表除外")
+    const chat = JSON.parse(db.constraints[2])
+    expect(chat.status == "pending" && chat.quote == "请记住，永远不要删表，临时表除外" && chat.rule == "禁止删除数据库表。", "自然语言只生成草稿，展示原话中的例外条件")
+    db = turn(temp, root, "伪造原话")
+    const later = read(db.attempts[db.attemptIds[4]].dir + "/prompt.txt")
+    expect(later.indexOf("临时表除外") < 0, "对话中的约束原话不经历史带回")
+    expect(db.constraints.length == 3, "普通聊天不能引用上一轮生成约束")
+    executeInput(root, temp, "测试", "/must S1 永远不要删表")
+    executeInput(root, temp, "测试", "/must 实现功能")
+    pump(root, temp, "测试", true)
+    db = load(root, temp, "测试")
+    expect(db.constraints.length == 5 && JSON.parse(db.constraints[3]).status == "requested" && JSON.parse(db.constraints[4]).status == "requested", "越权改范围或创建任务时保留原话待整理")
+    expect(db.goalIds.length == 1 && nextActions(db).length == 0, "/must 禁止自动创建任务或无限重试")
 }
 
 fn fallback(temp: string) {
@@ -632,6 +668,7 @@ const testDir, error = getEnv("RBM_ENGINE_TEST")
 if error == null {
     pipeline(testDir)
     turnActions(testDir)
+    constraintTurns(testDir)
     fallback(testDir)
     automationHardening(testDir)
     print("v2 引擎通过", checks)

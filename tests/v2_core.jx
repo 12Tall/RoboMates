@@ -321,6 +321,11 @@ db = put({ kind: "step.accept", stepId: "S2", note: "已手工发布", override:
 expect(db.goals[shipId].state == "done", "手工发布后完成")
 
 // 10. 约束
+expect(validateTurnSchema({ action: "draft_constraint", quote: "原话", scope: "all", rule: "整理稿" }) == "", "整理约束协议")
+expect(validateTurnSchema({ action: "draft_constraint", quote: "原话", scope: "all", rule: "整理稿", status: "confirmed" }) != "", "禁止模型指定生效状态")
+expect(validateTurnSchema({ action: "draft_constraint", quote: "原话", scope: "all", rule: 1 }) != "", "整理稿类型校验")
+expect(validateTurnSchema({ action: "draft_constraint", scope: "all", rule: "整理稿" }) != "", "整理约束必须引用原话")
+expect(validateTurnSchema({ action: "confirm", cid: "C1" }) != "", "模型不得确认约束")
 const c1 = "C" + String(put({ kind: "constrain", rule: "不引入新依赖", scope: "all", quote: "" }).event.seq)
 db = put({ kind: "constrain", rule: "只改前端", scope: shipId, quote: "" }).db
 expect(activeConstraints(db, shipId, "S1").length == 2 && activeConstraints(db, "G0", "S0").length == 1, "约束范围")

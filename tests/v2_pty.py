@@ -443,6 +443,29 @@ def run_tests(rbm: str, parent=None) -> int:
         wait_for(master, b"\x1b[?1049l", 2.0)
         read_all(master, 0.2)
 
+        # 16b. Review a rule in the live terminal. Only the displayed draft can be confirmed.
+        cid = f"C{next_seq(evdir)}"
+        os.write(master, b"/must keep backups\r")
+        request = wait_for(master, f"/draft {cid}".encode(), 3.0)
+        request += read_all(master, 0.25)
+        assert "待整理".encode() in request and "原话：/must keep backups".encode() in request, request
+        os.write(master, f"/draft {cid} Preserve all backups\r".encode())
+        draft = wait_for(master, "整理稿：Preserve all backups".encode(), 3.0)
+        draft += read_all(master, 0.25)
+        assert f"/confirm {cid}".encode() in draft and "待确认".encode() in draft, draft
+        before_confirm = next_seq(evdir)
+        os.write(master, b"1")
+        read_all(master, 0.25)
+        assert next_seq(evdir) == before_confirm, "A single digit changed the constraint"
+        os.write(master, b"\x15")
+        os.write(master, f"/confirm {cid}\r".encode())
+        confirmed = wait_for(master, f"约束 {cid} 已生效".encode(), 3.0)
+        assert f"约束 {cid} 已生效".encode() in confirmed, confirmed
+        with open(os.path.join(evdir, f"{before_confirm}.json"), encoding="utf-8") as stream:
+            event = json.load(stream)
+        assert event["kind"] == "constraint.confirm" and event["expect"] == str(before_confirm - 1), event
+        read_all(master, 0.2)
+
         # 17. Ctrl+D graceful drain STILL outputs final goodbye ("再见 🥕") AND restores termios!
         os.write(master, b"\x04")
         bye_out = wait_for(master, "再见".encode("utf-8"), 3.0)

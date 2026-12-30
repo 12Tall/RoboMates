@@ -5,8 +5,8 @@ import { detectProviders, recommendTarget } from "../doctor"
 import { blank } from "../text"
 import { recordWorkspaceLearning, renderEnvDetail, renderEnvOneLiner, surveyWorkspaceEnv } from "./env"
 import { append, load } from "./log"
-import { effectiveBinding } from "./model"
-import { cards } from "./notice"
+import { effectiveBinding, findConstraint } from "./model"
+import { cards, constraintText } from "./notice"
 import { defaultAfter, defaultStep, openAsks, stepStamp, whole } from "./policy"
 import { renderCard, renderHistory, renderLog, renderPlanDetail, renderPlanDetailScope, renderResult, renderStatus } from "./render"
 import { migrateV1 } from "./migrate"
@@ -251,7 +251,7 @@ fn patternsText(db): string {
         }
         level -= 1
     }
-    return out + "用 /res <S编号> 查看详情；可用 /must <规则> 把教训登记为约束。"
+    return out + "用 /res <S编号> 查看详情；可用 /must <规则> 提出约束，确认后生效。"
 }
 
 fn findAskStep(db, explicit: string, wantKind: string): string {
@@ -366,7 +366,10 @@ fn helpText(): string {
         "  /tools [scan]           查看或重新扫描项目环境与本机专业工具\n" +
         "  /setup                  自动检测并配置本机可用模型与工具\n" +
         "  /verify <命令>          配置自动测试命令（完成后自动跑测试）\n" +
-        "  /must <规矩>            记一条永久遵守的规矩（/constraints 查看）\n" +
+        "  /must [G编号|S编号] <规矩>  提交原话，整理后等你确认（默认全局）\n" +
+        "  /draft C编号 <整理稿>   手动整理或修改草稿\n" +
+        "  /confirm C编号          确认当前卡片上的约束（/pending 查看）\n" +
+        "  /constraints            查看约束，/retire C编号 [原因] 放弃或停用\n" +
         "  !perm auto|strict       切换权限模式（默认 auto 自动授权）\n" +
         "  /bind / /use / /swap    调整成员使用的模型"
 }
@@ -747,8 +750,30 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             const scope = gid != "" ? gid : (sid != "" ? sid : "all")
             const rule = (gid != "" || sid != "") ? p.rest : rest
             if blank(rule) { throw "用法：/must [G编号|S编号] <必须遵守的规则>" }
-            const res = append(v2root, cwd, title, { kind: "constrain", rule, scope, quote: "" })
-            lines.push("✓ 已登记约束 C" + String(res.event.seq) + " (" + scope + ")：" + rule)
+            const res = append(v2root, cwd, title, { kind: "constraint.request", scope, quote: rawLine })
+            const cid = "C" + String(res.event.seq)
+            const offline = effectiveBinding(db, "intake").provider == "offline"
+            lines.push(cid + " 待整理，尚未生效。" + (offline ? "当前离线，可输入 /draft " + cid + " <整理稿> 或 /setup 绑定模型。" : "请核对整理稿后再确认。"))
+            return cmdResult(false, lines, "", "")
+        }
+        if cmd == "draft" || cmd == "confirm" {
+            const p = splitHead(rest)
+            const cid = p.head
+            if cid == "" || (cmd == "draft" && blank(p.rest)) || (cmd == "confirm" && p.rest != "") {
+                throw cmd == "draft" ? "用法：/draft C编号 <整理稿>" : "用法：/confirm C编号"
+            }
+            const idx = findConstraint(db, cid)
+            if idx < 0 { throw "约束不存在 " + cid }
+            const c = JSON.parse(db.constraints[idx])
+            const shown = stampOf(seen, cid)
+            if cmd == "draft" {
+                append(v2root, cwd, title, { kind: "constraint.draft", cid, rule: p.rest, expect: shown == "" ? String(c.version) : shown })
+                lines.push(cid + " 已整理，请核对卡片后输入 /confirm " + cid + "。")
+            } else {
+                if shown == "" { throw "请先在交互界面用 /pending 查看 " + cid + " 的整理稿" }
+                append(v2root, cwd, title, { kind: "constraint.confirm", cid, expect: shown })
+                lines.push("✓ 约束 " + cid + " 已生效。")
+            }
             return cmdResult(false, lines, "", "")
         }
         if cmd == "constraints" {
@@ -759,7 +784,7 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             let out = "── 约束台账 ──\n"
             for i in 0..db.constraints.length {
                 const c = JSON.parse(db.constraints[i])
-                out += "[" + c.id + "] (" + c.status + " · " + c.scope + ") " + c.rule + "\n"
+                out += constraintText(c) + "\n"
             }
             lines.push(out)
             return cmdResult(false, lines, "", "")

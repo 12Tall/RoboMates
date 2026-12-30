@@ -448,6 +448,16 @@ fn autoRedo(db, stepId: string): string {
     return JSON.stringify({ kind: "redo", stepId, targetId, reason: step.ask.text })
 }
 
+// /must 单独占一轮，不能与聊天合并，避免一个动作吞掉后续输入。
+export fn constraintMessage(db, ids: string[]) {
+    if ids.length != 1 { return null }
+    for i in 0..db.messages.length {
+        const m = JSON.parse(db.messages[i])
+        if m.id == ids[0] && JSON.has(m, "cid") { return m }
+    }
+    return null
+}
+
 export fn nextActions(db): string[] {
     const out: string[] = []
     let turnBusy = false
@@ -459,7 +469,12 @@ export fn nextActions(db): string[] {
         const msgIds: string[] = []
         for i in 0..db.messages.length {
             const m = JSON.parse(db.messages[i])
-            if m.role == "user" && !m.processed { msgIds.push(m.id) }
+            if m.role != "user" || m.processed { continue }
+            if JSON.has(m, "cid") {
+                if msgIds.length == 0 { msgIds.push(m.id) }
+                break
+            }
+            msgIds.push(m.id)
         }
         if msgIds.length > 0 { out.push(JSON.stringify({ kind: "turn", msgIds })) }
     }

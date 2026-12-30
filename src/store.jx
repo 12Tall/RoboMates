@@ -429,7 +429,7 @@ fn applyEvent(db, e) {
         const scope = JSON.has(e, "scope") && e.scope != "" ? e.scope : "all"
         if scope != "all" { getTask(db, scope) }
         const status = JSON.has(e, "status") && e.status != "" ? e.status : "confirmed"
-        if status != "confirmed" && status != "proposed" { throw "约束状态无效" }
+        if status != "confirmed" && status != "proposed" && status != "requested" { throw "约束状态无效" }
         const cid = JSON.has(e, "cid") && e.cid != "" ? e.cid : "C" + String(e.seq)
         const srcId = JSON.has(e, "source") ? e.source : ""
         const quote = JSON.has(e, "quote") ? e.quote : ""
@@ -447,7 +447,7 @@ fn applyEvent(db, e) {
         db.constraints.push(JSON.stringify({ id: cid, rule: e.rule, scope, status, source: srcId, quote, reason: "" }))
         return
     }
-    if k == "confirm" {
+    if k == "confirm" || k == "draft" {
         let idx = -1
         for i in 0..db.constraints.length {
             if JSON.parse(db.constraints[i]).id == id { idx = i; break }
@@ -455,7 +455,15 @@ fn applyEvent(db, e) {
         if idx < 0 { throw "约束不存在 " + id }
         const c = JSON.parse(db.constraints[idx])
         if c.status == "retired" { throw "约束已停用 " + id }
-        c.status = "confirmed"
+        if k == "draft" {
+            if c.status != "requested" { throw "只能整理待整理的约束 " + id }
+            if blank(e.rule) { throw "整理稿不能为空" }
+            c.rule = e.rule
+            c.status = "proposed"
+        } else {
+            if c.status == "requested" { throw "请先用 /draft " + id + " <整理稿> 整理约束" }
+            c.status = "confirmed"
+        }
         db.constraints[idx] = JSON.stringify(c)
         return
     }
