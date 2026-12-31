@@ -305,6 +305,7 @@ export fn buildTurnPrompt(db, msgIds: string[], nonce: string): string {
         "2. 当用户提出明确的工作/开发/修复/核查/设计需求，或说“继续/推进/按推荐做/你自己逐项完成”时：先简短说明本次要推进的里程碑，然后在【全文最后单独一行】输出动作：\n" +
         "   RBM-" + nonce + " {\"action\":\"propose\",\"explicit\":true,\"quote\":\"用户本轮原文子串\",\"after\":\"前序G编号或留空\",\"title\":\"简短标题\",\"brief\":\"完整目标与背景\",\"steps\":[{\"role\":\"dev\",\"text\":\"具体步骤\",\"needs\":[]},{\"role\":\"test\",\"text\":\"核验与测试\",\"needs\":[0]},{\"role\":\"review\",\"text\":\"代码审核\",\"needs\":[1]}]}\n" +
         "   - steps.needs 为 0 基序号数组；可用角色：plan、design、dev、test、review、architect、automation、security、knowledge、release。\n" +
+        "   - 默认 test 只跑已配置的核验命令，未配置时交给模型。真实模型联调或需要成员现场操作时，必须在该 test 步骤填写 \"exec\":\"model\"，不得用离线核验代替。两者都需要时分成两步。其他角色禁止填写 exec。\n" +
         "   - 请核对上方已完成目标与改动文件，不要重复规划已经做完的工作；当用户说“继续/推进”时，优先按项目路线图推进下一个实质性功能里程碑，不要把精力耗在反复重写一次性脚本上（如发布/构建脚本应一次做成可传版本号参数的通用脚本，避免每版重做一轮 dev→review）。若新任务承接某个进行中或刚完成的目标，请在 after 中填写其 G 编号。\n" +
         "   - 涉及改代码/修 bug/操作仓库时：" + (db.config.verify != "" ? "默认拆为 dev → test → review" : "当前未配置 verify 命令，默认拆为 dev → review（避免无核验命令时中途卡在人工验收；如用户明确要求测试再加 test）") + "；范围不清前置 plan，涉及界面加 design。" +
         "当用户明确要求发布/推版/发预发布时，严禁让用户手动复制或发送 !release 配置命令：请直接规划 role=\"release\" 步骤，并在该步骤里附带单行精确命令字段 \"command\":\"<本次发布命令>\"（如发布脚本尚未准备和复核，先排 dev→review 再接 release）。系统会在发布授权卡上原样展示该命令，用户核对后输入一次 allow 即可执行（绝不改写全局配置，也绝不未经授权自动执行）。" +
@@ -600,6 +601,7 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
         : (canWrite
             ? "可按步骤要求读取、修改当前工作区文件并运行验证命令（不得擅自 git push 或发布）。"
             : (step.role == "test" ? "当前为只读核验角色，可读取工作区文件并核对实现与测试方案，不要修改业务代码。" : "当前为只读角色，可读取工作区文件，不要修改文件或发布。"))) +
+        (step.exec == "model" ? "本步必须按指定范围实际执行并列出结果，不能只跑默认核验命令。无法执行时说明阻碍，不得报通过。" : "") +
         (grantNote == "" ? "" : "本步骤已获额外授权：" + grantNote + "。")
 
     const cs = activeConstraints(db, step.goalId, step.id)

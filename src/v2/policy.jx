@@ -123,16 +123,24 @@ fn writes(step): bool {
     return step.role == "dev" || step.role == "automation" || hasGrant(step, "write")
 }
 
+export fn usesVerify(db, step): bool {
+    return step.role == "test" && db.config.verify != "" && (!JSON.has(step, "exec") || step.exec != "model")
+}
+
 // verify/release 命令以及 auto 模式下可写测试均与写步骤互斥，防止污染代码快照与核验证据。
 fn exclusiveWorkdir(db, step): bool {
     if writes(step) { return true }
     if step.role == "release" { return true }
-    if step.role == "test" && (db.config.verify != "" || String(db.config.perm) == "auto") { return true }
+    if usesVerify(db, step) || (step.role == "test" && String(db.config.perm) == "auto") { return true }
     return false
 }
 
 // 检查下游是否存在非取消的 review 步骤依赖当前步骤（直接或间接）。
 export fn hasReviewAfter(db, stepId: string): bool {
+    return downstreamReview(db, stepId, false) != ""
+}
+
+export fn downstreamReview(db, stepId: string, passedOnly: bool): string {
     const target = stepOf(db, stepId)
     const reached = JSON.parse("{}")
     reached[stepId] = true
@@ -146,13 +154,18 @@ export fn hasReviewAfter(db, stepId: string): bool {
                 if JSON.has(reached, s.needs[j]) {
                     reached[s.id] = true
                     changed = true
-                    if s.role == "review" { return true }
+                    if s.role == "review" {
+                        if !passedOnly { return String(s.id) }
+                        if s.evidence != null && s.evidence.level == "verified" && s.evidence.verdict == "pass" && isFresh(db, s.id) {
+                            return String(s.id)
+                        }
+                    }
                     break
                 }
             }
         }
     }
-    return false
+    return ""
 }
 
 // 记录的前置版本与当前版本是否一致。
@@ -177,10 +190,16 @@ export fn needsReady(db, stepId: string): bool {
     return needsReadyMemo(db, stepId, JSON.parse("{}"))
 }
 
+export fn reviewChanged(step): bool {
+    const ev = step.evidence
+    return step.role == "review" && ev != null && ev.treeBefore != "" && ev.treeAfter != "" && ev.treeBefore != ev.treeAfter
+}
+
 // 写角色本来就会改变代码树，所以要求测试和审核启动前看到的代码树（treeBefore）与上游写步骤产出一致。
 // 沿全部前置依赖链查找最新写步骤（覆盖 dev -> test -> review 间接链路）。
 // 若前置核验命令（如 cargo test）生成了 Cargo.lock 等文件，只要核验前树等于上游产出，审核看到核验后的树也视为有效。
 fn treeMatches(db, step): bool {
+    if reviewChanged(step) { return false }
     const mine = step.evidence.treeBefore != "" ? step.evidence.treeBefore : step.evidence.treeAfter
     const lvl = String(step.evidence.level)
     if !checking(step.role) || lvl == "user" || lvl == "override" || mine == "" { return true }
@@ -369,7 +388,7 @@ fn startCheck(db, stepId: string, planned: string[]): string {
     if step.role == "release" {
         if !hasValidReleaseGrant(db, step) { return "发布需要用户明确授权" }
     } else {
-        const useCommand = step.role == "test" && db.config.verify != ""
+        const useCommand = usesVerify(db, step)
         if !useCommand && resolveBinding(db, step.role).provider == "offline" { return "角色 " + step.role + " 尚未绑定执行端" }
     }
     // 按在途的执行计数。目标取消后，进程退出前仍占用名额和写权限。
@@ -725,7 +744,7 @@ export fn nextActions(db): string[] {
             const stepId = db.stepIds[i]
             if startCheck(db, stepId, planned) != "" { continue }
             planned.push(stepId)
-            const useCommand = db.steps[stepId].role == "test" && db.config.verify != ""
+            const useCommand = usesVerify(db, db.steps[stepId])
             const kind = useCommand ? "verify" : "step"
             out.push(JSON.stringify({ kind, stepId }))
         }
@@ -739,7 +758,9 @@ export fn openAsks(db): string[] {
     for i in 0..db.stepIds.length {
         const id = db.stepIds[i]
         const step = db.steps[id]
-        if step.state == "queued" && step.role == "release" {
+        if step.state == "done" && step.role == "release" {
+            if db.goals[step.goalId].state == "active" && needsReady(db, id) && !isFresh(db, id) { out.push(id) }
+        } else if step.state == "queued" && step.role == "release" {
             if (db.goals[step.goalId].state == "active" && !hasValidReleaseGrant(db, step) && needsReady(db, id) && goalBlocker(db, step.goalId) == "") {
                 out.push(id)
             }
@@ -813,7 +834,11 @@ export fn stallReasons(db): string[] {
                             }
                         }
                     }
-                } else if s.state == "done" && !isFresh(db, s.id) {
+                } else if s.state == "done" && s.role != "release" && !isFresh(db, s.id) {
+                    if reviewChanged(s) {
+                        reason = s.id + " 审核期间代码发生变化，请输入 /no " + s.id + " 重新审核"
+                        continue
+                    }
                     staleStep = String(s.id)
                     reason = s.id + " 完成后工作区文件发生过外部修改；如确认无误可按 1 直接通过，或输入 /no " + s.id + " 重做"
                 }

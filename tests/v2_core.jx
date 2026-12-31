@@ -492,6 +492,44 @@ for i in 0..16 {
 }
 expect(load(root, "/work", "测试").goals.G1.state == "done", "16步全连接DAG应记忆化快速结算完成")
 
+// 审核期间混入的修改不能作为发布依据；重新审核稳定快照后才可授权。
+fresh("review-drift")
+bind("review")
+put({ kind: "config", key: "release", value: "echo test" })
+put({ kind: "goal.propose", title: "复审", refs: noRefs, autoStart: true, startRelease: true,
+    steps: [step("review", none), step("release", first)] })
+const mixed = ending(begin("S1", "step", "review", "T1"), "done", "T2")
+mixed.verdict = "pass"
+db = put(mixed).db
+expect(!isFresh(db, "S1") && openAsks(db).length == 0 && actionText(db) == "redo_stale:S1;", "审核中改动必须复审，不得展示发布授权")
+reject(allowRelease, "前置")
+reject({ kind: "step.accept", stepId: "S1", override: true, note: "跳过" }, "重新审核")
+put({ kind: "step.redo", stepId: "S1", reason: "复审", auto: true })
+const stable = ending(begin("S1", "step", "review", "T2"), "done", "T2")
+stable.verdict = "pass"
+put(stable)
+db = put(allowRelease).db
+expect(canStart(db, "S2").ok, "复审快照一致后可正常授权发布")
+
+fresh("model-test")
+put({ kind: "config", key: "verify", value: "echo offline" })
+const modelTest = { role: "test", text: "真实模型联调", exec: "model", needs: none }
+expect(validateTurnSchema({ action: "propose", steps: [modelTest] }) == "", "允许 test 明确指定模型执行")
+const invalidExec = { role: "dev", text: "不支持", exec: "model", needs: none }
+expect(validateTurnSchema({ action: "propose", steps: [invalidExec] }) != "", "禁止非测试角色携带 exec")
+expect(validateTurnSchema({ action: "propose", steps: [{ role: "test", text: "非法", exec: "shell", needs: none }] }) != "", "拒绝未知测试方式")
+reject({ kind: "goal.propose", title: "无效", refs: noRefs, steps: [invalidExec] }, "exec")
+db = put({ kind: "goal.propose", title: "联调", refs: noRefs, autoStart: true, steps: [modelTest] }).db
+expect(actionText(db) == "" && canStart(db, "S1").reason.indexOf("尚未绑定") >= 0, "模型测试离线时不得回退到命令")
+reject({ kind: "step.accept", stepId: "S1", note: "跳过" }, "模型")
+bind("test")
+db = load(root, "/work", "测试")
+expect(actionText(db) == "step:S1;" && buildTurnPrompt(db, noRefs, "n").indexOf("\"exec\":\"model\"") >= 0, "重放模型测试走执行端且规划提示说明字段")
+reject({ kind: "attempt.start", kindTag: "verify", stepId: "S1", nonce: "n" }, "模型")
+db = finish(begin("S1", "step", "test", ""), "accept", "")
+db = put({ kind: "step.accept", stepId: "S1", note: "已核对联调记录" }).db
+expect(db.steps.S1.evidence.level == "user" && db.steps.S1.evidence.command == "", "模型结果可人工核对且不冒充命令实测")
+
 const status, cleanError = runProcess("/bin/rm", ["-rf", temp])
 if cleanError != null { throw cleanError }
 if status != 0 { throw "无法清理 " + temp }

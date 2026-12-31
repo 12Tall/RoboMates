@@ -82,6 +82,12 @@ On first launch, `rbm` automatically:
 
 For example, `/must G3 Keep the old API` asks Royal Carrot to draft a rule for G3. You can also ask to save a rule in chat. Both paths require explicit confirmation. Use `/pending` to review the original text, scope and draft. If offline or revising the wording, enter `/draft C12 Preserve all public API endpoints` with the ID on your card. Type `/confirm C12` and press Enter in the interactive terminal to apply that version to future steps in G3. Legacy `rbm tui` requires a manual draft before confirmation. Existing confirmed rules retain their status.
 
+With `/verify` configured, a default test step runs the configured command. For live model testing, ask for a separate test step with `"exec":"model"` and bind the test role. The report distinguishes model claims from command results even after review.
+
+Changes during review require a fresh review. A mismatch with the approved snapshot stops release and invalidates approval. When upstream work changes after release, read the release card. For step S3, type `/no S3 Republish` and approve the new command, or type `/override S3 Keep the previous release` to record an exception.
+
+`rbm migrate` lists unconfirmed rules and rules with no matching step. Use `/must` to resubmit them with the intended scope. Check `/constraints` for rules that earlier migrations may have applied globally. Repeated migration leaves retired rules inactive.
+
 > Legacy v1 subcommands (`init`, `add`, `board`, `step`, `fuse`, `export` MCP server, etc.) remain available via `rbm <subcommand>` or `"$JX" run src/main.jx -- <subcommand>`.
 
 ---

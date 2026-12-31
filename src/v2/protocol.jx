@@ -198,7 +198,7 @@ export fn validateTurnSchema(data): string {
         if !JSON.has(data, "steps") || data.steps == null || JSON.stringify(data.steps)[0] != "[" {
             return "Schema 校验失败：propose.steps 必须为数组"
         }
-        const stepAllowed: string[] = ["role", "text", "needs", "command"]
+        const stepAllowed: string[] = ["role", "text", "needs", "command", "exec"]
         for i in 0..data.steps.length {
             const st = data.steps[i]
             if st == null || JSON.stringify(st)[0] != "{" { return "Schema 校验失败：steps[" + String(i) + "] 必须为对象" }
@@ -206,6 +206,9 @@ export fn validateTurnSchema(data): string {
             if sx.found { return "Schema 校验失败：steps[" + String(i) + "] 存在未声明字段 " + (sx.key == "" ? "\"\"" : sx.key) }
             if !JSON.has(st, "role") || !isJsonString(st.role) { return "Schema 校验失败：steps[" + String(i) + "].role 必须为字符串" }
             if !JSON.has(st, "text") || !isJsonString(st.text) { return "Schema 校验失败：steps[" + String(i) + "].text 必须为字符串" }
+            if JSON.has(st, "exec") && (st.role != "test" || !isJsonString(st.exec) || st.exec != "model") {
+                return "Schema 校验失败：仅 test 步骤允许指定 exec 为 model"
+            }
             e = checkOptString(st, "command", "steps[" + String(i) + "].command")
             if e != "" { return e }
             if JSON.has(st, "needs") && st.needs != null && JSON.stringify(st.needs)[0] != "[" {

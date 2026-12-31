@@ -1,6 +1,6 @@
 import { fromCode } from "std.ascii"
 import { split } from "std.string"
-import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, releaseCommand, resolveBinding, stepStamp, whole } from "./policy"
+import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, releaseCommand, resolveBinding, reviewChanged, stepStamp, usesVerify, whole } from "./policy"
 
 export fn emptyDb(v2root: string, cwd: string, title: string) {
     const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
@@ -167,6 +167,9 @@ fn checkPropose(db, e) {
         const role = field(s, "role")
         if role == "intake" || !JSON.has(db.bindings, role) { throw label + "的角色无效：" + role }
         if blank(field(s, "text")) { throw label + "的内容不能为空" }
+        if JSON.has(s, "exec") && (role != "test" || field(s, "exec") != "model") {
+            throw label + "仅 test 步骤允许指定 exec 为 model"
+        }
         const stepCmd = field(s, "command")
         if stepCmd != "" {
             if role != "release" { throw label + "只有 release 步骤可附带提议命令" }
@@ -224,6 +227,7 @@ fn checkStart(db, e) {
     if stepId == "" { throw "缺少步骤编号" }
     const step = stepOf(db, stepId)
     if tag == "verify" && step.role != "test" { throw "只有 test 步骤可以执行核验命令" }
+    if tag == "verify" && step.exec == "model" { throw "模型测试不能用核验命令代替" }
     if tag == "release" && step.role != "release" { throw "只有 release 步骤可以执行发布" }
     const gate = canStart(db, stepId)
     if !gate.ok { throw gate.reason }
@@ -254,7 +258,8 @@ fn checkAccept(db, e) {
     if override && blank(field(e, "note")) { throw "例外放行需要写明原因" }
     if step.state == "queued" {
         // 离线角色和发布可以由用户手工完成后验收；配置了 verify 的 test 不得绕过核验直接手工验收。
-        if step.role == "test" && db.config.verify != "" && !override {
+        if step.exec == "model" && !override { throw "模型测试尚未执行，不能直接验收 " + step.id }
+        if usesVerify(db, step) && !override {
             throw "已配置 verify 核验命令，不能跳过核验直接验收 " + step.id
         }
         const manual = step.role == "release" || resolveBinding(db, step.role).provider == "offline"
@@ -266,11 +271,13 @@ fn checkAccept(db, e) {
         return
     }
     if step.state == "done" && override && !isFresh(db, step.id) {
+        if reviewChanged(step) { throw "审核期间代码发生变化，请重新审核" }
         if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效，不能提前放行" }
         return
     }
     if step.state != "needs_user" || step.ask == null { throw "步骤 " + step.id + " 当前不需要验收" }
     if step.ask.kind == "permission" { throw "权限请求请用 /allow 或 /deny 处理" }
+    if step.ask.kind == "release_blocked" { throw "尚未执行发布，请先重新审核" }
     if override {
         if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效，不能提前放行" }
         if step.ask.kind == "review_fail" && step.lastAttemptId != "" && JSON.has(db.attempts, step.lastAttemptId) {
@@ -367,6 +374,11 @@ export fn check(db, e) {
     } else if k == "goal.cancel" {
         const g = goalOf(db, field(ev, "goalId"))
         if g.state != "proposed" && g.state != "active" { throw "目标 " + g.id + " 已结束" }
+    } else if k == "release.blocked" {
+        const s = stepOf(db, field(ev, "stepId"))
+        if s.role != "release" || !canStart(db, s.id).ok || field(ev, "expect") != stepStamp(db, s.id) {
+            throw "发布授权已变化，请重新检查"
+        }
     } else if k == "attempt.start" { checkStart(db, ev) }
     else if k == "attempt.stop" {
         const id = field(ev, "attemptId")
@@ -489,7 +501,8 @@ fn applyPropose(db, e, seq: i32, at: string) {
         const grants: string[] = []
         const id = ids[i]
         const releaseCmd = field(s, "role") == "release" ? field(s, "command") : ""
-        db.steps[id] = { id, goalId, role: field(s, "role"), text: field(s, "text"), releaseCmd, needs, rev: 1, state: "queued", held: null, ask: null, grants,
+        db.steps[id] = { id, goalId, role: field(s, "role"), text: field(s, "text"),
+            exec: field(s, "exec"), v1Id: field(s, "v1Id"), releaseCmd, needs, rev: 1, state: "queued", held: null, ask: null, grants,
             evidence: null, lastAttemptId: "", lastResult: "", redoCount: 0, autoFallback: false, stick: null, version: String(seq) }
         db.stepIds.push(id)
     }
@@ -742,6 +755,13 @@ export fn apply(db, e) {
             s.ask = null
             s.version = String(seq)
         }
+    } else if k == "release.blocked" {
+        // 一次事件同时撤销授权并挂起，不创建从未执行过的命令记录。
+        const s = stepOf(db, field(ev, "stepId"))
+        stripReleaseGrants(s)
+        s.state = "needs_user"
+        s.version = String(seq)
+        s.ask = { kind: "release_blocked", text: field(ev, "reason"), request: null, attemptId: "" }
     } else if k == "attempt.start" { applyStart(db, ev, seq, at) }
     else if k == "attempt.stop" {
         const a = db.attempts[field(ev, "attemptId")]

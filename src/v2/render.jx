@@ -7,7 +7,7 @@ import { excerpt, blank } from "../text"
 import { member } from "../roles"
 import { effectiveBinding } from "./model"
 import { basis, goalReport, plain, stepReport } from "./notice"
-import { canStart, defaultStep, isFresh, isHeld, isOpenGoal, openAsks } from "./policy"
+import { canStart, defaultStep, isFresh, isHeld, isOpenGoal, openAsks, usesVerify } from "./policy"
 import { readFileTail } from "./worker"
 
 fn ansi(code: string, colored: bool): string {
@@ -518,7 +518,7 @@ fn stepTag(db, s): string {
     try { const m = member(String(s.role)); tag = String(m.name) + "·" + String(m.role) } catch (_) {}
     if s.state == "done" {
         if !isFresh(db, s.id) { tag += " · 需重新检查" }
-        else { tag += " · " + basis(s) }
+        else { tag += " · " + basis(db, s) }
     } else if s.state == "running" {
         tag += " · 正在做"
     } else if s.state == "needs_user" {
@@ -756,7 +756,8 @@ export fn renderEventNoticeCols(db, ev, colored: bool, maxCols: i32): string {
             const s = db.steps[g.stepIds[i]]
             let who = String(s.role)
             try { who = String(member(String(s.role)).name) } catch (_) {}
-            if s.role == "test" && db.config.verify != "" { who += "·测试" }
+            if usesVerify(db, s) { who += "·测试" }
+            else if s.role == "test" { who += "·模型测试" }
             chain += s.id + " " + who
         }
         let suffix = "（团队正在自动推进，无需操作）"

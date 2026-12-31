@@ -6,7 +6,7 @@ import { member } from "../roles"
 import { blank, excerpt } from "../text"
 import { grantEffectWith } from "./adapters"
 import { effectiveBinding } from "./model"
-import { effectiveStepBinding, isHeld, openAsks, parseMs, releaseCommand, reworkTarget, reworkTargets, stallReasons, stepStamp, upstreamCandidates, whole } from "./policy"
+import { downstreamReview, effectiveStepBinding, isHeld, openAsks, parseMs, releaseCommand, reworkTarget, reworkTargets, stallReasons, stepStamp, upstreamCandidates, usesVerify, whole } from "./policy"
 import { parseTail } from "./protocol"
 import { readFileTail } from "./worker"
 
@@ -176,12 +176,17 @@ fn changeLine(e, role: string): string {
 }
 
 // 完成依据。只有命令退出码属于实测，其余是模型或用户的判断。
-export fn basis(step): string {
+export fn basis(db, step): string {
     if step.evidence == null { return "缺少完成依据" }
     const level = String(step.evidence.level)
     if level == "override" { return "例外放行" }
     if level == "user" { return "用户验收" }
-    if level == "reported" { return "已提交（待下游审核）" }
+    if level == "reported" {
+        const review = downstreamReview(db, step.id, true)
+        if review != "" { return "自报完成，已由 " + review + " 审核通过" }
+        if db.goals[step.goalId].state == "done" { return "自报完成（未获有效审核通过）" }
+        return "自报完成（待下游审核）"
+    }
     if step.role == "test" { return "测试通过" }
     if step.role == "review" { return "审核通过" }
     if step.role == "release" { return "发布已执行" }
@@ -252,6 +257,11 @@ fn releaseCard(db, s, stamp: string): string {
     const proposed = JSON.has(s, "releaseCmd") && s.releaseCmd != null && !blank(String(s.releaseCmd))
     const command = releaseCommand(db, s)
     let body = "任务：" + oneLine(s.text, 160)
+    if s.state == "done" {
+        body = addLine(body, "上游已更新，上次发布的是旧版本。重新发布仍需单独授权。")
+        return card("release", id, stamp, id + " 请确认是否重新发布", body, none,
+            "重新发布输入 /no " + id + " 重新发布 · 保留原发布输入 /override " + id + " 保留原发布")
+    }
     if blank(command) {
         body = addLine(body, "尚未配置发布命令，现在无法自动发布。")
         return card("release", id, stamp, id + " " + who + " 发布等待处理", body, none,
@@ -297,7 +307,8 @@ fn askCard(db, s, stamp: string): string {
     const more = "按 Ctrl+O 展开全文（或 /res " + id + "）"
     let body = kind == "question" ? "提出成员：" + who : ""
     body = addLine(body, "任务：" + oneLine(s.text, 160))
-    body = addLine(body, clip(String(s.ask.text), 12, 1600, more))
+    const isVerify = s.lastAttemptId != "" && db.attempts[s.lastAttemptId].kind == "verify"
+    body = addLine(body, isVerify ? tailLines(String(s.ask.text), 12, 1600) : clip(String(s.ask.text), 12, 1600, more))
     let title = id + " " + who + " 遇到问题"
     let hint = ""
     if s.lastAttemptId != "" && JSON.has(db.attempts, s.lastAttemptId) {
@@ -409,10 +420,14 @@ fn askCard(db, s, stamp: string): string {
         hint = "想补充说明重做输入 /no " + id + " 说明 · 放弃输入 /cancel " + String(s.goalId)
     }
     if role == "release" {
-        // 发布可能已部分生效，不提供快捷重试。
         const none: string[] = []
+        if kind == "release_blocked" {
+            return card("release", id, stamp, id + " 发布已拦截", body, none,
+                "用 /plan 查看前置步骤，重新审核后输入 /no " + id + " 重新发布，再核对授权卡")
+        }
+        // 发布可能已部分生效，不提供快捷重试。
         body = addLine(body, "发布可能已经部分生效，请先核对实际状态。")
-        return card(kind, id, stamp, title, body, none,
+        return card("release", id, stamp, title, body, none,
             "再次执行发布 /no " + id + " <原因> · 已确认发布成功 /override " + id + " <原因> · 查看 /res " + id)
     }
     return card(kind, id, stamp, title, body, choices, hint)
@@ -561,7 +576,8 @@ fn nextStepHint(db, s): string {
         let ctitle = ""
         try { const m = member(String(other.role)); cname = String(m.name); ctitle = String(m.role) } catch (_) {}
         let label = String(other.id) + " " + cname + (ctitle == "" ? "" : "（" + ctitle + "）")
-        if other.role == "test" && db.config.verify != "" { label += " 跑测试" }
+        if usesVerify(db, other) { label += " 跑测试" }
+        else if other.role == "test" { label += " 由模型执行测试" }
         else if other.role == "release" { label += "（等待你授权发布）" }
         nextNames.push(label)
     }
@@ -608,6 +624,9 @@ export fn stepReport(db, ev): string {
     const meta = (dur == "" ? "" : " · " + dur) + (prov == "" ? "" : " · " + prov) + (whole(a.rev) > 1 ? " · 第" + String(a.rev) + "版" : "")
     let out = ""
     if outcome == "done" {
+        if role == "review" && a.treeBefore != "" && a.treeAfter != "" && a.treeBefore != a.treeAfter {
+            return "⚠ " + name + " 审核期间代码发生变化，需重新审核。\n"
+        }
         const isReported = field(e, "level") == "reported" || (s.evidence != null && String(s.evidence.level) == "reported")
         const badge = isReported ? "◐ " : "✓ "
         let word = isReported ? "已提交" : "已完成"
@@ -767,7 +786,7 @@ export fn goalReport(db, goalId: string): string {
         } else if level == "user" && (role == "test" || role == "review") {
             warnings += "⚠ " + id + " " + role + " 由用户验收，没有自动核验结论\n"
         } else if level == "reported" {
-            warnings += "⚠ " + id + " " + role + " 为执行端自报完成，未经独立格式或命令核验\n"
+            warnings += "⚠ " + id + " " + role + " 为执行端自报完成，没有独立命令实测记录\n"
         }
         let stepMeta = ""
         if s.lastAttemptId != "" && JSON.has(db.attempts, s.lastAttemptId) {
@@ -781,7 +800,7 @@ export fn goalReport(db, goalId: string): string {
         }
         const text = String(s.lastResult)
         const mark = level == "override" ? "!" : (level == "reported" ? "◐" : "✓")
-        rows += "  " + mark + " " + id + " " + role + stepMeta + " · " + basis(s) +
+        rows += "  " + mark + " " + id + " " + role + stepMeta + " · " + basis(db, s) +
             (blank(text) ? "" : " · " + oneLine(role == "test" ? lastLine(text) : text, 100)) + "\n"
         if !blank(text) {
             fallback = text

@@ -227,7 +227,7 @@ fn decisionStamp(db, sid: string, seen, strictSeen: bool): string {
     if step.ask != null && step.ask.kind == "permission" { throw "权限请求请用 /allow 或 /deny 处理" }
     const shown = stampOf(seen, sid)
     if shown != "" { return shown }
-    if strictSeen && step.role == "release" {
+    if step.role == "release" && (strictSeen || step.state == "done") {
         throw "请在交互界面查看 " + sid + " 的发布卡片后再处理"
     }
     return stepStamp(db, sid)
@@ -670,6 +670,7 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
                     const st = db.steps[msid]
                     if st.state == "cancelled" { throw "步骤已取消，不能返工：" + msid }
                     if st.state == "queued" { throw "步骤尚未执行，不能返工：" + msid }
+                    if st.role == "release" { throw "发布步骤请单独处理：" + msid }
                     const exp = decisionStamp(db, msid, seen, strictSeen)
                     if exp != "" && exp != stepStamp(db, msid) {
                         throw "步骤 " + msid + " 的确认卡片已过期，请用 /pending 查看最新内容"
@@ -701,7 +702,11 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
                 if st.lastAttemptId != "" && JSON.has(db.attempts, st.lastAttemptId) {
                     append(v2root, cwd, title, { kind: "attempt.stop", attemptId: st.lastAttemptId, redoReason: reason })
                     stopAttempt(db.attempts[st.lastAttemptId].dir)
-                    lines.push("↻ 已叫停 " + sid + "，马上按你的新意见重新修改：" + reason)
+                    if st.role == "release" {
+                        lines.push("已请求停止 " + sid + "，不会自动重新发布，请核对实际发布状态。")
+                    } else {
+                        lines.push("↻ 已叫停 " + sid + "，马上按你的新意见重新修改：" + reason)
+                    }
                     return cmdResult(false, lines, "", "")
                 }
             }

@@ -64,7 +64,7 @@ db = load(r1, temp, "测试区")
 check(db.constraints.length == 1 && JSON.parse(db.constraints[0]).scope == "all", "/must should 不得误判为步骤编号")
 check(activeConstraints(db, "", "").length == 0, "在线 /must 也不能直接生效")
 
-fn deniedConstraint(root: string, cmd: string, seen, message: string) {
+fn deniedDecision(root: string, cmd: string, seen, message: string) {
     const before = load(root, temp, "测试区").seq
     let error = ""
     try { executeSeenStrict(root, temp, "测试区", cmd, seen, true) } catch (err) { error = String(err) }
@@ -75,8 +75,8 @@ fn constraintCommands(root: string) {
     const empty = JSON.parse("{}")
     const ids: string[] = []
     executeInput(root, temp, "测试区", "/task 更新文档")
-    deniedConstraint(root, "/must G999 不许删文件", empty, "范围不存在")
-    deniedConstraint(root, "/must S1", empty, "用法")
+    deniedDecision(root, "/must G999 不许删文件", empty, "范围不存在")
+    deniedDecision(root, "/must S1", empty, "用法")
     const offline = executeInput(root, temp, "测试区", "/must #s1 不许删文件")
     check(offline.lines[0].indexOf("/draft C2") >= 0, "离线提示手动整理")
     let cur = load(root, temp, "测试区")
@@ -84,17 +84,17 @@ fn constraintCommands(root: string) {
     check(req.id == "C2" && req.body.indexOf("/must #s1 不许删文件") >= 0 && req.choices.length == 0, "待整理卡完整展示原话且没有快捷键")
     const seen = JSON.parse("{}")
     seen.C2 = req.stamp
-    deniedConstraint(root, "/confirm C2", seen, "请先整理")
+    deniedDecision(root, "/confirm C2", seen, "请先整理")
     executeSeenStrict(root, temp, "测试区", "/draft C2 保留文件", seen, true)
     cur = load(root, temp, "测试区")
     const draft = JSON.parse(cards(cur)[0])
     check(draft.body.indexOf("保留文件") >= 0 && draft.hint.indexOf("/confirm C2") >= 0 && draft.choices.length == 0, "确认卡显示整理稿且没有数字快捷键")
     check(JSON.parse(cur.messages[0]).processed && activeConstraints(cur, "G1", "S1").length == 0, "手动整理取消排队，草稿尚未生效")
-    deniedConstraint(root, "/confirm C2", empty, "请先")
-    deniedConstraint(root, "/confirm C2", seen, "版本已变化")
+    deniedDecision(root, "/confirm C2", empty, "请先")
+    deniedDecision(root, "/confirm C2", seen, "版本已变化")
     seen.C2 = draft.stamp
     executeSeenStrict(root, temp, "测试区", "/draft C2 禁止删除文档文件", seen, true)
-    deniedConstraint(root, "/confirm C2", seen, "版本已变化")
+    deniedDecision(root, "/confirm C2", seen, "版本已变化")
     cur = load(root, temp, "测试区")
     check(buildStepPrompt(cur, "S1", "abcd").indexOf("禁止删除文档文件") < 0, "未确认不得传给步骤")
     seen.C2 = JSON.parse(cards(cur)[0]).stamp
@@ -104,8 +104,8 @@ fn constraintCommands(root: string) {
     cur = load(root, temp, "测试区")
     check(cards(cur).length == 0 && buildStepPrompt(cur, "S1", "abcd").indexOf("[C2] 禁止删除文档文件") >= 0, "确认后只传整理稿并移除卡片")
     check(buildStepPrompt(cur, "S2", "abcd").indexOf("禁止删除文档文件") < 0 && buildTurnPrompt(cur, ids, "abcd").indexOf("不许删文件") < 0, "步骤约束不得外溢")
-    deniedConstraint(root, "/confirm C2", seen, "已生效")
-    deniedConstraint(root, "/draft C2 偷改", seen, "已生效")
+    deniedDecision(root, "/confirm C2", seen, "已生效")
+    deniedDecision(root, "/draft C2 偷改", seen, "已生效")
     executeInput(root, temp, "测试区", "/retire C2 需求已变")
     const list = executeInput(root, temp, "测试区", "/constraints").lines[0]
     check(list.indexOf("已停用") >= 0 && list.indexOf("需求已变") >= 0 && list.indexOf("不许删文件") >= 0, "保留停用原因和原话")
@@ -1097,5 +1097,89 @@ put(r34, { kind: "goal.propose", title: "补齐编辑器与终端联动", brief:
 ] })
 const rep34 = goalReport(load(r34, temp, "自主区"), g34First)
 check(rep34.indexOf("接下来自动推进排队目标") >= 0 && rep34.indexOf("补齐编辑器与终端联动") >= 0, "目标完成汇报应提示接下来自动推进的排队目标")
+
+// 用同文规则区分两个任务，另一个已取消的任务没有对应步骤。
+fn migrationScopes(home: string) {
+    const _, err = makeDir(home)
+    if err != null { throw err }
+    const root = home + "/v2"
+    const a = v1Commit(home, { kind: "add", text: "甲", topic: "" }).ids[0]
+    const b = v1Commit(home, { kind: "add", text: "乙", topic: "" }).ids[1]
+    const c = v1Commit(home, { kind: "add", text: "丙", topic: "" }).ids[2]
+    v1Commit(home, { kind: "cancel", id: c, note: "不做了" })
+    v1Commit(home, { kind: "constrain", rule: "同文", scope: a })
+    v1Commit(home, { kind: "constrain", rule: "同文", scope: b })
+    v1Commit(home, { kind: "constrain", rule: "已取消", quote: "丙的原话", scope: c })
+    v1Commit(home, { kind: "constrain", rule: "未整理", status: "requested" })
+    v1Commit(home, { kind: "constrain", rule: "整理稿", quote: "未确认原话", status: "proposed" })
+    v1Commit(home, { kind: "constrain", cid: "C99", rule: "不要提示我", status: "proposed" })
+    v1Commit(home, { kind: "retire", id: "C99", note: "停用" })
+    const msg = migrateV1(home, root, temp, "迁移")
+    const initial = load(root, temp, "迁移")
+    check(activeConstraints(initial, "", "").length == 0 && msg.indexOf("丙的原话") >= 0, "不能扩大已取消任务的范围，须列出原话")
+    check(initial.constraints.length == 2 && JSON.parse(initial.constraints[0]).scope == "S1" && JSON.parse(initial.constraints[1]).scope == "S2", "同文不同范围各自导入")
+    check(msg.indexOf("未确认 2 项") >= 0 && msg.indexOf("未整理") >= 0 && msg.indexOf("未确认原话") >= 0 && msg.indexOf("/must") >= 0 && msg.indexOf("不要提示我") < 0, "待整理与待确认约束仅提示，已停用不提示")
+    const retired = put(root, { kind: "retire", cid: JSON.parse(initial.constraints[0]).id, reason: "已停用" }).db
+    const again = migrateV1(home, root, temp, "迁移")
+    check(load(root, temp, "迁移").seq == retired.seq && again.indexOf("同文") < 0, "重复迁移不复活、不误报已映射步骤")
+}
+migrationScopes(temp + "/scope")
+
+fn releaseAfterRedo(root: string, keep: bool) {
+    put(root, { kind: "bind", role: "review", provider: "codex", model: "" })
+    put(root, { kind: "goal.propose", title: "复审发布", refs: noRefs, autoStart: true, startRelease: true, steps: [
+        { role: "review", text: "审核", needs: noNeeds }, { role: "release", text: "发布", needs: n0Only, command: "echo ok" }
+    ] })
+    put(root, ending(begin(root, "S1", "step", "review"), "done", "通过"))
+    put(root, { kind: "ask.resolve", stepId: "S2", action: "allow" })
+    put(root, ending(begin(root, "S2", "release", "release"), "done", "已发布"))
+    put(root, { kind: "step.redo", stepId: "S1", reason: "更新" })
+    const after = put(root, ending(begin(root, "S1", "step", "review"), "done", "复审通过")).db
+    const card = JSON.parse(cards(after)[0])
+    check(card.kind == "release" && card.id == "S2" && card.choices.length == 0 && card.body.indexOf("旧版本") >= 0, "上游更新后的旧发布必须用发布卡处理")
+    check(quickChoice(after, true, String(card.key), whole(after.seq), 1, "1").action != "run", "旧发布卡不能单键操作")
+    const line = keep ? "/override S2 保留原发布" : "/no S2 重新发布"
+    deniedDecision(root, line, JSON.parse("{}"), "发布卡片")
+    const seen = JSON.parse("{}")
+    seen.S2 = card.stamp
+    executeSeenStrict(root, temp, "复审发布", line, seen, true)
+    const decided = load(root, temp, "复审发布")
+    deniedDecision(root, line, seen, "过期")
+    if keep {
+        check(decided.steps.S2.evidence.level == "override" && decided.goals[decided.goalIds[0]].state == "done", "保留原发布应记录例外原因并收尾")
+    } else {
+        check(decided.steps.S2.state == "queued" && nextActions(decided).length == 0, "重新发布仍须重新授权")
+        deniedDecision(root, "/allow S2", seen, "过期")
+        seen.S2 = JSON.parse(cards(decided)[0]).stamp
+        executeSeenStrict(root, temp, "复审发布", "/allow S2", seen, true)
+        check(nextActions(load(root, temp, "复审发布")).length == 1, "查看新授权卡后才可发布")
+    }
+}
+releaseAfterRedo(temp + "/keep-release", true)
+releaseAfterRedo(temp + "/redo-release", false)
+
+fn reportedReview(root: string) {
+    put(root, { kind: "bind", role: "test", provider: "codex", model: "" })
+    put(root, { kind: "bind", role: "review", provider: "codex", model: "" })
+    put(root, { kind: "goal.propose", title: "自报测试", refs: noRefs, autoStart: true, steps: [
+        { role: "test", text: "联调", needs: noNeeds }, { role: "review", text: "复核", needs: n0Only }
+    ] })
+    const reported = JSON.parse(JSON.stringify(ending(begin(root, "S1", "step", "test"), "done", "联调结束")))
+    reported.level = "reported"
+    const before = put(root, reported).db
+    check(renderPlanDetail(before, false).indexOf("待下游审核") >= 0, "自报结果审核前仍待审核")
+    const reviewed = ending(begin(root, "S2", "step", "review"), "done", "已复核")
+    reviewed.verdict = "pass"
+    const after = put(root, reviewed).db
+    const report = goalReport(after, after.goalIds[0])
+    check(report.indexOf("已由 S2 审核通过") >= 0 && report.indexOf("待下游审核") < 0 && report.indexOf("自报完成") >= 0 && report.indexOf("测试通过") < 0, "有效审核消除待审提示且保留自报等级")
+    const stale = put(root, { kind: "step.redo", stepId: "S2", reason: "再检查" }).db
+    check(renderPlanDetail(stale, false).indexOf("待下游审核") >= 0, "失效审核不能背书")
+    put(root, ending(begin(root, "S2", "step", "review"), "failed", "失败"))
+    const exception = put(root, { kind: "step.accept", stepId: "S2", override: true, note: "人工核对" }).db
+    const waived = goalReport(exception, exception.goalIds[0])
+    check(waived.indexOf("已由 S2 审核通过") < 0 && waived.indexOf("待下游审核") < 0 && waived.indexOf("例外放行") >= 0, "例外放行不算审核通过")
+}
+reportedReview(temp + "/report-review")
 
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

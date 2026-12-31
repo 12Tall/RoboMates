@@ -274,6 +274,7 @@ fn fakeProvider(): string {
         "    *无引用启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\"}';;\n" +
         "    *引用上轮*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"无引用启动\"}';;\n" +
         "    *确认启动*) reply='{\"action\":\"start_goal\",\"goalId\":\"G1\",\"quote\":\"确认启动\"}';;\n" +
+        "    *指定模型联调*) reply='{\"action\":\"propose\",\"explicit\":true,\"quote\":\"指定模型联调\",\"title\":\"分流\",\"steps\":[{\"role\":\"test\",\"text\":\"命令核验\",\"needs\":[]},{\"role\":\"test\",\"exec\":\"model\",\"text\":\"联调专用检查\",\"needs\":[0]},{\"role\":\"review\",\"text\":\"核对联调\",\"needs\":[1]}]}';;\n" +
         "    *再发布*) reply='{\"action\":\"retry\",\"stepId\":\"S1\",\"quote\":\"再发布\"}';;\n" +
         "    *尝试授权*) reply='{\"action\":\"answer\",\"stepId\":\"S4\",\"text\":\"同意\"}';;\n" +
         "    *普通聊天*) echo '你好'; exit 0;;\n" +
@@ -283,6 +284,8 @@ fn fakeProvider(): string {
         "elif [[ $prompt == *'当前步骤 S2'* && $prompt == *审核漏尾行* ]]; then\n" +
         "  [[ $prompt == *上游代码变更* && $prompt == *自动.txt* && $prompt == *未按格式交回* ]] || exit 22\n" +
         "  reply='{\"status\":\"done\",\"verdict\":\"pass\",\"summary\":\"已核查 diff 并通过\"}'\n" +
+        "elif [[ $prompt == *联调专用检查* ]]; then\n" +
+        "  reply='{\"status\":\"done\",\"verdict\":\"pass\",\"summary\":\"替身已执行\"}'\n" +
         "elif [[ $prompt == *备用测试* ]]; then\n" +
         "  if [[ $prompt == *空输出* ]]; then [[ ${0##*/} != codex ]] || exit 0; exit 7; fi\n" +
         "  if [[ $prompt == *待验收* ]]; then echo draft >> 草稿.txt; echo '没有尾行'; exit 0; fi\n" +
@@ -307,6 +310,58 @@ fn fakeProvider(): string {
 }
 
 fn put(root: string, event) { return append(root, root + "/..", "测试", event).db }
+
+fn releaseDrift(temp: string) {
+    const cwd = temp + "/release-drift"
+    run("/usr/bin/git", ["init", "-q", cwd])
+    const root = cwd + "/v2"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "config", key: "verify", value: "true" })
+    put(root, { kind: "goal.propose", title: "拦截发布", refs, autoStart: true, startRelease: true, steps: [
+        { role: "test", text: "核验", needs }, { role: "release", text: "模拟发布", needs: [0], command: "echo bad > ran" }
+    ] })
+    pump(root, cwd, "测试", true)
+    const granted = put(root, { kind: "ask.resolve", stepId: "S2", action: "allow" })
+    save(cwd + "/new-file", "未审核")
+    for i in 0..3 { stepOnce(root, cwd, "测试") }
+    const db = load(root, cwd, "测试")
+    expect(db.seq == granted.seq + 1 && db.steps.S2.grants.length == 0 && nextActions(db).length == 0, "发布变动仅记录一次拦截并撤销授权")
+    const list = cards(db)
+    expect(list.length == 1 && list[0].indexOf("尚未执行发布") >= 0 && list[0].indexOf("部分生效") < 0 && JSON.parse(list[0]).choices.length == 0, "明确提示发布没有执行且无快捷选项")
+    pump(root, cwd, "测试", true)
+    run("/bin/sh", ["-c", "test ! -e \"$1/ran\"", "test", cwd])
+}
+
+fn stopRelease(temp: string) {
+    const root = temp + "/stop-release"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "goal.propose", title: "中止发布", refs, autoStart: true, startRelease: true,
+        steps: [{ role: "release", text: "模拟发布", needs, command: "/bin/sleep 8" }] })
+    put(root, { kind: "ask.resolve", stepId: "S1", action: "allow" })
+    stepOnce(root, temp, "测试")
+    const res = executeInput(root, temp, "测试", "/no S1 暂停发布")
+    pump(root, temp, "测试", true)
+    const db = load(root, temp, "测试")
+    expect(res.lines[0].indexOf("不会自动重新发布") >= 0 && db.steps.S1.state == "needs_user" && db.attemptIds.length == 1, "叫停发布只提示核对状态，不自动重做")
+}
+
+fn verifyFeedback(temp: string) {
+    const root = temp + "/feedback"
+    const refs: string[] = []
+    const needs: i32[] = []
+    put(root, { kind: "config", key: "verify", value: "/bin/sleep 8" })
+    put(root, { kind: "goal.propose", title: "核验", refs, autoStart: true, steps: [{ role: "test", text: "运行", needs }] })
+    stepOnce(root, temp, "测试")
+    executeInput(root, temp, "测试", "/no S1 保留报错末行")
+    put(root, { kind: "config", key: "verify", value: "printf '%010000d\\n末行错误XYZ\\n' 1; exit 1" })
+    pump(root, temp, "测试", true)
+    const db = load(root, temp, "测试")
+    expect(db.steps.S1.rev == 2 && db.steps.S1.text.indexOf("保留报错末行") >= 0 && db.attemptIds.length == 2, "核验中途纠偏保留意见并升版重做")
+    const card = JSON.parse(cards(db)[0])
+    expect(card.body.indexOf("末行错误XYZ") >= 0 && card.body.indexOf("/out.txt") >= 0, "超长核验报错保留末行和日志路径")
+}
 
 fn verifyChanges(temp: string) {
     const root = temp + "/config"
@@ -395,6 +450,19 @@ fn turn(temp: string, root: string, text: string) {
     put(root, { kind: "message", role: "user", text })
     pump(root, temp, "测试", true)
     return load(root, temp, "测试")
+}
+
+fn routedTests(temp: string) {
+    const root = temp + "/model-route"
+    const roles: string[] = ["intake", "test", "review"]
+    for i in 0..roles.length { put(root, { kind: "bind", role: roles[i], provider: "codex", model: "" }) }
+    put(root, { kind: "config", key: "env", value: "RBM_ALLOWED" })
+    put(root, { kind: "config", key: "verify", value: "echo offline" })
+    const db = turn(temp, root, "指定模型联调")
+    expect(db.steps.S1.evidence.command == "echo offline", "未指定执行方式的测试仍使用配置命令")
+    const a = db.attempts[db.steps.S2.lastAttemptId]
+    expect(a.kind == "step" && a.provider == "codex" && a.summary == "替身已执行", "联调实际进入模型执行端")
+    expect(db.steps.S2.evidence.command == "" && db.steps.S2.evidence.level == "reported" && db.steps.S3.evidence.verdict == "pass", "联调自报与审核证据保持独立")
 }
 
 fn turnActions(temp: string) {
@@ -581,6 +649,9 @@ fn suite() {
     evidence(temp)
     workers(temp)
     locking(temp)
+    releaseDrift(temp)
+    stopRelease(temp)
+    verifyFeedback(temp)
     verifyChanges(temp)
     rotations(temp)
     reworkBeforeRotation(temp)
@@ -763,6 +834,7 @@ fn automationHardening(temp: string) {
 const testDir, error = getEnv("RBM_ENGINE_TEST")
 if error == null {
     pipeline(testDir)
+    routedTests(testDir)
     turnActions(testDir)
     constraintTurns(testDir)
     fallback(testDir)

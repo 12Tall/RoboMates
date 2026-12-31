@@ -1,6 +1,7 @@
 // 一次性旧数据迁移（幂等、保留依赖与内置角色校验）：只读重放 v1 .robomet/ 导入 v2。
 import { refresh as v1Refresh, snapshot as v1Snapshot } from "../store"
 import { append, load } from "./log"
+import { plain } from "./notice"
 
 fn builtinRole(role: string): bool {
     const allowed: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
@@ -10,10 +11,10 @@ fn builtinRole(role: string): bool {
     return false
 }
 
-fn hasConstraint(db, rule: string): bool {
+fn hasConstraint(db, rule: string, scope: string): bool {
     for i in 0..db.constraints.length {
         const c = JSON.parse(db.constraints[i])
-        if c.status == "confirmed" && c.rule == rule { return true }
+        if (c.status == "confirmed" || c.status == "retired") && c.rule == rule && c.scope == scope { return true }
     }
     return false
 }
@@ -104,7 +105,7 @@ export fn migrateV1(home: string, v2root: string, cwd: string, title: string): s
                     }
                 }
                 if i > 0 { stepsJson += "," }
-                stepsJson += JSON.stringify({ role: t.agent, text: t.text, needs })
+                stepsJson += JSON.stringify({ role: t.agent, text: t.text, needs, v1Id: t.id })
             }
             stepsJson += "]"
             const refs: string[] = []
@@ -120,17 +121,43 @@ export fn migrateV1(home: string, v2root: string, cwd: string, title: string): s
         }
     }
 
+    // 从迁移事件恢复旧任务到步骤的对应关系，重复迁移不按当前顺序猜范围。
+    const mapped = JSON.parse("{}")
+    for i in 0..db.stepIds.length {
+        const s = db.steps[db.stepIds[i]]
+        if s.v1Id != "" { mapped[s.v1Id] = s.id }
+    }
+    let pending = 0
+    let missing = 0
+    let pendingText = ""
+    let missingText = ""
     if JSON.has(oldDb, "constraints") {
         for i in 0..oldDb.constraints.length {
             const c = JSON.parse(oldDb.constraints[i])
-            if c.status != "confirmed" { continue }
-            const scope = c.scope == "all" ? "all" : (JSON.has(stepIdxByOld, c.scope) && db.goalIds.length > 0 ? db.goals[db.goalIds[0]].stepIds[stepIdxByOld[c.scope]] : "all")
-            if hasConstraint(db, c.rule) { continue }
+            if c.status == "retired" { continue }
+            const original = c.quote == "" ? c.rule : c.quote
+            const line = "\n  " + plain(c.id) + "（原范围 " + plain(c.scope) + "）" + plain(original)
+            if c.status != "confirmed" {
+                pending += 1
+                pendingText += line
+                continue
+            }
+            if c.scope != "all" && !JSON.has(mapped, c.scope) {
+                missing += 1
+                missingText += line
+                continue
+            }
+            const scope = c.scope == "all" ? "all" : String(mapped[c.scope])
+            if hasConstraint(db, c.rule, scope) { continue }
             db = append(v2root, cwd, title, { kind: "constrain", rule: c.rule, scope, quote: c.quote }).db
             importedConstraints += 1
         }
     }
 
-    return "迁移完成：导入角色绑定 " + String(importedBindings) + " 项、已确认约束 " +
+    let result = "迁移完成：导入角色绑定 " + String(importedBindings) + " 项、已确认约束 " +
         String(importedConstraints) + " 项、未完成任务 " + String(importedTasks) + " 项（旧 v1 文件保持只读未改）。"
+    if missing > 0 { result += "\n未找到对应步骤，跳过 " + String(missing) + " 项局部约束：" + missingText }
+    if pending > 0 { result += "\n未确认 " + String(pending) + " 项，未导入：" + pendingText }
+    if missing + pending > 0 { result += "\n请用 /constraints 核对已有约束。需要补录时用 /must 指定适用范围，整理并确认后生效。" }
+    return result
 }

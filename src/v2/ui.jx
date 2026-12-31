@@ -243,7 +243,7 @@ fn promptTag(db, armed: string, cardSeq: i32): string {
         } else if c.kind == "question" && !repliedSince(db, cardSeq) {
             meta = qPrefix + "回复 " + whoTag + " · 直接打字回车"
         } else if c.kind == "release" {
-            meta = "准备发布 · 输入 allow 确认"
+            meta = db.steps[cid].state == "queued" ? "准备发布 · 输入 allow 确认" : "发布待处理 · 输入 pending 查看"
         } else if c.kind == "permission" {
             meta = whoTag + "请求权限 · allow 同意 / deny 拒绝"
         } else if c.kind == "stall" {
