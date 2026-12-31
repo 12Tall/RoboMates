@@ -16,7 +16,7 @@ fn validArgs(args: string[]): bool {
         // 真实 claude 的 --tools 会吞掉后面的提示词，必须以 -- 隔开。
         if args[last - 1] != "--" { return false }
         const tools = args[4]
-        if tools != "" && tools != "Read,Glob,Grep" && tools != "Read,Glob,Grep,Bash" && tools != "Read,Edit,Write,Glob,Grep,Bash" { return false }
+        if tools != "" && tools != "Read,Glob,Grep" && tools != "Read,Glob,Grep,WebSearch" && tools != "Read,Glob,Grep,Bash" && tools != "Read,Glob,Grep,Bash,WebSearch,WebFetch" && tools != "Read,Edit,Write,Glob,Grep,Bash" && tools != "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch" { return false }
         pos = 5
         if tools == "Read,Edit,Write,Glob,Grep,Bash" {
             if pos + 1 >= last - 1 || args[pos] != "--permission-mode" || args[pos + 1] != "acceptEdits" { return false }

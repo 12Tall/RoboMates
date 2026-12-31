@@ -87,7 +87,19 @@ fn adapters(temp: string) {
     const autoClaudeRev = buildArgsWithMode("claude", "", "review", none, prompt, "auto")
     expect(JSON.stringify(autoClaudeRev.argv).indexOf("Read,Glob,Grep,Bash") >= 0 && JSON.stringify(autoClaudeRev.argv).indexOf("bypassPermissions") >= 0, "auto 模式 claude review 可跑只读检查命令")
     const autoClaudeIntake = buildArgsWithMode("claude", "", "intake", none, prompt, "auto")
-    expect(JSON.stringify(autoClaudeIntake.argv).indexOf("bypassPermissions") < 0 && autoClaudeIntake.argv[5] == "Read,Glob,Grep", "auto 模式 intake 仍保持只读")
+    const autoIntakeJson = JSON.stringify(autoClaudeIntake.argv)
+    expect(autoIntakeJson.indexOf("bypassPermissions") < 0 && autoIntakeJson.indexOf("Bash") < 0 && autoIntakeJson.indexOf("Edit") < 0 && autoIntakeJson.indexOf("WebFetch") < 0 && autoClaudeIntake.argv[5] == "Read,Glob,Grep,WebSearch" && autoIntakeJson.indexOf("\"--allowedTools\",\"Read,Glob,Grep,WebSearch\"") >= 0, "auto 模式 intake 保持只读禁写禁 WebFetch 并开放 WebSearch")
+    const strictClaudeIntake = buildArgsWithMode("claude", "", "intake", none, prompt, "strict")
+    expect(strictClaudeIntake.argv[5] == "Read,Glob,Grep" && JSON.stringify(strictClaudeIntake.argv).indexOf("WebSearch") < 0, "strict 模式 intake 不开放联网搜索")
+    const codexWebCaps = { probed: true, fp: "test", strictMcp: false, noSession: false, noExt: false, tools: false, addDir: false, webSearch: true,
+        permMode: false, bypassPerm: false, permAuto: false, acceptEdits: false, dangerSkip: false, allowedTools: false,
+        ephemeral: true, skipGit: true, sandbox: true, configFlag: true, fullAuto: false, approveForMe: false,
+        dangerBypass: true, dangerFullAccess: true,
+        modeFlag: false, modePlan: false, printFlag: false, modelFlag: true }
+    const codexWebAuto = buildArgsWithCaps("codex", "", "intake", none, prompt, "auto", codexWebCaps)
+    expect(JSON.stringify(codexWebAuto.argv).indexOf("\"--web-search\",\"live\"") >= 0, "支持 --web-search 时 codex 在 auto 模式开启实时联网检索")
+    const codexWebStrict = buildArgsWithCaps("codex", "", "intake", none, prompt, "strict", codexWebCaps)
+    expect(JSON.stringify(codexWebStrict.argv).indexOf("--web-search") < 0, "strict 模式 codex 只读默认不开联网检索")
     const autoCodexDev = buildArgsWithMode("codex", "", "dev", none, prompt, "auto")
     expect(JSON.stringify(autoCodexDev.argv).indexOf("--dangerously-bypass-approvals-and-sandbox") >= 0 && JSON.stringify(autoCodexDev.argv).indexOf("workspace-write") < 0, "auto 模式 codex dev 解除只读挂载限制避免 .git 不可写")
     const strictCodexDevGit = buildArgsWithMode("codex", "", "dev", [JSON.stringify({ kind: "write", scope: ".git" })], prompt, "strict")
@@ -685,12 +697,12 @@ fn automationHardening(temp: string) {
     const sibDb = load(sibRoot, sibWork, "同级测试")
     const readDirs = collectIntakeReadDirs(sibDb)
     expect(readDirs.length == 1 && readDirs[0] == sibArtifact, "collectIntakeReadDirs 应仅放行合法同级目录并排除隐藏目录、自身与符号链接越狱")
-    const capsAll = { tools: true, strictMcp: true, allowTools: true, permMode: true, sandbox: false, addDir: true }
-    const capsNoTools = { tools: false, strictMcp: true, allowTools: true, permMode: true, sandbox: false, addDir: true }
+    const capsAll = { tools: true, strictMcp: true, allowedTools: true, permMode: true, sandbox: false, addDir: true }
+    const capsNoTools = { tools: false, strictMcp: true, allowedTools: true, permMode: true, sandbox: false, addDir: true }
     const noGrants: string[] = []
     const inSpec = buildArgsWithCapsDirs("claude", "", "intake", noGrants, "/tmp/p.txt", "auto", capsAll, readDirs)
     const inArgvStr = JSON.stringify(inSpec.argv)
-    expect(inArgvStr.indexOf("\"--tools\"") >= 0 && inArgvStr.indexOf("\"Read,Glob,Grep\"") >= 0 && inArgvStr.indexOf("\"--strict-mcp-config\"") >= 0 && inArgvStr.indexOf("\"--add-dir\"") >= 0 && inArgvStr.indexOf(sibArtifact) >= 0, "claude intake 启用只读工具与 strictMcp 时应附加同级 --add-dir")
+    expect(inArgvStr.indexOf("\"--tools\"") >= 0 && inArgvStr.indexOf("\"Read,Glob,Grep,WebSearch\"") >= 0 && inArgvStr.indexOf("WebFetch") < 0 && inArgvStr.indexOf("\"--strict-mcp-config\"") >= 0 && inArgvStr.indexOf("\"--add-dir\"") >= 0 && inArgvStr.indexOf(sibArtifact) >= 0, "claude intake 启用只读+WebSearch 与 strictMcp 时应附加同级 --add-dir")
     expect(inArgvStr.indexOf("bypassPermissions") < 0 && inArgvStr.indexOf("dangerously-skip") < 0, "intake 严禁授予全局 bypassPermissions")
     const inSpecNoTools = buildArgsWithCapsDirs("claude", "", "intake", noGrants, "/tmp/p.txt", "auto", capsNoTools, readDirs)
     expect(JSON.stringify(inSpecNoTools.argv).indexOf("\"--add-dir\"") < 0, "缺少 --tools 能力时不得附加 --add-dir")

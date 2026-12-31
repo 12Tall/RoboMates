@@ -74,7 +74,7 @@ export fn buildArgs(provider: string, model: string, role: string, grants: strin
 fn defaultCaps() {
     return {
         probed: false, fp: "",
-        strictMcp: true, noSession: true, noExt: true, tools: true, addDir: true,
+        strictMcp: true, noSession: true, noExt: true, tools: true, addDir: true, webSearch: false,
         permMode: true, bypassPerm: true, permAuto: true, acceptEdits: true, dangerSkip: true, allowedTools: true,
         ephemeral: true, skipGit: true, sandbox: true, configFlag: true, fullAuto: false, approveForMe: true,
         dangerBypass: true, dangerFullAccess: true,
@@ -96,6 +96,7 @@ fn parseHelpCaps(provider: string, fp: string, helpText: string) {
         noExt: hasFlag(helpText, "--no-extensions"),
         tools: hasFlag(helpText, "--tools"),
         addDir: hasFlag(helpText, "--add-dir"),
+        webSearch: hasFlag(helpText, "--web-search"),
         permMode: hasFlag(helpText, "--permission-mode"),
         bypassPerm: hasFlag(helpText, "bypassPermissions"),
         permAuto: provider == "agy" ? (hasFlag(helpText, "--mode") && hasFlag(helpText, "auto")) : hasFlag(helpText, "\"auto\""),
@@ -156,7 +157,7 @@ export fn probeProviderCaps(provider: string, cacheDir: string) {
         try {
             const cached = JSON.parse(cachedRaw)
             if JSON.has(cached, "fp") && String(cached.fp) == fp && JSON.has(cached, "probed") && cached.probed == true &&
-               JSON.has(cached, "dangerBypass") && JSON.has(cached, "dangerFullAccess") && JSON.has(cached, "addDir") {
+               JSON.has(cached, "dangerBypass") && JSON.has(cached, "dangerFullAccess") && JSON.has(cached, "addDir") && JSON.has(cached, "webSearch") {
                 return cached
             }
         } catch (_) {}
@@ -259,13 +260,17 @@ export fn buildArgsWithCapsDirs(provider: string, model: string, role: string, g
             else { argv.push("read,grep,find,ls") }
         }
     } else if provider == "claude" {
+        const intakeWeb = role == "intake" && permMode == "auto"
         argv.push("-p")
         if capOn(caps, "noSession") { argv.push("--no-session-persistence") }
         if capOn(caps, "strictMcp") { argv.push("--strict-mcp-config") }
         if capOn(caps, "tools") {
             argv.push("--tools")
             if autoMode {
-                argv.push(write ? "Read,Edit,Write,Glob,Grep,Bash" : "Read,Glob,Grep,Bash")
+                argv.push(write ? "Read,Edit,Write,Glob,Grep,Bash,WebSearch,WebFetch" : "Read,Glob,Grep,Bash,WebSearch,WebFetch")
+            } else if intakeWeb {
+                argv.push("Read,Glob,Grep,WebSearch")
+                actualScope = "read-only+websearch"
             } else if write {
                 argv.push("Read,Edit,Write,Glob,Grep,Bash")
             } else {
@@ -288,7 +293,11 @@ export fn buildArgsWithCapsDirs(provider: string, model: string, role: string, g
                 argv.push("--permission-mode"); argv.push("acceptEdits")
             }
         }
-        if !autoMode && !needUnrestrictedWrite && rules.length > 0 && capOn(caps, "allowedTools") {
+        if intakeWeb && capOn(caps, "tools") && capOn(caps, "allowedTools") {
+            // 只读总管在 auto 模式下仅开放内置 WebSearch（不开放任意域名的 WebFetch，亦严禁 Bash/Edit/Write 与 bypassPermissions）。
+            argv.push("--allowedTools")
+            argv.push("Read,Glob,Grep,WebSearch")
+        } else if !autoMode && !needUnrestrictedWrite && rules.length > 0 && capOn(caps, "allowedTools") {
             argv.push("--allowedTools")
             for i in 0..rules.length { argv.push(rules[i]); actualScope += " " + rules[i] }
         }
@@ -304,6 +313,9 @@ export fn buildArgsWithCapsDirs(provider: string, model: string, role: string, g
         argv.push("exec")
         if capOn(caps, "ephemeral") { argv.push("--ephemeral") }
         if capOn(caps, "skipGit") { argv.push("--skip-git-repo-check") }
+        if capOn(caps, "webSearch") && (permMode == "auto" || network) {
+            argv.push("--web-search"); argv.push("live")
+        }
         if needUnrestrictedWrite {
             // 解除 workspace-write 对 .git 和宿主工具链目录（~/.cargo 等）的只读挂载限制。
             if capOn(caps, "dangerBypass") {

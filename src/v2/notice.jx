@@ -827,8 +827,23 @@ export fn goalReport(db, goalId: string): string {
         out += "相关链接：\n" + indent(uline)
     }
 
+    let nextActive = ""
+    let nextProposed = ""
+    for gi in 0..db.goalIds.length {
+        const og = db.goals[db.goalIds[gi]]
+        if og.id == goalId { continue }
+        if og.state == "active" && nextActive == "" { nextActive = String(og.id) + " " + oneLine(String(og.title), 80) }
+        if og.state == "proposed" && nextProposed == "" { nextProposed = String(og.id) + " " + oneLine(String(og.title), 80) }
+    }
+
     let next = ""
-    next += "  · 继续下一项或接着优化：直接输入文字告诉宫廷胡萝卜（会自动承接本次成果）\n"
+    if nextActive != "" {
+        next += "  · 接下来自动推进排队目标：" + nextActive + "（你无需操作）\n"
+    } else if nextProposed != "" {
+        next += "  · 还有待确认提案：" + nextProposed + "（按 1 直接开工）\n"
+    } else {
+        next += "  · 推进下一里程碑：直接说“继续”或告诉宫廷胡萝卜下一目标（会自动查资料、给推荐方案并承接本次成果）\n"
+    }
     if mainStepId != "" {
         next += "  · 查看完整交付说明（含链接、安装步骤与详情）：按 Ctrl+O 或输入 res " + mainStepId + "（按 Esc 返回）\n"
     }

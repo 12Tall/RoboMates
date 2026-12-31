@@ -1060,4 +1060,42 @@ put(r33, rev33End)
 const tp33 = buildTurnPrompt(load(r33, temp, "手工发布区"), noRefs, "n33")
 check(tp33.indexOf("由用户手工确认") >= 0 && tp33.indexOf("发布(S2)已执行") < 0, "手工确认的发布不得误标为自动已执行")
 
+// 34. 自主调研与进度可见性：auto 模式提示词开放联网查资料+推荐方案+安全红线；空输出长步骤底栏与心跳显示具体任务及阶段；目标完成显示后续排队目标
+const r34 = temp + "/v2autonomy"
+const _, _ = makeDir(r34)
+put(r34, { kind: "bind", role: "intake", provider: "claude", model: "" })
+put(r34, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r34, { kind: "bind", role: "review", provider: "claude", model: "" })
+const tp34Auto = buildTurnPrompt(load(r34, temp, "自主区"), noRefs, "n34a")
+check(tp34Auto.indexOf("WebSearch") >= 0 && tp34Auto.indexOf("【推荐方案】") >= 0 && tp34Auto.indexOf("严禁把本地密钥") >= 0, "auto 模式总管应明确具备联网调研、方案推荐与密钥安全红线")
+put(r34, { kind: "config", key: "perm", value: "strict" })
+const tp34Strict = buildTurnPrompt(load(r34, temp, "自主区"), noRefs, "n34s")
+check(tp34Strict.indexOf("未开放联网搜索") >= 0, "strict 模式总管不得声称具备联网搜索")
+put(r34, { kind: "config", key: "perm", value: "auto" })
+put(r34, { kind: "goal.propose", title: "桌面式界面骨架", brief: "构建主框架", refs: noRefs, autoStart: true, steps: [
+    { role: "dev", text: "搭建文件树与分屏框架", needs: noNeeds },
+    { role: "review", text: "审核界面骨架", needs: n0Only }
+] })
+const emptyLiveDir = r34 + "/att_empty"
+const _, _ = makeDir(emptyLiveDir)
+put(r34, { kind: "attempt.start", kindTag: "step", stepId: "S1", msgIds: noRefs, nonce: "n34", provider: "codex", model: "", role: "dev", dir: emptyLiveDir, outFile: emptyLiveDir + "/out.txt", errFile: emptyLiveDir + "/err.txt", treeBefore: "" })
+const db34Run = load(r34, temp, "自主区")
+const st34 = parseMs(String(db34Run.attempts[db34Run.attemptIds[0]].startedAt))
+const bar34 = bottomStatusLine(db34Run, 120, st34 + i64(65000))
+check(bar34.indexOf("S1:搭建文件树") >= 0, "步骤尚无输出时底栏应显示具体在做的任务名避免感觉无进度")
+const hb34 = collectHeartbeats(db34Run, JSON.parse("{}"), st34 + i64(65000), false)
+check(hb34.indexOf("第1/2步") >= 0 && hb34.indexOf("搭建文件树与分屏框架") >= 0, "长步骤心跳应带出目标阶段进度与当前任务摘要")
+// 当后续已有排队目标时，当前目标完成汇报应明确告知自动衔接下一目标
+put(r34, ending("A" + String(db34Run.attemptIds[0].slice(1, db34Run.attemptIds[0].length)), "done", "骨架已完成"))
+const rev34End = JSON.parse(JSON.stringify(ending(begin(r34, "S2", "step", "review"), "done", "审核通过")))
+rev34End.verdict = "pass"
+rev34End.inputRevs = JSON.parse("{\"S1\":1}")
+put(r34, rev34End)
+const g34First = String(load(r34, temp, "自主区").goalIds[0])
+put(r34, { kind: "goal.propose", title: "补齐编辑器与终端联动", brief: "第二阶段", refs: noRefs, after: g34First, autoStart: true, steps: [
+    { role: "dev", text: "接入编辑器", needs: noNeeds }
+] })
+const rep34 = goalReport(load(r34, temp, "自主区"), g34First)
+check(rep34.indexOf("接下来自动推进排队目标") >= 0 && rep34.indexOf("补齐编辑器与终端联动") >= 0, "目标完成汇报应提示接下来自动推进的排队目标")
+
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

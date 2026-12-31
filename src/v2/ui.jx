@@ -93,17 +93,26 @@ export fn bottomStatusLine(db, cols: i32, nowMs: i64): string {
             if runText == "" {
                 let extra = formatClock(sec)
                 let liveNote = ""
+                let stepBrief = ""
+                if a.stepId != "" && JSON.has(db.steps, a.stepId) {
+                    const stObj = db.steps[a.stepId]
+                    runningGoalId = String(stObj.goalId)
+                    stepBrief = clampDisp(plain(String(stObj.text)), cols >= 120 ? 28 : 16)
+                }
                 if a.dir != "" {
                     const sm = safeSample(String(a.dir))
                     const sz = formatBytes(sm.outBytes + sm.errBytes)
                     if sz != "" { extra += "·" + sz }
-                    if cols >= 72 && sm.lastLine != "" {
+                    if cols >= 72 {
                         const clipW = cols >= 120 ? 36 : 20
-                        liveNote = " · " + clampDisp(plain(sm.lastLine), clipW)
+                        if sm.lastLine != "" {
+                            liveNote = " · " + clampDisp(plain(sm.lastLine), clipW)
+                        } else if stepBrief != "" {
+                            liveNote = " · " + String(a.stepId) + ":" + stepBrief
+                        }
                     }
-                }
-                if a.stepId != "" && JSON.has(db.steps, a.stepId) {
-                    runningGoalId = String(db.steps[a.stepId].goalId)
+                } else if cols >= 72 && stepBrief != "" {
+                    liveNote = " · " + String(a.stepId) + ":" + stepBrief
                 }
                 let rwho = String(a.role)
                 try { rwho = String(member(String(a.role)).name) } catch (_) {}
@@ -294,7 +303,7 @@ export fn collectHeartbeats(db, hbState, nowMs: i64, colored: bool): string {
             hbState[a.id] = nextMark
             const sm = safeSample(String(a.dir))
             const sz = formatBytes(sm.outBytes + sm.errBytes)
-            let info = "宫廷胡萝卜还在思考与查阅项目（已用 " + formatDuration(nowMs - st)
+            let info = "宫廷胡萝卜还在思考与查阅项目/资料（已用 " + formatDuration(nowMs - st)
             if sz != "" { info += " · 输出 " + sz }
             info += " · 输入 /stop 可中断）"
             if colored { out += fromCode(27) + "[90m… " + info + fromCode(27) + "[0m\n" }
@@ -310,7 +319,28 @@ export fn collectHeartbeats(db, hbState, nowMs: i64, colored: bool): string {
         const sz = formatBytes(sm.outBytes + sm.errBytes)
         let who = String(a.role)
         try { who = String(member(String(a.role)).name) } catch (_) {}
-        let info = String(a.stepId) + " " + who + " 已工作 " + formatDuration(nowMs - st)
+        let stepCtx = ""
+        if a.stepId != "" && JSON.has(db.steps, a.stepId) {
+            const stObj = db.steps[a.stepId]
+            const gObj = JSON.has(db.goals, stObj.goalId) ? db.goals[stObj.goalId] : null
+            let frac = ""
+            if gObj != null {
+                let doneC = 0
+                let totC = 0
+                for gi in 0..gObj.stepIds.length {
+                    const gs = db.steps[gObj.stepIds[gi]]
+                    if gs == null || gs.state == "cancelled" { continue }
+                    totC += 1
+                    if gs.state == "done" { doneC += 1 }
+                }
+                if totC > 0 { frac = String(gObj.id) + " 第" + String(doneC + 1) + "/" + String(totC) + "步" }
+            }
+            const taskBrief = clampDisp(plain(String(stObj.text)), 28)
+            if frac != "" || taskBrief != "" {
+                stepCtx = "（" + frac + (frac != "" && taskBrief != "" ? "：" : "") + taskBrief + "）"
+            }
+        }
+        let info = String(a.stepId) + " " + who + stepCtx + " 已工作 " + formatDuration(nowMs - st)
         if sz != "" { info += " · 输出 " + sz }
         if sm.lastLine != "" {
             info += " · 最近：" + clampDisp(plain(sm.lastLine), 72)
