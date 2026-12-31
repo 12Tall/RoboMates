@@ -126,7 +126,7 @@ export fn siblingChangedFiles(sibDirs: string[], refFile: string, limit: i32) {
         "  [ -d \"$d\" ] || continue\n" +
         "  base=$(/usr/bin/basename -- \"$d\" 2>/dev/null || basename -- \"$d\" 2>/dev/null || true)\n" +
         "  case \"$base\" in \"\"|.*) continue ;; esac\n" +
-        "  /usr/bin/find \"$d\" -maxdepth 5 \\( -name '.*' -o -name build -o -name node_modules -o -name target -o -name __pycache__ -o -name dist \\) -prune -o -type f -newer \"$ref\" -print | while IFS= read -r f; do\n" +
+        "  /usr/bin/find -P \"$d\" -maxdepth 5 \\( -name '.*' -o -name build -o -name node_modules -o -name target -o -name __pycache__ -o -name dist -o -name logs -o -name log -o -name tmp -o -name temp -o -name cache \\) -prune -o -type f ! -name '*.log' ! -name '*.tmp' ! -name '*.lock' ! -name '*.pid' ! -name '*.swp' -newer \"$ref\" -print | while IFS= read -r f; do\n" +
         "    rel=${f#\"$d/\"}\n" +
         "    [ -n \"$rel\" ] && [ \"$rel\" != \"$f\" ] && printf '../%s/%s\\n' \"$base\" \"$rel\"\n" +
         "  done >> \"$tmp\"\n" +

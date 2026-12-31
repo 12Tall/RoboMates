@@ -958,4 +958,106 @@ check(hb29a.indexOf("Android 16 模拟器回归测试") >= 0, "长步骤 1 分�
 const hb29b = collectHeartbeats(db29, hb29State, parseMs(String(db29.attempts[db29.attemptIds[0]].startedAt)) + i64(365000), false)
 check(hb29b != "" && hb29b.indexOf("Android 16 模拟器回归测试") >= 0, "长步骤超过 3 分钟后应按 3 分钟节奏持续给出进度心跳")
 
+// 30. 已完成目标终态（release/review）必须透传给总管与下游步骤，且无论是否已配全局 !release 均严禁要求用户手输 !release
+const r30 = temp + "/v2ctxstate"
+const _, _ = makeDir(r30)
+put(r30, { kind: "bind", role: "intake", provider: "claude", model: "" })
+put(r30, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r30, { kind: "bind", role: "review", provider: "claude", model: "" })
+put(r30, { kind: "config", key: "release", value: "bash /old/v0.1.0/publish.sh" })
+const n1Only: i32[] = [1]
+put(r30, { kind: "goal.propose", title: "发布 0.1.4", brief: "构建并发布 0.1.4", refs: noRefs, autoStart: true, startRelease: true, steps: [
+    { role: "dev", text: "生成候选包", needs: noNeeds },
+    { role: "release", text: "执行发布", command: "echo ok", needs: n0Only },
+    { role: "review", text: "线上核对", needs: n1Only }
+] })
+put(r30, ending(begin(r30, "S1", "step", "dev"), "done", "候选包就绪，尚未发布"))
+executeInput(r30, temp, "终态区", "/allow S2")
+const rel30Start = put(r30, { kind: "attempt.start", kindTag: "release", stepId: "S2", msgIds: noRefs, nonce: "nr30", provider: "shell", model: "", role: "release", dir: r30, outFile: r30 + "/r.txt", errFile: r30 + "/re.txt", treeBefore: "", command: "echo ok" })
+const rel30End = JSON.parse(JSON.stringify(ending("A" + String(rel30Start.event.seq), "done", "已推送标签 v0.1.4")))
+rel30End.verdict = "pass"
+rel30End.inputRevs = JSON.parse("{\"S1\":1}")
+put(r30, rel30End)
+const rev30Start = begin(r30, "S3", "step", "review")
+const rev30End = JSON.parse(JSON.stringify(ending(rev30Start, "done", "已公开预发布 https://github.com/12Tall/demo/releases/tag/v0.1.4")))
+rev30End.verdict = "pass"
+rev30End.inputRevs = JSON.parse("{\"S2\":1}")
+put(r30, rev30End)
+const db30 = load(r30, temp, "终态区")
+const tp30 = buildTurnPrompt(db30, noRefs, "n30")
+check(tp30.indexOf("release✓→review✓") >= 0 && tp30.indexOf("终态(S3 review)") >= 0 && tp30.indexOf("https://github.com/12Tall/demo/releases/tag/v0.1.4") >= 0, "总管上下文必须展示已完成目标的 release/review 终态与发布链接")
+check(tp30.indexOf("严禁让用户手动复制或发送 !release") >= 0, "即使已有旧全局 !release，也应禁止要求用户手输 !release")
+const g30Id = String(db30.goalIds[0])
+put(r30, { kind: "goal.propose", title: "后续迭代", brief: "基于 0.1.4 继续", refs: noRefs, after: g30Id, autoStart: true, steps: [
+    { role: "dev", text: "迭代开发", needs: noNeeds },
+    { role: "review", text: "审核迭代", needs: n0Only }
+] })
+const db30b = load(r30, temp, "终态区")
+const devPrompt30 = buildStepPrompt(db30b, "S4", "nd30")
+check(devPrompt30.indexOf("终态(S3 review)") >= 0 && devPrompt30.indexOf("v0.1.4") >= 0, "下游步骤前序成果应包含发布与复核终态")
+const revPrompt30 = buildStepPrompt(db30b, "S5", "nv30")
+check(revPrompt30.indexOf("防空转规则") >= 0, "review 提示词应包含防空转规则避免用 question 问要不要修")
+
+// 31. 历史对话分层压缩：较早助手回复剥离过时代码块与大表，保留最近 8 条高保真上下文
+const r31 = temp + "/v2histfold"
+const _, _ = makeDir(r31)
+put(r31, { kind: "message", role: "user", text: "最早需求：做平板端" })
+put(r31, { kind: "message", role: "assistant", text: "早期说明：先手配发布。\n\n```text\n!release bash /old/v0.1.0/publish.sh\n```\n\n| 旧表头 | 旧内容 |\n|---|---|\n| 行1 | 值1 |" })
+for k31 in 0..4 {
+    put(r31, { kind: "message", role: "user", text: "中间追问 " + String(k31) })
+    put(r31, { kind: "message", role: "assistant", text: "中间回复 " + String(k31) + "\n| 表 | 值 |\n|---|---|\n| a | b |" })
+}
+put(r31, { kind: "message", role: "user", text: "SSH 怎么登" })
+put(r31, { kind: "message", role: "assistant", text: "请选择登录方式：\n1. 密码\n2. 密钥文件\n3. 两种都要（推荐）" })
+const m31Last = put(r31, { kind: "message", role: "user", text: "3" })
+const ids31: string[] = ["M" + String(m31Last.event.seq)]
+const tp31 = buildTurnPrompt(load(r31, temp, "折叠区"), ids31, "n31")
+check(tp31.indexOf("!release bash /old/v0.1.0/publish.sh") < 0 && tp31.indexOf("| 旧表头 |") < 0, "较早助手回复的过时代码块与大表必须被折叠剥离")
+check(tp31.indexOf("（旧回复已折叠）") >= 0 && tp31.indexOf("最早需求：做平板端") >= 0, "较早用户原话应保留且旧助手回复标注已折叠")
+check(tp31.indexOf("3. 两种都要（推荐）") >= 0, "最近 8 条高保真窗口内的选项上下文必须完整保留")
+
+// 32. 边界回归：手工确认/例外放行发布不误写“已执行”；超长最近助手回复保留尾部编号选项；海量历史目标不挤掉当前活跃目标
+const r32 = temp + "/v2ctxedge"
+const _, _ = makeDir(r32)
+put(r32, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r32, { kind: "bind", role: "review", provider: "claude", model: "" })
+// 制造 120 个历史已完成目标，验证最新 active 目标绝不会被挤掉
+for gidx in 0..120 {
+    put(r32, { kind: "goal.propose", title: "历史目标编号" + String(gidx) + "用于测试目标块预算保护不会挤掉活跃任务", brief: "", refs: noRefs, autoStart: true, steps: [
+        { role: "dev", text: "历史步骤", needs: noNeeds }
+    ] })
+    const histSid = "S" + String(gidx + 1)
+    put(r32, ending(begin(r32, histSid, "step", "dev"), "done", "完成" + String(gidx)))
+}
+put(r32, { kind: "goal.propose", title: "当前最新活跃目标", brief: "", refs: noRefs, autoStart: true, steps: [
+    { role: "dev", text: "正在做的核心功能", needs: noNeeds }
+] })
+let longReply = "开篇结论：已查明问题原因。"
+for rep in 0..90 { longReply += "中间详细分析段落说明问题细节与排查记录。" }
+longReply += "\n请选择方案：\n1. 仅密码\n2. 仅密钥\n3. 尾部编号选项保底验证"
+put(r32, { kind: "message", role: "assistant", text: longReply })
+const m32 = put(r32, { kind: "message", role: "user", text: "3" })
+const ids32: string[] = ["M" + String(m32.event.seq)]
+const tp32 = buildTurnPrompt(load(r32, temp, "边界区"), ids32, "n32")
+check(tp32.indexOf("当前最新活跃目标") >= 0, "海量历史已完成目标不得挤掉当前活跃目标")
+check(tp32.indexOf("开篇结论：已查明问题原因") >= 0 && tp32.indexOf("3. 尾部编号选项保底验证") >= 0, "超长最近助手回复必须保留开头结论与尾部编号选项")
+
+const r33 = temp + "/v2relmanual"
+const _, _ = makeDir(r33)
+put(r33, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r33, { kind: "bind", role: "review", provider: "claude", model: "" })
+put(r33, { kind: "goal.propose", title: "手工发布校验", brief: "", refs: noRefs, autoStart: true, startRelease: true, steps: [
+    { role: "dev", text: "构建", needs: noNeeds },
+    { role: "release", text: "发布", needs: n0Only },
+    { role: "review", text: "核对", needs: n1Only }
+] })
+put(r33, ending(begin(r33, "S1", "step", "dev"), "done", "构建完毕"))
+put(r33, { kind: "step.accept", stepId: "S2", note: "用户已手工上传", override: false })
+const rev33End = JSON.parse(JSON.stringify(ending(begin(r33, "S3", "step", "review"), "done", "线上核对一致")))
+rev33End.verdict = "pass"
+rev33End.inputRevs = JSON.parse("{\"S2\":1}")
+put(r33, rev33End)
+const tp33 = buildTurnPrompt(load(r33, temp, "手工发布区"), noRefs, "n33")
+check(tp33.indexOf("由用户手工确认") >= 0 && tp33.indexOf("发布(S2)已执行") < 0, "手工确认的发布不得误标为自动已执行")
+
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

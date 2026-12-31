@@ -703,11 +703,16 @@ fn automationHardening(temp: string) {
     run("/bin/touch", ["-d", "2020-01-01 00:00:00", sibRef])
     mkdir(sibArtifact + "/s19")
     mkdir(sibArtifact + "/build")
+    mkdir(sibArtifact + "/logs")
+    mkdir(sibArtifact + "/tmp")
     save(sibArtifact + "/s19/publish.sh", "echo ok\n")
+    save(sibArtifact + "/s19/debug.log", "noisy log\n")
+    save(sibArtifact + "/logs/emulator.log", "emu log\n")
+    save(sibArtifact + "/tmp/scratch.tmp", "tmp\n")
     save(sibArtifact + "/.secret", "nope\n")
     save(sibArtifact + "/build/out.o", "obj\n")
     const sibCh = siblingChangedFiles(readDirs, sibRef, 24)
-    expect(sibCh.total == 1 && sibCh.files.length == 1 && sibCh.files[0] == "../app-spike/s19/publish.sh", "siblingChangedFiles 应仅统计同级目录合法产出文件并忽略隐藏文件与构建缓存")
+    expect(sibCh.total == 1 && sibCh.files.length == 1 && sibCh.files[0] == "../app-spike/s19/publish.sh", "siblingChangedFiles 应仅统计同级目录合法产出文件并忽略隐藏文件、日志、临时文件与构建缓存")
     put(sibRoot, { kind: "goal.propose", title: "无关主仓库任务", brief: "只改本仓库 README", refs: emptyArr, steps: [
         { role: "dev", text: "更新文档", needs: noNeedArr }
     ] })
