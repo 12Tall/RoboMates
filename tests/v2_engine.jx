@@ -1,11 +1,12 @@
 // 在项目根目录运行 jx run tests/v2_engine.jx。仅调用临时目录里的离线替身。
+import { fromCode } from "std.ascii"
 import { makeDir, readText, writeTextNew } from "std.fs"
 import { getEnv, processId, runProcess } from "std.os"
 import { monotonicNanos } from "std.time"
 import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithCapsDirs, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
-import { snapshotTree, changedFiles, changedFilesCount, judgeStep } from "../src/v2/evidence"
+import { snapshotTree, changedFiles, changedFilesCount, judgeStep, siblingChangedFiles } from "../src/v2/evidence"
 import { spawnAttempt, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
-import { collectIntakeReadDirs, pump, stepOnce } from "../src/v2/engine"
+import { collectIntakeReadDirs, collectStepSiblingDirs, pump, stepOnce } from "../src/v2/engine"
 import { executeInput } from "../src/v2/command"
 import { cards } from "../src/v2/notice"
 import { nextActions } from "../src/v2/policy"
@@ -695,6 +696,31 @@ fn automationHardening(temp: string) {
     expect(JSON.stringify(inSpecNoTools.argv).indexOf("\"--add-dir\"") < 0, "缺少 --tools 能力时不得附加 --add-dir")
     const devSpecDirs = buildArgsWithCapsDirs("claude", "", "dev", noGrants, "/tmp/p.txt", "auto", capsAll, readDirs)
     expect(JSON.stringify(devSpecDirs.argv).indexOf("\"--add-dir\"") < 0, "非 intake 角色不应自动附加 intake 的 --add-dir")
+
+    // 同级产物目录只读变更统计（跳过隐藏文件与构建缓存，输出 ../<dir>/<rel>）
+    const sibRef = sibWork + "/spec.ref"
+    save(sibRef, "ref\n")
+    run("/bin/touch", ["-d", "2020-01-01 00:00:00", sibRef])
+    mkdir(sibArtifact + "/s19")
+    mkdir(sibArtifact + "/build")
+    save(sibArtifact + "/s19/publish.sh", "echo ok\n")
+    save(sibArtifact + "/.secret", "nope\n")
+    save(sibArtifact + "/build/out.o", "obj\n")
+    const sibCh = siblingChangedFiles(readDirs, sibRef, 24)
+    expect(sibCh.total == 1 && sibCh.files.length == 1 && sibCh.files[0] == "../app-spike/s19/publish.sh", "siblingChangedFiles 应仅统计同级目录合法产出文件并忽略隐藏文件与构建缓存")
+    put(sibRoot, { kind: "goal.propose", title: "无关主仓库任务", brief: "只改本仓库 README", refs: emptyArr, steps: [
+        { role: "dev", text: "更新文档", needs: noNeedArr }
+    ] })
+    const sibDb2 = load(sibRoot, sibWork, "同级测试")
+    expect(collectStepSiblingDirs(sibDb2, sibDb2.steps.S1, "").length == 1, "当前目标关联的同级目录应能被 collectStepSiblingDirs 识别")
+    expect(collectStepSiblingDirs(sibDb2, sibDb2.steps.S2, "").length == 0, "无关目标不得继承其他目标的同级目录改动归因")
+
+    // sampleAttempt 过滤 ANSI 转义码、代码块围栏、纯标点噪声与 RBM 尾行
+    const smDir = temp + "/sample_clean"
+    mkdir(smDir)
+    save(smDir + "/err.txt", fromCode(27) + "[32m正在编译 arm64 测试包" + fromCode(27) + "[0m\n```\n---\n{}\nRBM-xyz {\"status\":\"done\"}\n")
+    const smRes = sampleAttempt(smDir)
+    expect(smRes.lastLine == "正在编译 arm64 测试包", "sampleAttempt 应剥离 ANSI 并跳过围栏与标点噪声行，实际：" + smRes.lastLine)
 
     // 端到端执行单步 release.command（无全局 !release，授权一次即跑通）
     const relWork = temp + "/steprel"

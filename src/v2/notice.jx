@@ -707,6 +707,33 @@ fn filesLine(db, goalId: string): string {
     return out
 }
 
+fn extractUrls(text: string, maxUrls: i32): string[] {
+    const out: string[] = []
+    if blank(text) || maxUrls <= 0 { return out }
+    const seen = JSON.parse("{}")
+    const stops = " \t\r\n\"'<>()[]{}|`，。；：、）】》"
+    const trail = ".,;:!?"
+    const schemes: string[] = ["https://", "http://"]
+    for si in 0..schemes.length {
+        const pref = schemes[si]
+        let pos = 0
+        while pos < text.length && out.length < maxUrls {
+            const hit = text.slice(pos, text.length).indexOf(pref)
+            if hit < 0 { break }
+            const start = pos + hit
+            let end = start + pref.length
+            while end < text.length && stops.indexOf(text[end]) < 0 { end += 1 }
+            while end > start + pref.length && trail.indexOf(text[end - 1]) >= 0 { end -= 1 }
+            pos = end > start ? end : start + pref.length
+            const url = text.slice(start, end)
+            if url.length <= pref.length + 2 || JSON.has(seen, url) { continue }
+            seen[url] = true
+            out.push(url)
+        }
+    }
+    return out
+}
+
 export fn goalReport(db, goalId: string): string {
     if goalDoneKey(db, goalId) == "" { return "" }
     const g = db.goals[goalId]
@@ -773,12 +800,37 @@ export fn goalReport(db, goalId: string): string {
     const files = filesLine(db, goalId)
     if files != "" { out += files + "\n" }
     if result == "" { result = fallback }
-    if result != "" { out += "最终成果：\n" + indent(clip(result, 16, 2000, "输入 res " + mainStepId + " 切入详情查看全文")) }
+    if result != "" { out += "最终成果：\n" + indent(clip(result, 16, 2000, "按 Ctrl+O 或输入 res " + mainStepId + " 查看全文")) }
+
+    // 若最终交付正文含网址（如 GitHub Release 下载链接）但摘要未写出，自动把链接提炼到汇报里避免用户找不到。
+    let bodyPool = ""
+    const checkIds: string[] = []
+    if lastStepId != "" { checkIds.push(lastStepId) }
+    if mainStepId != "" && mainStepId != lastStepId { checkIds.push(mainStepId) }
+    for ci in 0..checkIds.length {
+        const cs = db.steps[checkIds[ci]]
+        if cs != null && cs.lastAttemptId != "" && JSON.has(db.attempts, cs.lastAttemptId) {
+            bodyPool += "\n" + resultBody(copy(db.attempts[cs.lastAttemptId]), "")
+        }
+    }
+    const foundUrls = extractUrls(bodyPool, 3)
+    const extraUrls: string[] = []
+    for ui in 0..foundUrls.length {
+        if result.indexOf(foundUrls[ui]) < 0 { extraUrls.push(foundUrls[ui]) }
+    }
+    if extraUrls.length > 0 {
+        let uline = ""
+        for ui in 0..extraUrls.length {
+            if ui > 0 { uline += "\n" }
+            uline += extraUrls[ui]
+        }
+        out += "相关链接：\n" + indent(uline)
+    }
 
     let next = ""
     next += "  · 继续下一项或接着优化：直接输入文字告诉宫廷胡萝卜（会自动承接本次成果）\n"
     if mainStepId != "" {
-        next += "  · 查看完整产出详情：输入 res " + mainStepId + "（全屏查看，按 Esc 返回）\n"
+        next += "  · 查看完整交付说明（含链接、安装步骤与详情）：按 Ctrl+O 或输入 res " + mainStepId + "（按 Esc 返回）\n"
     }
     if overridden != "" {
         next += "  · 若需返工处理放行项：输入 /no " + overridden + " <修改原因>\n"

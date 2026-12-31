@@ -406,8 +406,8 @@ def run_tests(rbm: str, parent=None) -> int:
             wait_for(master, "S7".encode("utf-8"), 2.0)
             read_all(master, 0.25)
             os.write(master, b"/log S7\r")
-            log_open = wait_for(master, "LIVE_LOG_INIT".encode("utf-8"), 2.5)
-            assert "实时跟随".encode("utf-8") in log_open, f"Running step /log did not show live follow indicator:\n{log_open.decode('utf-8', 'replace')}"
+            log_open = wait_for(master, "实时跟随".encode("utf-8"), 2.5)
+            assert b"LIVE_LOG_INIT" in log_open, f"Running step /log did not show initial log content:\n{log_open.decode('utf-8', 'replace')}"
             # Append a new line while STILL inside /log detail view -> must stream live without leaving detail!
             with open(live_out, "a", encoding="utf-8") as f:
                 f.write("LIVE_LOG_STREAM_2\n")

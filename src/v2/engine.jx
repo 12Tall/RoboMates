@@ -5,11 +5,11 @@ import { utf8Length } from "std.unicode"
 import { detectProviders } from "../doctor"
 import { append, load, refresh } from "./log"
 import { effectiveBinding } from "./model"
-import { canStart, constraintMessage, defaultAfter, effectiveStepBinding, expectedReleaseTree, hasReviewAfter, nextActions, releaseCommand, stepStamp, whole } from "./policy"
+import { canStart, constraintMessage, defaultAfter, effectiveStepBinding, expectedReleaseTree, hasPendingTurn, hasReviewAfter, nextActions, releaseCommand, stepStamp, whole } from "./policy"
 import { makeNonce, parseTail, validateTurnSchema } from "./protocol"
 import { buildStepPrompt, buildTurnPrompt } from "./prompts"
 import { buildArgsAuto, buildArgsAutoWithDirs, grantEffectWith, invalidateProviderCaps } from "./adapters"
-import { changedFiles, judgeStep, snapshotTree } from "./evidence"
+import { changedFiles, judgeStep, siblingChangedFiles, snapshotTree } from "./evidence"
 import { surveyWorkspaceEnv } from "./env"
 import { isAlive, isStoppedMark, readExit, readFileTail, spawnAttempt, stopAttempt } from "./worker"
 
@@ -448,6 +448,20 @@ fn finish(db, a, code: i32, notices: string[]) {
     event.permRequest = result.permRequest
     event.note = result.note
 
+    // 若当前工作区无未提交改动，且本步骤属于产出型角色，仅针对本目标/本步骤明确涉及的同级产物目录只读统计更新文件。
+    let sibChangedCount = 0
+    if a.kind == "step" && event.changes != null && whole(event.changes.total) <= 0 &&
+       (step.role == "dev" || step.role == "automation" || step.role == "knowledge" || step.role == "architect" || step.role == "design" || step.role == "plan") {
+        const sibDirs = collectStepSiblingDirs(db, step, raw)
+        if sibDirs.length > 0 && a.dir != "" {
+            const sibChanges = siblingChangedFiles(sibDirs, a.dir + "/spec.json", 24)
+            if whole(sibChanges.total) > 0 {
+                event.changes = sibChanges
+                sibChangedCount = whole(sibChanges.total)
+            }
+        }
+    }
+
     // 引擎层安全放宽（不改 judgeStep 严格语义，不伪造 verified）：
     // 1. dev 重试时沿用本版首次基线，避免首次已改代码导致重试被误判“没有代码变更”。
     // 2. dev/automation 退出码 0 但漏写尾行（或非 Git 无法比对），若确有下游 review 把关，标为 reported 继续推进。
@@ -472,9 +486,11 @@ fn finish(db, a, code: i32, notices: string[]) {
             event.outcome = "done"
             event.level = "reported"
             event.askText = ""
-            event.note = (a.treeBefore == "" || tree == "")
-                ? "非 Git 工作区无法自动统计改动，交由下游审核确认"
-                : "未检测到当前工作区未提交改动（可能已提交或在其他目录），交由下游审核确认"
+            event.note = sibChangedCount > 0
+                ? "检测到同级产物目录更新 " + String(sibChangedCount) + " 个文件，交由下游审核确认"
+                : ((a.treeBefore == "" || tree == "")
+                    ? "非 Git 工作区无法自动统计改动，交由下游审核确认"
+                    : "未检测到当前工作区未提交改动（可能已提交或在其他目录），交由下游审核确认")
         } else if step.role == "test" && hasRev && tail.found && tail.valid && tail.data != null && field(tail.data, "verdict") == "pass" {
             event.outcome = "done"
             event.level = "reported"
@@ -540,39 +556,11 @@ fn recover(db, notices: string[]) {
     }
 }
 
-// 从当前工作区最近步骤成果、目标说明和用户消息中提取经白名单校验的同级产物目录（如 ../robotou-android-spike），
-// 仅用于只读 intake 的 --add-dir，严格排除 HOME 自身、隐藏目录（.ssh/.config 等）和符号链接越狱。
-export fn collectIntakeReadDirs(db): string[] {
+// 从指定文本语料中提取经白名单校验的同级产物目录（如 ../robotou-android-spike），
+// 严格排除 HOME 自身、隐藏目录（.ssh/.config 等）和符号链接越狱。
+fn extractValidatedSiblingDirs(db, corpus: string): string[] {
     const out: string[] = []
-    if db.cwd == "" { return out }
-    let corpus = ""
-    let si = db.stepIds.length - 1
-    let scanned = 0
-    while si >= 0 && scanned < 12 {
-        const s = db.steps[db.stepIds[si]]
-        if s != null && !blank(String(s.lastResult)) { corpus += " " + String(s.lastResult) }
-        si -= 1
-        scanned += 1
-    }
-    let gi = db.goalIds.length - 1
-    let gscan = 0
-    while gi >= 0 && gscan < 6 {
-        const g = db.goals[db.goalIds[gi]]
-        if g != null && !blank(String(g.brief)) { corpus += " " + String(g.brief) }
-        gi -= 1
-        gscan += 1
-    }
-    let mi = db.messages.length - 1
-    let mscan = 0
-    while mi >= 0 && mscan < 6 {
-        const m = JSON.parse(db.messages[mi])
-        if m != null && m.role == "user" && !blank(String(m.text)) {
-            corpus += " " + String(m.text)
-            mscan += 1
-        }
-        mi -= 1
-    }
-    if corpus.indexOf("/") < 0 { return out }
+    if db.cwd == "" || corpus.indexOf("/") < 0 { return out }
     ensureDir(db.root + "/tmp")
     const baseFile = db.root + "/tmp/intake-base-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
     const baseScript =
@@ -657,6 +645,62 @@ export fn collectIntakeReadDirs(db): string[] {
     return out
 }
 
+// 从当前工作区最近步骤成果、目标说明和用户消息中提取经白名单校验的同级产物目录，仅用于只读 intake 的 --add-dir。
+export fn collectIntakeReadDirs(db): string[] {
+    if db.cwd == "" { const empty: string[] = []; return empty }
+    let corpus = ""
+    let si = db.stepIds.length - 1
+    let scanned = 0
+    while si >= 0 && scanned < 12 {
+        const s = db.steps[db.stepIds[si]]
+        if s != null && !blank(String(s.lastResult)) { corpus += " " + String(s.lastResult) }
+        si -= 1
+        scanned += 1
+    }
+    let gi = db.goalIds.length - 1
+    let gscan = 0
+    while gi >= 0 && gscan < 6 {
+        const g = db.goals[db.goalIds[gi]]
+        if g != null && !blank(String(g.brief)) { corpus += " " + String(g.brief) }
+        gi -= 1
+        gscan += 1
+    }
+    let mi = db.messages.length - 1
+    let mscan = 0
+    while mi >= 0 && mscan < 6 {
+        const m = JSON.parse(db.messages[mi])
+        if m != null && m.role == "user" && !blank(String(m.text)) {
+            corpus += " " + String(m.text)
+            mscan += 1
+        }
+        mi -= 1
+    }
+    return extractValidatedSiblingDirs(db, corpus)
+}
+
+// 仅从当前步骤及其所属目标（含其承接的前序目标说明与本步输出）提取同级产物目录，防止把无关目标的外部修改归因到当前步骤。
+export fn collectStepSiblingDirs(db, step, rawOut: string): string[] {
+    if db.cwd == "" || step == null { const empty: string[] = []; return empty }
+    let corpus = String(step.text)
+    if !blank(rawOut) {
+        corpus += " " + (rawOut.length > 16384 ? rawOut.slice(rawOut.length - 16384, rawOut.length) : rawOut)
+    }
+    if JSON.has(db.goals, step.goalId) {
+        const g = db.goals[step.goalId]
+        if !blank(String(g.title)) { corpus += " " + String(g.title) }
+        if !blank(String(g.brief)) { corpus += " " + String(g.brief) }
+        for i in 0..g.stepIds.length {
+            const gs = db.steps[g.stepIds[i]]
+            if gs != null && !blank(String(gs.lastResult)) { corpus += " " + String(gs.lastResult) }
+        }
+        if JSON.has(g, "after") && String(g.after) != "" && JSON.has(db.goals, String(g.after)) {
+            const pg = db.goals[String(g.after)]
+            if pg != null && !blank(String(pg.brief)) { corpus += " " + String(pg.brief) }
+        }
+    }
+    return extractValidatedSiblingDirs(db, corpus)
+}
+
 fn prepare(db, a) {
     const file = a.dir + "/prompt.txt"
     if a.kind == "verify" || a.kind == "release" {
@@ -692,11 +736,16 @@ fn start(db, action, notices: string[]) {
     if kind == "turn" {
         for i in 0..action.msgIds.length { ids.push(action.msgIds[i]) }
     } else {
+        refresh(db)
+        if hasPendingTurn(db) { return }
         if !canStart(db, stepId).ok { return }
         role = db.steps[stepId].role
         if role == "release" { kind = "release" }
         try { before = snapshotTree(db.cwd, db.root + "/tmp") }
         catch (err) { snapErr = String(err) }
+        // 快照期间若有新用户消息到达，先让总管回复再决定是否启动本步，关闭竞态窗口。
+        refresh(db)
+        if hasPendingTurn(db) { return }
     }
     let binding = kind == "step" ? effectiveStepBinding(db, db.steps[stepId]) : effectiveBinding(db, role)
     if kind == "turn" && ids.length > 0 && JSON.has(db.turnRetries, ids[0]) && whole(db.turnRetries[ids[0]]) >= 1 && db.config.fallback != "" {

@@ -159,7 +159,7 @@ export fn sampleAttempt(attemptDir: string) {
         "d=$1; out=$d/out.txt; err=$d/err.txt\n" +
         "if command -v python3 >/dev/null 2>&1; then\n" +
         "  python3 -c \"\n" +
-        "import os, sys, time\n" +
+        "import os, re, sys, time\n" +
         "d, dst = sys.argv[1], sys.argv[2]\n" +
         "out, err = os.path.join(d,'out.txt'), os.path.join(d,'err.txt')\n" +
         "os_sz = os.path.getsize(out) if os.path.isfile(out) else 0\n" +
@@ -169,14 +169,18 @@ export fn sampleAttempt(attemptDir: string) {
         "lm = max(om, em)\n" +
         "idle = max(0, int((time.time_ns() - lm) // 1000000000)) if lm > 0 else 0\n" +
         "src = out if (om > em and os_sz > 0) else (err if es_sz > 0 else (out if os_sz > 0 else ''))\n" +
+        "ansi_re = re.compile(chr(27) + r'\\[[0-?]*[ -/]*[@-~]|' + chr(27) + r'\\][^' + chr(7) + chr(27) + r']*(?:' + chr(7) + '|' + chr(27) + chr(92) + chr(92) + ')')\n" +
+        "noise_chars = set(' \\t' + chr(96) + '~-=_|*+#[]{}()<>:;,./' + chr(92))\n" +
         "last = ''\n" +
         "if src:\n" +
         "  with open(src, 'rb') as f:\n" +
-        "    f.seek(max(0, os.path.getsize(src) - 4096))\n" +
+        "    f.seek(max(0, os.path.getsize(src) - 6144))\n" +
         "    txt = f.read().replace(b'\\x00', b'').decode('utf-8', 'replace').replace('\\r', '\\n')\n" +
         "    for ln in reversed(txt.splitlines()):\n" +
-        "      s = ln.strip()\n" +
-        "      if s and not s.startswith('RBM-'): last = s[:120]; break\n" +
+        "      s = ansi_re.sub('', ln).strip()\n" +
+        "      if not s or s.startswith('RBM-') or s.startswith(chr(96)*3) or all(c in noise_chars for c in s): continue\n" +
+        "      last = ' '.join(s.split())[:120]\n" +
+        "      break\n" +
         "with open(dst, 'w', encoding='utf-8') as w:\n" +
         "  w.write(f'{os_sz}\\n{es_sz}\\n{idle}\\n{last}\\n')\n" +
         "\" \"$d\" \"$2\"\n" +
@@ -190,7 +194,7 @@ export fn sampleAttempt(attemptDir: string) {
         "src=\"$err\"; [ \"$om\" -gt \"$em\" ] && [ \"$os\" -gt 0 ] && src=\"$out\"\n" +
         "[ ! -s \"$src\" ] && [ -s \"$out\" ] && src=\"$out\"\n" +
         "last=\"\"\n" +
-        "if [ -s \"$src\" ]; then last=$(tail -c 4096 \"$src\" | tr -d '\\000' | (iconv -f UTF-8 -t UTF-8 -c || true) | tr '\\r' '\\n' | awk 'NF && $0 !~ /^RBM-/ {line=$0} END{print line}' | head -c 160 | (iconv -f UTF-8 -t UTF-8 -c || true)); fi\n" +
+        "if [ -s \"$src\" ]; then last=$(tail -c 6144 \"$src\" | tr -d '\\000' | (iconv -f UTF-8 -t UTF-8 -c || true) | tr '\\r' '\\n' | awk 'NF && $0 !~ /^RBM-/ && $0 !~ /^[[:space:]\\140~=_|*+#{}\\[\\]()<>:;,./-]+$/ {line=$0} END{print line}' | head -c 160 | (iconv -f UTF-8 -t UTF-8 -c || true)); fi\n" +
         "printf '%s\\n%s\\n%s\\n%s\\n' \"$os\" \"$es\" \"$idle\" \"$last\" > \"$2\""
     const code, err = runProcess("/bin/bash", ["-c", script, "sample", attemptDir, tmp])
     if err != null {

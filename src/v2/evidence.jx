@@ -108,6 +108,60 @@ export fn changedFiles(cwd: string, treeBefore: string, treeAfter: string, limit
     return { total, files, added, deleted }
 }
 
+// 当当前工作区无未提交改动时，只读扫描已放行的同级产物目录中比 refFile（spec.json）更新的普通文件，
+// 跳过隐藏目录与常见构建缓存，以 ../<目录名>/<相对路径> 展示真实产出文件，不越界也不伪造 Git 快照。
+export fn siblingChangedFiles(sibDirs: string[], refFile: string, limit: i32) {
+    const emptyFiles: string[] = []
+    const none = { total: 0, files: emptyFiles, added: 0, deleted: 0 }
+    if sibDirs.length == 0 || refFile == "" || limit <= 0 { return none }
+    const path = "/tmp/rbm-sibdiff-" + String(processId()) + "-" + String(monotonicNanos())
+    const script =
+        "exec 2>/dev/null; set -C; umask 077\n" +
+        "ref=$1; lim=$2; out=$3; shift 3\n" +
+        "test -f \"$ref\" || exit 1\n" +
+        "tmp=\"$out.raw\"\n" +
+        ": > \"$tmp\"\n" +
+        "for d in \"$@\"; do\n" +
+        "  case \"$d\" in /*) ;; *) continue ;; esac\n" +
+        "  [ -d \"$d\" ] || continue\n" +
+        "  base=$(/usr/bin/basename -- \"$d\" 2>/dev/null || basename -- \"$d\" 2>/dev/null || true)\n" +
+        "  case \"$base\" in \"\"|.*) continue ;; esac\n" +
+        "  /usr/bin/find \"$d\" -maxdepth 5 \\( -name '.*' -o -name build -o -name node_modules -o -name target -o -name __pycache__ -o -name dist \\) -prune -o -type f -newer \"$ref\" -print | while IFS= read -r f; do\n" +
+        "    rel=${f#\"$d/\"}\n" +
+        "    [ -n \"$rel\" ] && [ \"$rel\" != \"$f\" ] && printf '../%s/%s\\n' \"$base\" \"$rel\"\n" +
+        "  done >> \"$tmp\"\n" +
+        "done\n" +
+        "sorted=\"$out.sorted\"\n" +
+        "/usr/bin/sort -u \"$tmp\" > \"$sorted\" || true\n" +
+        "total=$(/usr/bin/wc -l < \"$sorted\" | /usr/bin/tr -d ' ')\n" +
+        "/usr/bin/head -n \"$lim\" \"$sorted\" > \"$out\"\n" +
+        "printf '%s\\n' \"${total:-0}\" >> \"$out\"\n" +
+        "/bin/rm -f -- \"$tmp\" \"$sorted\"\n"
+    const argv: string[] = ["-c", script, "sibdiff", refFile, String(limit), path]
+    for i in 0..sibDirs.length {
+        if i >= 3 { break }
+        argv.push(sibDirs[i])
+    }
+    const code, err = runProcess("/bin/bash", argv)
+    if err != null {
+        const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+        return none
+    }
+    const raw, rerr = readText(path, 1048576)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", path])
+    if rerr != null { return none }
+    if code != 0 { return none }
+    const lines = split(raw, "\n")
+    if lines.length < 2 { return none }
+    const total = parseIntSafe(lines[lines.length - 2])
+    if total <= 0 { return none }
+    const files: string[] = []
+    for i in 0..(lines.length - 2) {
+        if lines[i] != "" { files.push(lines[i]) }
+    }
+    return { total, files, added: 0, deleted: 0 }
+}
+
 // 为只读审核角色提取上下游树之间的代码 diff 摘要，严格清洗非法 UTF-8 字节避免 readText 拒绝整段内容。
 export fn diffExcerpt(cwd: string, treeBefore: string, treeAfter: string, maxChars: i32): string {
     if treeBefore == "" || treeAfter == "" || treeBefore == treeAfter { return "" }

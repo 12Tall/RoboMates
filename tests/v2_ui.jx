@@ -9,7 +9,7 @@ import { detectVerifyCandidate, executeInput, executeSeen, executeSeenStrict } f
 import { append, load } from "../src/v2/log"
 import { migrateV1 } from "../src/v2/migrate"
 import { cards, goalDoneKey, goalReport, stepReport } from "../src/v2/notice"
-import { activeConstraints, nextActions, reworkTargets, whole } from "../src/v2/policy"
+import { activeConstraints, nextActions, parseMs, reworkTargets, stallReasons, whole } from "../src/v2/policy"
 import { buildStepPrompt, buildTurnPrompt } from "../src/v2/prompts"
 import { clampDisp, dispWidth, renderCard, renderEventNotice, renderHistory, renderMarkdown, renderMarkdownCols, renderPlanDetail } from "../src/v2/render"
 import { bottomStatusLine, collectHeartbeats, directAnswer, flushNewEvents, hasPreTyped, quickChoice } from "../src/v2/ui"
@@ -888,5 +888,74 @@ check(standCards.length == 1, "独立检查失败应生成确认卡片")
 const sc26 = JSON.parse(standCards[0])
 check(sc26.body.indexOf("未修复前直接重查结果可能相同") >= 0, "无上游可返工时应提示先修复再重查")
 check(sc26.choices.length >= 2 && sc26.choices[0].line.indexOf("/res S1") == 0 && sc26.choices[1].line.indexOf("/retry S1") == 0, "无上游可返工时选项 1 应为查看详情，选项 2 为修复后再查")
+
+// 27. 目标完成汇报自动提取正文关键下载链接 + Ctrl+O 提示 + plan 提示词规范
+const r27 = temp + "/v2urls"
+const _, _ = makeDir(r27)
+put(r27, { kind: "bind", role: "plan", provider: "claude", model: "" })
+put(r27, { kind: "bind", role: "review", provider: "claude", model: "" })
+put(r27, { kind: "goal.propose", title: "发布核对", brief: "核对下载页", refs: noRefs, autoStart: true, steps: [
+    { role: "plan", text: "排查并明确方案", needs: noNeeds },
+    { role: "review", text: "核对线上发布页", needs: n0Only }
+] })
+const planPrompt27 = buildStepPrompt(load(r27, temp, "链接区"), "S1", "n27")
+check(planPrompt27.indexOf("直接把完整链接或路径写进 summary") >= 0 && planPrompt27.indexOf("排查前置确认") >= 0, "plan 提示词应包含关键链接摘要规范与关键选型提问规范")
+put(r27, ending(begin(r27, "S1", "step", "plan"), "done", "排查完成"))
+const out27 = r27 + "/s2_out.txt"
+const _, _ = runProcess("/bin/sh", ["-c", "printf '发布页核对通过：\\n下载页：https://github.com/12Tall/robotou/releases/tag/v0.1.0\\nRBM-n27 {\"status\":\"done\",\"verdict\":\"pass\",\"summary\":\"已给出下载链接和安装步骤\"}\\n' > \"$1\"", "mk", out27])
+const s2Start27 = put(r27, { kind: "attempt.start", kindTag: "step", stepId: "S2", msgIds: noRefs, nonce: "n27", provider: "claude", model: "", role: "review", dir: r27, outFile: out27, errFile: r27 + "/e.txt", treeBefore: "" })
+const s2Aid27 = "A" + String(s2Start27.event.seq)
+const s2End27 = JSON.parse(JSON.stringify(ending(s2Aid27, "done", "已给出下载链接和安装步骤")))
+s2End27.verdict = "pass"
+s2End27.inputRevs = JSON.parse("{\"S1\":1}")
+put(r27, s2End27)
+const db27 = load(r27, temp, "链接区")
+const rep27 = goalReport(db27, db27.goalIds[0])
+check(rep27.indexOf("https://github.com/12Tall/robotou/releases/tag/v0.1.0") >= 0 && rep27.indexOf("相关链接") >= 0, "摘要遗漏网址时目标完成汇报应自动提炼正文中的下载链接")
+check(rep27.indexOf("Ctrl+O") >= 0, "目标完成汇报应提示按 Ctrl+O 查看完整交付说明")
+
+// 28. 总管处理用户新消息期间不抢跑新步骤，且 stallReasons 不误报停滞
+const r28 = temp + "/v2turnwait"
+const _, _ = makeDir(r28)
+put(r28, { kind: "bind", role: "intake", provider: "claude", model: "" })
+put(r28, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r28, { kind: "goal.propose", title: "修复 SSH", brief: "等补充", refs: noRefs, autoStart: true, steps: [
+    { role: "dev", text: "修改代码", needs: noNeeds }
+] })
+put(r28, { kind: "message", role: "user", text: "ssh 打不开，还有两个补充" })
+const db28Pending = load(r28, temp, "等待区")
+const acts28a = nextActions(db28Pending)
+check(acts28a.length == 1 && JSON.parse(acts28a[0]).kind == "turn", "有待处理用户消息时应先由总管回复，暂不抢跑新步骤")
+check(stallReasons(db28Pending).length == 0, "等待总管处理用户消息时不得误报停滞卡片")
+const t28Ids: string[] = [JSON.parse(db28Pending.messages[0]).id]
+const t28Start = put(r28, { kind: "attempt.start", kindTag: "turn", stepId: "", msgIds: t28Ids, nonce: "n28", provider: "claude", model: "", role: "intake", dir: r28, outFile: r28 + "/t.txt", errFile: r28 + "/te.txt", treeBefore: "" })
+const db28Running = load(r28, temp, "等待区")
+check(nextActions(db28Running).length == 0 && stallReasons(db28Running).length == 0, "总管思考回复期间不抢跑新步骤也不误报停滞")
+const t28End = JSON.parse(JSON.stringify(ending("A" + String(t28Start.event.seq), "done", "")))
+t28End.msgText = "收到补充"
+put(r28, t28End)
+const acts28After = nextActions(load(r28, temp, "等待区"))
+check(acts28After.length == 1 && JSON.parse(acts28After[0]).kind == "step" && JSON.parse(acts28After[0]).stepId == "S1", "总管回复完毕后应立即恢复调度排队步骤")
+
+// 29. 长步骤底栏展示最近一行有效进度，且心跳采用 1分/3分/6分 节奏并提示 Ctrl+O
+const r29 = temp + "/v2live"
+const _, _ = makeDir(r29)
+put(r29, { kind: "bind", role: "dev", provider: "codex", model: "" })
+put(r29, { kind: "goal.propose", title: "长任务", brief: "编译回归", refs: noRefs, autoStart: true, steps: [
+    { role: "dev", text: "跑模拟器回归", needs: noNeeds }
+] })
+const liveDir = r29 + "/att1"
+const _, _ = makeDir(liveDir)
+const _, _ = runProcess("/bin/sh", ["-c", "printf '正在运行 Android 16 模拟器回归测试\\n```\\n---\\nRBM-abc {}\\n' > \"$1/err.txt\"", "mk", liveDir])
+put(r29, { kind: "attempt.start", kindTag: "step", stepId: "S1", msgIds: noRefs, nonce: "n29", provider: "codex", model: "", role: "dev", dir: liveDir, outFile: liveDir + "/out.txt", errFile: liveDir + "/err.txt", treeBefore: "" })
+const db29 = load(r29, temp, "进度区")
+const st29 = parseMs(String(db29.attempts[db29.attemptIds[0]].startedAt))
+const bar29 = bottomStatusLine(db29, 120, st29 + i64(65000))
+check(bar29.indexOf("Android 16 模拟器回归测试") >= 0 && bar29.indexOf("Ctrl+O") >= 0, "底栏应过滤装饰行并展示最近一条真实进度与 Ctrl+O 提示")
+const hb29State = JSON.parse("{}")
+const hb29a = collectHeartbeats(db29, hb29State, parseMs(String(db29.attempts[db29.attemptIds[0]].startedAt)) + i64(65000), false)
+check(hb29a.indexOf("Android 16 模拟器回归测试") >= 0, "长步骤 1 分钟心跳应携带有效进度")
+const hb29b = collectHeartbeats(db29, hb29State, parseMs(String(db29.attempts[db29.attemptIds[0]].startedAt)) + i64(365000), false)
+check(hb29b != "" && hb29b.indexOf("Android 16 模拟器回归测试") >= 0, "长步骤超过 3 分钟后应按 3 分钟节奏持续给出进度心跳")
 
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

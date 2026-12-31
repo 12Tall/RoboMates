@@ -92,17 +92,22 @@ export fn bottomStatusLine(db, cols: i32, nowMs: i64): string {
             runningSteps += 1
             if runText == "" {
                 let extra = formatClock(sec)
+                let liveNote = ""
                 if a.dir != "" {
                     const sm = safeSample(String(a.dir))
                     const sz = formatBytes(sm.outBytes + sm.errBytes)
                     if sz != "" { extra += "·" + sz }
+                    if cols >= 72 && sm.lastLine != "" {
+                        const clipW = cols >= 120 ? 36 : 20
+                        liveNote = " · " + clampDisp(plain(sm.lastLine), clipW)
+                    }
                 }
                 if a.stepId != "" && JSON.has(db.steps, a.stepId) {
                     runningGoalId = String(db.steps[a.stepId].goalId)
                 }
                 let rwho = String(a.role)
                 try { rwho = String(member(String(a.role)).name) } catch (_) {}
-                runText = "▸" + rwho + "工作中 " + extra
+                runText = "▸" + rwho + "工作中 " + extra + liveNote
             }
         }
     }
@@ -169,7 +174,7 @@ export fn bottomStatusLine(db, cols: i32, nowMs: i64): string {
         else if blocker != "" { planPart += " · 等" + blocker + "做完" }
         else if g.state == "proposed" { planPart += " · 等你按1开始" }
         if db.held != null { planPart += " · ‖已暂停" }
-        hint = "输入 plan 看进度 · PgUp 翻记录"
+        hint = runningSteps > 0 ? "Ctrl+O 看实时日志 · plan 看进度" : "输入 plan 看进度 · PgUp 翻记录"
     } else if db.held != null {
         planPart += " · ‖已暂停"
     }
@@ -297,8 +302,7 @@ export fn collectHeartbeats(db, hbState, nowMs: i64, colored: bool): string {
             continue
         }
         let nextMark = 60
-        if prev >= 300 { nextMark = prev + 300 }
-        else if prev >= 180 { nextMark = 300 }
+        if prev >= 180 { nextMark = prev + 180 }
         else if prev >= 60 { nextMark = 180 }
         if sec < nextMark { continue }
         hbState[a.id] = nextMark
@@ -308,8 +312,14 @@ export fn collectHeartbeats(db, hbState, nowMs: i64, colored: bool): string {
         try { who = String(member(String(a.role)).name) } catch (_) {}
         let info = String(a.stepId) + " " + who + " 已工作 " + formatDuration(nowMs - st)
         if sz != "" { info += " · 输出 " + sz }
-        if sm.lastLine != "" { info += " · 最近：" + plain(sm.lastLine) }
-        else { info += " · 仍在处理中（log " + String(a.stepId) + " 看日志 / stop " + String(a.stepId) + " 停止）" }
+        if sm.lastLine != "" {
+            info += " · 最近：" + clampDisp(plain(sm.lastLine), 72)
+            if sm.idleSec >= 60 { info += "（已持续 " + formatDuration(i64(sm.idleSec) * 1000) + "，按 Ctrl+O 看实时日志）" }
+        } else if sm.idleSec >= 60 {
+            info += " · 输出静默 " + formatDuration(i64(sm.idleSec) * 1000) + "（可能正在编译/测试，Ctrl+O 看日志 / stop " + String(a.stepId) + " 停止）"
+        } else {
+            info += " · 仍在处理中（Ctrl+O 看实时日志 / stop " + String(a.stepId) + " 停止）"
+        }
         if colored { out += fromCode(27) + "[90m… " + info + fromCode(27) + "[0m\n" }
         else { out += "… " + info + "\n" }
     }

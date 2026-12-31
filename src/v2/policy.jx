@@ -665,6 +665,20 @@ export fn constraintMessage(db, ids: string[]) {
     return null
 }
 
+// 检查是否存在正在进行或待启动的对话轮次（turn），避免用户刚发补充消息时新步骤抢跑。
+export fn hasPendingTurn(db): bool {
+    for i in 0..db.attemptIds.length {
+        const a = db.attempts[db.attemptIds[i]]
+        if a.kind == "turn" && a.state == "running" { return true }
+    }
+    if db.held != null || resolveBinding(db, "intake").provider == "offline" { return false }
+    for i in 0..db.messages.length {
+        const m = JSON.parse(db.messages[i])
+        if m.role == "user" && !m.processed { return true }
+    }
+    return false
+}
+
 export fn nextActions(db): string[] {
     const out: string[] = []
     let turnBusy = false
@@ -672,6 +686,7 @@ export fn nextActions(db): string[] {
         const a = db.attempts[db.attemptIds[i]]
         if a.kind == "turn" && a.state == "running" { turnBusy = true }
     }
+    let turnPending = turnBusy
     if db.held == null && !turnBusy && resolveBinding(db, "intake").provider != "offline" {
         const msgIds: string[] = []
         for i in 0..db.messages.length {
@@ -683,7 +698,10 @@ export fn nextActions(db): string[] {
             }
             msgIds.push(m.id)
         }
-        if msgIds.length > 0 { out.push(JSON.stringify({ kind: "turn", msgIds })) }
+        if msgIds.length > 0 {
+            out.push(JSON.stringify({ kind: "turn", msgIds }))
+            turnPending = true
+        }
     }
     // 两个审核可能指向同一个前置，一轮只退回一次。
     const redone = JSON.parse("{}")
@@ -699,14 +717,18 @@ export fn nextActions(db): string[] {
             out.push(raw)
         }
     }
-    const planned: string[] = []
-    for i in 0..db.stepIds.length {
-        const stepId = db.stepIds[i]
-        if startCheck(db, stepId, planned) != "" { continue }
-        planned.push(stepId)
-        const useCommand = db.steps[stepId].role == "test" && db.config.verify != ""
-        const kind = useCommand ? "verify" : "step"
-        out.push(JSON.stringify({ kind, stepId }))
+    // 若总管正在处理用户新消息，稍等本轮回复结束再启动新的排队步骤，避免用户刚发补充意见时下游开发抢跑。
+    // 已在运行中的步骤不受影响。
+    if !turnPending {
+        const planned: string[] = []
+        for i in 0..db.stepIds.length {
+            const stepId = db.stepIds[i]
+            if startCheck(db, stepId, planned) != "" { continue }
+            planned.push(stepId)
+            const useCommand = db.steps[stepId].role == "test" && db.config.verify != ""
+            const kind = useCommand ? "verify" : "step"
+            out.push(JSON.stringify({ kind, stepId }))
+        }
     }
     return out
 }
@@ -735,8 +757,13 @@ export fn openAsks(db): string[] {
 export fn stallReasons(db): string[] {
     const out: string[] = []
     let anyRunning = false
+    let turnPending = false
     for i in 0..db.attemptIds.length {
-        if db.attempts[db.attemptIds[i]].state == "running" { anyRunning = true; break }
+        const a = db.attempts[db.attemptIds[i]]
+        if a.state == "running" {
+            anyRunning = true
+            if a.kind == "turn" { turnPending = true }
+        }
     }
     const asks = openAsks(db)
     const askMap = JSON.parse("{}")
@@ -745,6 +772,7 @@ export fn stallReasons(db): string[] {
     const actGoal = JSON.parse("{}")
     for i in 0..acts.length {
         const a = JSON.parse(acts[i])
+        if a.kind == "turn" { turnPending = true }
         const sid = JSON.has(a, "stepId") ? String(a.stepId) : ""
         if sid != "" && JSON.has(db.steps, sid) { actGoal[db.steps[sid].goalId] = true }
     }
@@ -775,7 +803,9 @@ export fn stallReasons(db): string[] {
                         }
                     } else if needsReady(db, s.id) {
                         const gate = canStart(db, s.id)
-                        if !gate.ok {
+                        if gate.ok && turnPending {
+                            normalQueue = true
+                        } else if !gate.ok {
                             if anyRunning && (gate.reason.indexOf("并行上限") >= 0 || gate.reason.indexOf("占用工作区") >= 0) {
                                 normalQueue = true
                             } else {

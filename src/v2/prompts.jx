@@ -442,18 +442,22 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
         }
         reworkHint = "\n可退回返工的上游步骤：" + listDesc + "。当 verdict=\"fail\" 时，请在 JSON 中准确填写 reworkTargets（例如 [\"" + reworkCands[0] + "\"]，可填多个），只填真正需要修改的步骤，避免系统退错人。"
     }
+    const summaryRule = "\n【摘要要求】JSON 中的 summary 是用户在屏幕上第一眼看到的核心汇报：若本次产出包含发布/下载网址（https://...）、安装包/产物路径或关键结论，必须直接把完整链接或路径写进 summary，严禁只写“已给出下载链接/详见正文”。"
+    const planAskRule = step.role == "plan"
+        ? "\n【排查前置确认】若排查发现影响后续开发方案的关键选型尚未由用户拍板（例如登录方式、目标范围、关键取舍），不要带着“待用户补充”直接 done，请用 status=\"question\" 并提供 2~4 个具体 options 让用户按数字键确认后再由开发执行。"
+        : ""
     const tailSpec = isReview
         ? "若缺少必要权限，可在最后单独一行输出：\n" +
           "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
           "否则全文最后单独一行必须输出（不要包裹在代码块里，且仅此一行以 RBM-" + nonce + " 开头）：\n" +
-          "RBM-" + nonce + " {\"status\":\"done|question|blocked\",\"verdict\":\"pass|fail\",\"summary\":\"一句话结论（可含关键要点）\",\"reworkTargets\":[],\"options\":[],\"request\":null}\n" +
-          "逐条对照目标、约束、代码 diff 与前置成果核查，任一未满足必须 verdict=\"fail\"。" + reworkHint
+          "RBM-" + nonce + " {\"status\":\"done|question|blocked\",\"verdict\":\"pass|fail\",\"summary\":\"一句话结论（含关键链接或交付路径）\",\"reworkTargets\":[],\"options\":[],\"request\":null}\n" +
+          "逐条对照目标、约束、代码 diff 与前置成果核查，任一未满足必须 verdict=\"fail\"。" + reworkHint + summaryRule
         : "若缺少命令/网络/写权限，不要直接放弃，请在最后单独一行输出：\n" +
           "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
           "若确需用户做方案决策，请【优先】提供 2~4 个简短具体选项让用户直接按数字键选择（免打字免回车），只在真正无法枚举、必须用户输入自由文本时才留空 options：\n" +
           "RBM-" + nonce + " {\"status\":\"question\",\"summary\":\"简明问题\",\"options\":[\"选项A\",\"选项B\"],\"request\":null}\n" +
           "否则在全文最后单独一行输出（不要包裹在代码块里，且仅此一行以 RBM-" + nonce + " 开头）：\n" +
-          "RBM-" + nonce + " {\"status\":\"done|blocked\",\"summary\":\"简明成果摘要或受阻原因\",\"request\":null}"
+          "RBM-" + nonce + " {\"status\":\"done|blocked\",\"summary\":\"简明成果摘要或受阻原因（含关键链接或产物路径）\",\"request\":null}" + planAskRule + summaryRule
 
     const chain = collectAncestors(db, step)
     const upRaw: string[] = []
