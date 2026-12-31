@@ -198,7 +198,7 @@ export fn validateTurnSchema(data): string {
         if !JSON.has(data, "steps") || data.steps == null || JSON.stringify(data.steps)[0] != "[" {
             return "Schema 校验失败：propose.steps 必须为数组"
         }
-        const stepAllowed: string[] = ["role", "text", "needs"]
+        const stepAllowed: string[] = ["role", "text", "needs", "command"]
         for i in 0..data.steps.length {
             const st = data.steps[i]
             if st == null || JSON.stringify(st)[0] != "{" { return "Schema 校验失败：steps[" + String(i) + "] 必须为对象" }
@@ -206,6 +206,8 @@ export fn validateTurnSchema(data): string {
             if sx.found { return "Schema 校验失败：steps[" + String(i) + "] 存在未声明字段 " + (sx.key == "" ? "\"\"" : sx.key) }
             if !JSON.has(st, "role") || !isJsonString(st.role) { return "Schema 校验失败：steps[" + String(i) + "].role 必须为字符串" }
             if !JSON.has(st, "text") || !isJsonString(st.text) { return "Schema 校验失败：steps[" + String(i) + "].text 必须为字符串" }
+            e = checkOptString(st, "command", "steps[" + String(i) + "].command")
+            if e != "" { return e }
             if JSON.has(st, "needs") && st.needs != null && JSON.stringify(st.needs)[0] != "[" {
                 return "Schema 校验失败：steps[" + String(i) + "].needs 必须为数组"
             }
@@ -243,10 +245,10 @@ export fn validateTurnSchema(data): string {
     return "不支持的对话动作 " + act
 }
 
-// 校验子智能体交回 JSON Schema：严格校验类型与枚举，允许 reason 兼容字段，拒绝未声明字段与非字符串注入。
+// 校验子智能体交回 JSON Schema：严格校验类型与枚举，允许 reason/reworkTargets 兼容字段，拒绝未声明字段与非字符串注入。
 export fn validateStepSchema(data): string {
     if data == null || JSON.stringify(data)[0] != "{" { return "Schema 校验失败：交回内容必须为 JSON 对象" }
-    const allowed: string[] = ["status", "verdict", "summary", "question", "reason", "options", "request"]
+    const allowed: string[] = ["status", "verdict", "summary", "question", "reason", "options", "reworkTargets", "request"]
     const extra = unknownKey(data, allowed)
     if extra.found { return "Schema 校验失败：交回 JSON 存在未声明字段 " + (extra.key == "" ? "\"\"" : extra.key) }
     const statuses: string[] = ["done", "question", "permission", "blocked"]
@@ -270,6 +272,12 @@ export fn validateStepSchema(data): string {
         if JSON.stringify(data.options)[0] != "[" { return "Schema 校验失败：options 必须为字符串数组" }
         for i in 0..data.options.length {
             if !isJsonString(data.options[i]) { return "Schema 校验失败：options[" + String(i) + "] 必须为字符串" }
+        }
+    }
+    if JSON.has(data, "reworkTargets") && data.reworkTargets != null {
+        if JSON.stringify(data.reworkTargets)[0] != "[" { return "Schema 校验失败：reworkTargets 必须为步骤编号字符串数组" }
+        for i in 0..data.reworkTargets.length {
+            if !isJsonString(data.reworkTargets[i]) { return "Schema 校验失败：reworkTargets[" + String(i) + "] 必须为字符串" }
         }
     }
     if JSON.has(data, "request") && data.request != null {

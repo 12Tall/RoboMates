@@ -1,5 +1,6 @@
+import { fromCode } from "std.ascii"
 import { split } from "std.string"
-import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, resolveBinding, stepStamp, whole } from "./policy"
+import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, releaseCommand, resolveBinding, stepStamp, whole } from "./policy"
 
 export fn emptyDb(v2root: string, cwd: string, title: string) {
     const roles: string[] = ["intake", "plan", "design", "dev", "test", "review", "release", "architect", "automation", "security", "knowledge"]
@@ -141,6 +142,16 @@ fn checkMessages(db, ids: string[], userOnly: bool) {
     }
 }
 
+fn checkReleaseCommandText(cmd: string) {
+    if cmd == "" { return }
+    if blank(cmd) { throw "发布命令不能为空白" }
+    if cmd.length > 4096 { throw "提议的发布命令过长（上限 4096 字符）" }
+    for c in 0..32 {
+        if cmd.indexOf(fromCode(c)) >= 0 { throw "提议的发布命令必须为单行且不得包含控制字符" }
+    }
+    if cmd.indexOf(fromCode(127)) >= 0 { throw "提议的发布命令不得包含控制字符" }
+}
+
 fn checkPropose(db, e) {
     if blank(field(e, "title")) { throw "目标标题不能为空" }
     const afterId = field(e, "after")
@@ -156,6 +167,11 @@ fn checkPropose(db, e) {
         const role = field(s, "role")
         if role == "intake" || !JSON.has(db.bindings, role) { throw label + "的角色无效：" + role }
         if blank(field(s, "text")) { throw label + "的内容不能为空" }
+        const stepCmd = field(s, "command")
+        if stepCmd != "" {
+            if role != "release" { throw label + "只有 release 步骤可附带提议命令" }
+            checkReleaseCommandText(stepCmd)
+        }
         const needs = copyList(s, "needs")
         const seen = JSON.parse("{}")
         for j in 0..needs.length {
@@ -227,7 +243,7 @@ fn checkEnd(db, e) {
     if field(e, "exit") != "0" { throw "退出码不为 0，不能判定为完成" }
     if field(e, "verdict") == "fail" { throw "结论为不通过，不能判定为完成" }
     if (a.kind == "verify" || a.kind == "release") && a.command != "" {
-        const current = a.kind == "verify" ? db.config.verify : db.config.release
+        const current = a.kind == "verify" ? db.config.verify : releaseCommand(db, stepOf(db, a.stepId))
         if a.command != current { throw "执行期间命令配置已更改，请核对并重试" }
     }
 }
@@ -302,7 +318,8 @@ fn checkResolve(db, e) {
         if goalOf(db, step.goalId).state != "active" { throw "目标 " + step.goalId + " 尚未启动或已结束" }
         if !needsReady(db, step.id) { throw "前置步骤尚未完成或已失效" }
         const scope = field(e, "scope")
-        if scope != "" && scope != "step" && scope != "goal" { throw "授权作用范围可用 step 或 goal" }
+        if scope == "goal" { throw "发布步骤只能单步授权，不能按目标批量放行" }
+        if scope != "" && scope != "step" { throw "发布步骤仅支持单步授权" }
         checkGrant(grantText(step, e))
         return
     }
@@ -471,7 +488,8 @@ fn applyPropose(db, e, seq: i32, at: string) {
         for j in 0..wanted.length { needs.push(ids[whole(wanted[j])]) }
         const grants: string[] = []
         const id = ids[i]
-        db.steps[id] = { id, goalId, role: field(s, "role"), text: field(s, "text"), needs, rev: 1, state: "queued", held: null, ask: null, grants,
+        const releaseCmd = field(s, "role") == "release" ? field(s, "command") : ""
+        db.steps[id] = { id, goalId, role: field(s, "role"), text: field(s, "text"), releaseCmd, needs, rev: 1, state: "queued", held: null, ask: null, grants,
             evidence: null, lastAttemptId: "", lastResult: "", redoCount: 0, autoFallback: false, stick: null, version: String(seq) }
         db.stepIds.push(id)
     }
@@ -510,7 +528,7 @@ fn applyStart(db, e, seq: i32, at: string) {
     const kindTag = field(e, "kindTag")
     let cmdSnap = field(e, "command")
     if cmdSnap == "" && kindTag == "verify" { cmdSnap = String(db.config.verify) }
-    if cmdSnap == "" && kindTag == "release" { cmdSnap = String(db.config.release) }
+    if cmdSnap == "" && kindTag == "release" && stepId != "" { cmdSnap = releaseCommand(db, stepOf(db, stepId)) }
     // inputRevs 记录启动时的前置版本，执行期间前置返工也能识别。
     db.attempts[id] = { id, kind: kindTag, stepId, msgIds: copyList(e, "msgIds"), rev, nonce: field(e, "nonce"),
         provider: field(e, "provider"), model: field(e, "model"), role: field(e, "role"), dir: field(e, "dir"), state: "running", exit: -1,
@@ -542,7 +560,8 @@ fn makeAsk(e, attemptId: string) {
     let kind = outcome
     if outcome == "failed" || outcome == "blocked" { kind = "failure" }
     const options = kind == "question" ? copyList(e, "options") : copyList(JSON.parse("{}"), "options")
-    return plain({ kind, text, options, request: null, attemptId })
+    const reworkTargets = kind == "review_fail" ? copyList(e, "reworkTargets") : copyList(JSON.parse("{}"), "reworkTargets")
+    return plain({ kind, text, options, reworkTargets, request: null, attemptId })
 }
 
 fn applyEnd(db, e, seq: i32, at: string) {
@@ -665,13 +684,13 @@ fn applyResolve(db, e) {
         const parsedGrant = JSON.parse(grantText(step, e))
         if parsedGrant.kind == "release" {
             parsedGrant.rev = whole(step.rev)
-            parsedGrant.command = String(db.config.release)
+            parsedGrant.command = releaseCommand(db, step)
             parsedGrant.inputRevs = currentRevs(db, step)
             parsedGrant.tree = expectedReleaseTree(db, step)
         }
         const grant = JSON.stringify(parsedGrant)
         addGrant(step, grant)
-        if field(e, "scope") == "goal" {
+        if field(e, "scope") == "goal" && parsedGrant.kind != "release" {
             const ids = db.goals[step.goalId].stepIds
             for i in 0..ids.length {
                 const other = db.steps[ids[i]]

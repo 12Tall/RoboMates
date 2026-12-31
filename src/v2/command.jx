@@ -7,7 +7,7 @@ import { recordWorkspaceLearning, renderEnvDetail, renderEnvOneLiner, surveyWork
 import { append, load } from "./log"
 import { effectiveBinding, findConstraint } from "./model"
 import { cards, constraintText } from "./notice"
-import { defaultAfter, defaultStep, openAsks, stepStamp, whole } from "./policy"
+import { defaultAfter, defaultStep, openAsks, releaseCommand, stepStamp, whole } from "./policy"
 import { renderCard, renderHistory, renderLog, renderPlanDetail, renderPlanDetailScope, renderResult, renderStatus } from "./render"
 import { migrateV1 } from "./migrate"
 import { stopAttempt } from "./worker"
@@ -171,6 +171,30 @@ fn normStepId(tok: string): string {
         return "S" + t.slice(1, t.length)
     }
     return ""
+}
+
+fn normStepIdList(tok: string): string[] {
+    const out: string[] = []
+    if tok == "" { return out }
+    const norm = split(tok, "，")
+    let joined = ""
+    for i in 0..norm.length {
+        if i > 0 { joined += "," }
+        joined += norm[i]
+    }
+    const parts = split(joined, ",")
+    const seen = JSON.parse("{}")
+    for i in 0..parts.length {
+        const p = trim(parts[i])
+        if p == "" { continue }
+        const sid = normStepId(p)
+        if sid == "" {
+            const bad: string[] = []
+            return bad
+        }
+        if !JSON.has(seen, sid) { seen[sid] = true; out.push(sid) }
+    }
+    return out
 }
 
 fn normGoalId(tok: string): string {
@@ -416,7 +440,8 @@ export fn normalizeBareCommand(line: string): string {
     if h == "cancel" {
         if sp.rest == "" || normGoalId(splitHead(sp.rest).head) != "" { return "/" + line }
     }
-    if (h == "say" || h == "no") && sp.rest != "" && normStepId(splitHead(sp.rest).head) != "" { return "/" + line }
+    if h == "say" && sp.rest != "" && normStepId(splitHead(sp.rest).head) != "" { return "/" + line }
+    if h == "no" && sp.rest != "" && normStepIdList(splitHead(sp.rest).head).length > 0 { return "/" + line }
     return line
 }
 
@@ -634,6 +659,38 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
         }
         if cmd == "no" || cmd == "redo" {
             const p = splitHead(rest)
+            const multi = normStepIdList(p.head)
+            if multi.length > 1 {
+                const reason = p.rest
+                if blank(reason) { throw "用法：/no <S编号,S编号> <修改意见>" }
+                // 先全量校验存在性、可返工状态与 seen stamp，避免只退了一半后在后项报错，同时避免 S3 依赖 S2 时前项写入导致后项旧 stamp 误失效。
+                for mi in 0..multi.length {
+                    const msid = multi[mi]
+                    if !JSON.has(db.steps, msid) { throw "步骤不存在：" + msid }
+                    const st = db.steps[msid]
+                    if st.state == "cancelled" { throw "步骤已取消，不能返工：" + msid }
+                    if st.state == "queued" { throw "步骤尚未执行，不能返工：" + msid }
+                    const exp = decisionStamp(db, msid, seen, strictSeen)
+                    if exp != "" && exp != stepStamp(db, msid) {
+                        throw "步骤 " + msid + " 的确认卡片已过期，请用 /pending 查看最新内容"
+                    }
+                }
+                let doneNames = ""
+                for mi in 0..multi.length {
+                    const msid = multi[mi]
+                    const st = db.steps[msid]
+                    if st.state == "running" && st.lastAttemptId != "" && JSON.has(db.attempts, st.lastAttemptId) {
+                        append(v2root, cwd, title, { kind: "attempt.stop", attemptId: st.lastAttemptId, redoReason: reason })
+                        stopAttempt(db.attempts[st.lastAttemptId].dir)
+                    } else {
+                        append(v2root, cwd, title, { kind: "step.redo", stepId: msid, reason, auto: false, expect: "" })
+                    }
+                    if mi > 0 { doneNames += "、" }
+                    doneNames += msid
+                }
+                lines.push("↻ 已退回 " + doneNames + " 按新意见修改")
+                return cmdResult(false, lines, "", "")
+            }
             const exp = normStepId(p.head)
             const sid = pickRedoStep(db, exp, seen, strictSeen)
             const reason = exp != "" ? p.rest : rest
@@ -663,9 +720,11 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
             let grantStr = ""
             let noteText = ""
             if s.role == "release" && s.state == "queued" {
-                if blank(db.config.release) { throw "尚未配置发布命令，请先用 !release <命令> 配置；若已手工发布，用 /ok " + sid + " <说明>" }
+                const relCmd = releaseCommand(db, s)
+                if blank(relCmd) { throw "尚未配置或提议发布命令，请先用 !release <命令> 配置；若已手工发布，用 /ok " + sid + " <说明>" }
+                if scope == "goal" { throw "发布授权仅限单步生效，不能使用 goal 范围" }
                 grantStr = JSON.stringify({ kind: "release", scope: "release" })
-                noteText = "用户批准发布授权"
+                noteText = "用户批准发布授权：" + relCmd
             } else {
                 if s.ask == null || s.ask.kind != "permission" || s.ask.request == null {
                     throw "步骤 " + sid + " 当前没有权限请求"

@@ -5,7 +5,7 @@ import { blank, bytes, ends, excerpt } from "../text"
 import { diffExcerpt } from "./evidence"
 import { envPromptBlock } from "./env"
 import { goalFiles, resultBody } from "./notice"
-import { activeConstraints, constraintMessage, openAsks, whole } from "./policy"
+import { activeConstraints, constraintMessage, openAsks, upstreamCandidates, whole } from "./policy"
 import { readFileTail } from "./worker"
 
 fn stepOutput(db, step): string {
@@ -143,10 +143,12 @@ export fn buildTurnPrompt(db, msgIds: string[], nonce: string): string {
         "1. 纯闲聊、问答、讨论时：直接简明回答，【不要】输出 RBM-" + nonce + " 尾行，不创建任务。回复尽量精炼；确需用户选择时给出 2~3 个简短编号选项（如 1/2），方便用户单字回复。\n" +
         "2. 当用户提出明确的工作/开发/修复/核查/设计需求，或确认执行你上一轮建议的方案时：先简短回复，然后在【全文最后单独一行】输出动作：\n" +
         "   RBM-" + nonce + " {\"action\":\"propose\",\"explicit\":true,\"quote\":\"用户本轮原文子串\",\"after\":\"前序G编号或留空\",\"title\":\"简短标题\",\"brief\":\"完整目标与背景\",\"steps\":[{\"role\":\"dev\",\"text\":\"具体步骤\",\"needs\":[]},{\"role\":\"test\",\"text\":\"核验与测试\",\"needs\":[0]},{\"role\":\"review\",\"text\":\"代码审核\",\"needs\":[1]}]}\n" +
-        "   - steps.needs 为 0 基序号数组；可用角色：plan、design、dev、test、review、architect、automation、security、knowledge" + (db.config.release != "" ? "、release" : "") + "。\n" +
+        "   - steps.needs 为 0 基序号数组；可用角色：plan、design、dev、test、review、architect、automation、security、knowledge、release。\n" +
         "   - 请核对上方已完成目标与改动文件，不要重复规划已经做完的工作；若新任务承接某个进行中或刚完成的目标，请在 after 中填写其 G 编号，让后续步骤自动衔接上下文与执行顺序。\n" +
         "   - 涉及改代码/修 bug/操作仓库时：" + (db.config.verify != "" ? "默认拆为 dev → test → review" : "当前未配置 verify 命令，默认拆为 dev → review（避免无核验命令时中途卡在人工验收；如用户明确要求测试再加 test）") + "；范围不清前置 plan，涉及界面加 design。" +
-        (db.config.release == "" ? "【重要】当前未配置 !release 发布命令，禁止规划 role=\"release\" 步骤（否则无法授权）；若用户要推送/建 PR/发版，请先说明情况或提醒用户配置 !release <命令>。" : "仅用户明确要求执行发布命令时才加 release。") + "\n" +
+        (db.config.release == ""
+            ? "当用户明确要求发布/推版/发预发布且当前未配置 !release 时，不要逼用户自己手输 !release 配置命令：可直接规划 role=\"release\" 步骤并在该步骤里附带单行精确命令字段 \"command\":\"<发布命令>\"（如脚本尚未准备和复核，先排 dev→review 再接 release）。系统会在发布授权卡上原样展示该命令，用户只需确认一次 allow 即可生效并执行（绝不改写全局配置，也绝不未经授权自动执行）。"
+            : "仅用户明确要求执行发布命令时才加 release（可省略 command 直接用当前 !release，或填写单行 command 覆盖本次）。") + "\n" +
         "   - 若需求尚有歧义需先讨论，可将 explicit 设为 false（仅提案不自动启动），或先提问不输出动作行。\n" +
         "3. 若用户要启动已有提案（如“开始吧”），输出：\n" +
         "   RBM-" + nonce + " {\"action\":\"start_goal\",\"goalId\":\"G编号\",\"quote\":\"用户本轮原文子串\"}\n" +
@@ -300,6 +302,80 @@ fn priorGoalBlock(db, goal, maxChars: i32): string {
     return ""
 }
 
+fn parseSeqId(id: string): i32 {
+    if id.length < 2 { return 0 }
+    let n = 0
+    for i in 1..id.length {
+        const d = "0123456789".indexOf(id[i])
+        if d < 0 { return 0 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+// 目标创建后用户在主对话里的最新补充（例如回答总管的 1/2/3 选择），避免在途或返工步骤看不到用户新决定而反复追问。
+// 排除已在 goal.refs 中和约束登记来源的消息；短回复自动附带上一条总管提问以便理解选项含义；独立预算可缩至 0。
+fn postGoalUserBlock(db, goal, maxBytes: i32): string {
+    if goal == null || maxBytes <= 0 { return "" }
+    const goalSeq = parseSeqId(String(goal.id))
+    if goalSeq <= 0 { return "" }
+    const refMap = JSON.parse("{}")
+    for i in 0..goal.refs.length { refMap[String(goal.refs[i])] = true }
+    // 排除所有曾用于生成约束草稿/停用约束的源消息，防止已停用或未生效的约束原话经此路径泄露给其他步骤。
+    const constraintMids = JSON.parse("{}")
+    for ci in 0..db.constraints.length {
+        const c = JSON.parse(db.constraints[ci])
+        if JSON.has(c, "mid") && String(c.mid) != "" { constraintMids[String(c.mid)] = true }
+    }
+    // 建立消息 ID -> 关联的后续目标编号映射，便于标注归属。
+    const msgGoal = JSON.parse("{}")
+    for gi in 0..db.goalIds.length {
+        const g = db.goals[db.goalIds[gi]]
+        if g.id == goal.id || g.state == "cancelled" { continue }
+        for ri in 0..g.refs.length { msgGoal[String(g.refs[ri])] = String(g.id) }
+    }
+    const header = "【目标启动后用户在对话中的最新补充（仅供参考，约束优先，不构成权限/发布授权）】\n"
+    if bytes(header) >= maxBytes { return "" }
+    const entries: string[] = []
+    let used = bytes(header)
+    let i = db.messages.length - 1
+    while i >= 0 && entries.length < 4 {
+        const m = JSON.parse(db.messages[i])
+        const mid = String(m.id)
+        if m.role == "user" && parseSeqId(mid) > goalSeq && !JSON.has(refMap, mid) && !JSON.has(m, "cid") && !JSON.has(constraintMids, mid) {
+            let block = ""
+            const uText = String(m.text)
+            // 用户回复较短（如“3”或“选方案2”）时，附带紧邻的上一条总管回复，确保选项含义完整。
+            if uText.length <= 48 && i > 0 {
+                let k = i - 1
+                while k >= 0 {
+                    const pm = JSON.parse(db.messages[k])
+                    if pm.role == "assistant" {
+                        block += "- [" + String(pm.id) + " 胡萝卜] " + excerpt(String(pm.text), 420) + "\n"
+                        break
+                    }
+                    k -= 1
+                }
+            }
+            const tag = JSON.has(msgGoal, mid) ? "（后续关联 " + String(msgGoal[mid]) + "）" : ""
+            block += "- [" + mid + " 用户" + tag + "] " + excerpt(uText, 400) + "\n"
+            if used + bytes(block) <= maxBytes {
+                entries.push(block)
+                used += bytes(block)
+            }
+        }
+        i -= 1
+    }
+    if entries.length == 0 { return "" }
+    let out = header
+    let j = entries.length - 1
+    while j >= 0 {
+        out += entries[j]
+        j -= 1
+    }
+    return out
+}
+
 export fn buildStepPrompt(db, stepId: string, nonce: string): string {
     const step = db.steps[stepId]
     if step == null { throw "步骤不存在：" + stepId }
@@ -350,12 +426,28 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
         }
     }
 
+    const emptyCands: string[] = []
+    const reworkCands = isReview ? upstreamCandidates(db, step) : emptyCands
+    let reworkHint = ""
+    if isReview && reworkCands.length > 0 {
+        let listDesc = ""
+        for ci in 0..reworkCands.length {
+            const cid = reworkCands[ci]
+            let rlabel = cid
+            if JSON.has(db.steps, cid) {
+                try { rlabel = cid + "(" + String(member(String(db.steps[cid].role)).role) + ")" } catch (_) {}
+            }
+            if ci > 0 { listDesc += "、" }
+            listDesc += rlabel
+        }
+        reworkHint = "\n可退回返工的上游步骤：" + listDesc + "。当 verdict=\"fail\" 时，请在 JSON 中准确填写 reworkTargets（例如 [\"" + reworkCands[0] + "\"]，可填多个），只填真正需要修改的步骤，避免系统退错人。"
+    }
     const tailSpec = isReview
         ? "若缺少必要权限，可在最后单独一行输出：\n" +
           "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
           "否则全文最后单独一行必须输出（不要包裹在代码块里，且仅此一行以 RBM-" + nonce + " 开头）：\n" +
-          "RBM-" + nonce + " {\"status\":\"done|question|blocked\",\"verdict\":\"pass|fail\",\"summary\":\"一句话结论（可含关键要点）\",\"options\":[],\"request\":null}\n" +
-          "逐条对照目标、约束、代码 diff 与前置成果核查，任一未满足必须 verdict=\"fail\"。"
+          "RBM-" + nonce + " {\"status\":\"done|question|blocked\",\"verdict\":\"pass|fail\",\"summary\":\"一句话结论（可含关键要点）\",\"reworkTargets\":[],\"options\":[],\"request\":null}\n" +
+          "逐条对照目标、约束、代码 diff 与前置成果核查，任一未满足必须 verdict=\"fail\"。" + reworkHint
         : "若缺少命令/网络/写权限，不要直接放弃，请在最后单独一行输出：\n" +
           "RBM-" + nonce + " {\"status\":\"permission\",\"summary\":\"缺权限说明\",\"request\":{\"kind\":\"shell|write|network|release\",\"scope\":\"具体命令或范围\",\"why\":\"原因\"}}\n" +
           "若确需用户做方案决策，请【优先】提供 2~4 个简短具体选项让用户直接按数字键选择（免打字免回车），只在真正无法枚举、必须用户输入自由文本时才留空 options：\n" +
@@ -434,6 +526,7 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
     const far: i32[] = [16000, 4000, 2000, 800, 300]
     const priorCap: i32[] = [4000, 2000, 1000, 400, 0]
     const refCap: i32[] = [12000, 6000, 2000, 800, 300]
+    const postCap: i32[] = [2400, 1200, 600, 0, 0]
     for s in 0..near.length {
         const upstream: string[] = []
         for i in 0..chain.length {
@@ -450,6 +543,7 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
             }))
         }
         const priorInfo = priorGoalBlock(db, goal, priorCap[s])
+        const postInfo = postGoalUserBlock(db, goal, postCap[s])
         const resumeInfo = resumeBlock(db, step, near[s] > 8000 ? 8000 : near[s])
         const refClipped = refBlock == "" ? "" : (bytes(refBlock) > refCap[s] ? ends(refBlock, refCap[s]) + "\n" : refBlock)
         const msg = "你负责" + agent.role + "。你是" + agent.name + "，" + agent.style + "。" + permDesc +
@@ -459,6 +553,7 @@ export fn buildStepPrompt(db, stepId: string, nonce: string): string {
             (goal == null ? "" : "所属目标 " + goal.id + "：" + goal.title + "\n说明：" + goal.brief + "\n") +
             priorInfo +
             (refClipped == "" ? "" : "关联用户原话：\n" + refClipped) +
+            postInfo +
             mustBlock +
             "当前步骤 " + step.id + "（第 " + String(step.rev) + " 版）：" + step.text + "\n" +
             resumeInfo +

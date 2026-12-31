@@ -150,13 +150,47 @@ fn extractOptions(data): string[] {
     return out
 }
 
+fn normReworkId(raw: string): string {
+    let s = raw
+    let a = 0
+    while a < s.length && " \t\r\n#".indexOf(s[a]) >= 0 { a += 1 }
+    let b = s.length
+    while b > a && " \t\r\n".indexOf(s[b - 1]) >= 0 { b -= 1 }
+    s = s.slice(a, b)
+    if s.length < 2 || (s[0] != "S" && s[0] != "s") { return "" }
+    for i in 1..s.length {
+        if "0123456789".indexOf(s[i]) < 0 { return "" }
+    }
+    return "S" + s.slice(1, s.length)
+}
+
+fn extractReworkTargets(data): string[] {
+    const out: string[] = []
+    if !JSON.has(data, "reworkTargets") || data.reworkTargets == null { return out }
+    if JSON.stringify(data.reworkTargets)[0] != "[" { return out }
+    const seen = JSON.parse("{}")
+    for i in 0..data.reworkTargets.length {
+        const sid = normReworkId(String(data.reworkTargets[i]))
+        if sid != "" && !JSON.has(seen, sid) {
+            seen[sid] = true
+            out.push(sid)
+        }
+    }
+    return out
+}
+
+fn resultFull(outcome: string, verdict: string, summary: string, askText: string, permRequest, note: string, options: string[], reworkTargets: string[]) {
+    return { outcome, verdict, summary, askText, permRequest, note, options, reworkTargets }
+}
+
 fn resultOpts(outcome: string, verdict: string, summary: string, askText: string, permRequest, note: string, options: string[]) {
-    return { outcome, verdict, summary, askText, permRequest, note, options }
+    const none: string[] = []
+    return resultFull(outcome, verdict, summary, askText, permRequest, note, options, none)
 }
 
 fn result(outcome: string, verdict: string, summary: string, askText: string, permRequest, note: string) {
     const none: string[] = []
-    return resultOpts(outcome, verdict, summary, askText, permRequest, note, none)
+    return resultFull(outcome, verdict, summary, askText, permRequest, note, none, none)
 }
 
 export fn judgeStep(db, step, attempt, parsedTail, exitCode: i32, outBody: string, treeAfter: string) {
@@ -206,7 +240,9 @@ export fn judgeStep(db, step, attempt, parsedTail, exitCode: i32, outBody: strin
         return resultOpts(status, verdict, summary, text, null, "", opts)
     }
     if verdict == "fail" && (step.role == "review" || step.role == "test") {
-        return result("review_fail", verdict, summary, summary == "" ? "审核未通过" : summary, null, "")
+        const rts = extractReworkTargets(data)
+        const noOpts: string[] = []
+        return resultFull("review_fail", verdict, summary, summary == "" ? "审核未通过" : summary, null, "", noOpts, rts)
     }
     if status != "done" || verdict == "fail" {
         return result("failed", verdict, summary, "执行端没有交回有效的完成状态", null, "")

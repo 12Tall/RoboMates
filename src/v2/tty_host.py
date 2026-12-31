@@ -630,15 +630,15 @@ class TtyHost:
         if self.detail_follow:
             if self.cols < 68:
                 ft = "●实时跟随" if self.detail_pinned_bottom else "‖暂停(按G恢复)"
-                ftr_txt = f" {ft} · Esc返回 [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
+                ftr_txt = f" {ft} · Esc/Ctrl+O返回 [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
             else:
                 ft = "● 实时跟随中（上翻暂停）" if self.detail_pinned_bottom else "‖ 已暂停跟随（按 G 恢复实时跟随）"
-                ftr_txt = f" {ft} · ↑/↓翻页 · Esc/q返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}行] "
+                ftr_txt = f" {ft} · ↑/↓翻页 · Esc/Ctrl+O返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}行] "
         elif self.cols < 68:
-            ftr_txt = f" ↑↓翻页 · Esc/q返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
+            ftr_txt = f" ↑↓翻页 · Esc/Ctrl+O返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
         else:
             ftr_txt = (
-                f" ↑/↓ PgUp/PgDn 翻页 · Home/End g/G 首尾 · Esc/q 返回原位置"
+                f" ↑/↓ PgUp/PgDn 翻页 · Home/End g/G 首尾 · Esc/Ctrl+O/q 返回原位置"
                 f"   [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}行] "
             )
         ftr = clip_ansi(ftr_txt, self.cols)
@@ -1190,6 +1190,8 @@ class TtyHost:
             self.on_key("HOME")
         elif b == 0x05:
             self.on_key("END")
+        elif b == 0x0F:
+            self.on_key("CTRL_O")
         elif b == 0x15:
             self.on_key("CTRL_U")
         elif b == 0x0B:
@@ -1244,7 +1246,7 @@ class TtyHost:
     def on_key(self, key: str) -> None:
         if self.mode == "detail":
             body_h = max(1, self.rows - 2)
-            if key in ("ESC", "CTRL_C"):
+            if key in ("ESC", "CTRL_C", "CTRL_O"):
                 self.exit_detail()
             elif key == "UP":
                 self.scroll_detail_to(self.detail_top - 1)
@@ -1283,6 +1285,9 @@ class TtyHost:
             return
         if key == "PGUP":
             self.emit_input_msg({"kind": "pgup"})
+            return
+        if key == "CTRL_O":
+            self.emit_input_msg({"kind": "expand"})
             return
         if key == "PGDN":
             return

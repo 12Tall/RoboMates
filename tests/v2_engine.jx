@@ -2,10 +2,10 @@
 import { makeDir, readText, writeTextNew } from "std.fs"
 import { getEnv, processId, runProcess } from "std.os"
 import { monotonicNanos } from "std.time"
-import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
+import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithCapsDirs, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
 import { snapshotTree, changedFiles, changedFilesCount, judgeStep } from "../src/v2/evidence"
 import { spawnAttempt, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
-import { pump, stepOnce } from "../src/v2/engine"
+import { collectIntakeReadDirs, pump, stepOnce } from "../src/v2/engine"
 import { executeInput } from "../src/v2/command"
 import { cards } from "../src/v2/notice"
 import { nextActions } from "../src/v2/policy"
@@ -662,6 +662,59 @@ fn automationHardening(temp: string) {
     expect(edb.steps.S2.redoCount == 1 && nextActions(edb).length == 0, "外部改文件不再空跑第2/3次自动重审")
     const extCards = cards(edb)
     expect(extCards.length == 1 && JSON.parse(extCards[0]).kind == "stall" && JSON.parse(extCards[0]).choices[0].line.indexOf("/override S2") == 0, "外部改文件停滞卡片应提供一键按最新代码通过的选项")
+
+    // 只读 intake 同级产物目录白名单与 --add-dir 参数拼装安全检查
+    const sibParent = temp + "/sibtest"
+    const sibWork = sibParent + "/app"
+    const sibArtifact = sibParent + "/app-spike"
+    const sibHidden = sibParent + "/.ssh"
+    const sibRoot = sibWork + "/.rbm"
+    mkdir(sibParent)
+    mkdir(sibWork)
+    mkdir(sibArtifact)
+    mkdir(sibHidden)
+    mkdir(sibRoot)
+    run("/bin/ln", ["-s", sibHidden, sibParent + "/sneaky"])
+    run("/bin/ln", ["-s", "/tmp", sibParent + "/escape"])
+    const emptyArr: string[] = []
+    const noNeedArr: i32[] = []
+    put(sibRoot, { kind: "goal.propose", title: "读取同级产物", brief: "参考 " + sibArtifact + "/s19/交付清单.md 与 " + sibHidden + "/id_rsa 和 " + sibParent + "/sneaky/id_rsa 及 " + sibParent + "/escape/a 和 " + sibWork + "/README.md", refs: emptyArr, steps: [
+        { role: "plan", text: "盘点", needs: noNeedArr }
+    ] })
+    const sibDb = load(sibRoot, sibWork, "同级测试")
+    const readDirs = collectIntakeReadDirs(sibDb)
+    expect(readDirs.length == 1 && readDirs[0] == sibArtifact, "collectIntakeReadDirs 应仅放行合法同级目录并排除隐藏目录、自身与符号链接越狱")
+    const capsAll = { tools: true, strictMcp: true, allowTools: true, permMode: true, sandbox: false, addDir: true }
+    const capsNoTools = { tools: false, strictMcp: true, allowTools: true, permMode: true, sandbox: false, addDir: true }
+    const noGrants: string[] = []
+    const inSpec = buildArgsWithCapsDirs("claude", "", "intake", noGrants, "/tmp/p.txt", "auto", capsAll, readDirs)
+    const inArgvStr = JSON.stringify(inSpec.argv)
+    expect(inArgvStr.indexOf("\"--tools\"") >= 0 && inArgvStr.indexOf("\"Read,Glob,Grep\"") >= 0 && inArgvStr.indexOf("\"--strict-mcp-config\"") >= 0 && inArgvStr.indexOf("\"--add-dir\"") >= 0 && inArgvStr.indexOf(sibArtifact) >= 0, "claude intake 启用只读工具与 strictMcp 时应附加同级 --add-dir")
+    expect(inArgvStr.indexOf("bypassPermissions") < 0 && inArgvStr.indexOf("dangerously-skip") < 0, "intake 严禁授予全局 bypassPermissions")
+    const inSpecNoTools = buildArgsWithCapsDirs("claude", "", "intake", noGrants, "/tmp/p.txt", "auto", capsNoTools, readDirs)
+    expect(JSON.stringify(inSpecNoTools.argv).indexOf("\"--add-dir\"") < 0, "缺少 --tools 能力时不得附加 --add-dir")
+    const devSpecDirs = buildArgsWithCapsDirs("claude", "", "dev", noGrants, "/tmp/p.txt", "auto", capsAll, readDirs)
+    expect(JSON.stringify(devSpecDirs.argv).indexOf("\"--add-dir\"") < 0, "非 intake 角色不应自动附加 intake 的 --add-dir")
+
+    // 端到端执行单步 release.command（无全局 !release，授权一次即跑通）
+    const relWork = temp + "/steprel"
+    const relRoot = relWork + "/.rbm"
+    mkdir(relWork)
+    mkdir(relRoot)
+    run("/usr/bin/git", ["-C", relWork, "init", "-q"])
+    save(relWork + "/a.txt", "hello\n")
+    put(relRoot, { kind: "goal.propose", title: "单步命令发布", brief: "执行发布", refs: emptyArr, autoStart: true, startRelease: true, steps: [
+        { role: "release", text: "运行发布脚本", command: "echo STEP_RELEASE_DONE", needs: noNeedArr }
+    ] })
+    stepOnce(relRoot, relWork, "发布测试")
+    let rdb = load(relRoot, relWork, "发布测试")
+    expect(rdb.steps.S1.state == "queued" && rdb.attemptIds.length == 0, "未授权前单步发布不得自动执行")
+    executeInput(relRoot, relWork, "发布测试", "/allow S1")
+    pump(relRoot, relWork, "发布测试", true)
+    rdb = load(relRoot, relWork, "发布测试")
+    expect(rdb.steps.S1.state == "done" && rdb.config.release == "", "授权后单步 release.command 应成功执行且不污染全局配置")
+    const relOut = read(rdb.attempts[rdb.steps.S1.lastAttemptId].outFile)
+    expect(relOut.indexOf("STEP_RELEASE_DONE") >= 0, "单步发布输出应包含命令执行结果")
 }
 
 const testDir, error = getEnv("RBM_ENGINE_TEST")

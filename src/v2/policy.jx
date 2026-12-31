@@ -1,5 +1,12 @@
 // 调度规则。只读取 db，不修改。本模块不依赖其他 v2 模块，model.jx 单向引用它。
 
+fn blank(s: string): bool {
+    for i in 0..s.length {
+        if " \r\n\t".indexOf(s[i]) < 0 { return false }
+    }
+    return true
+}
+
 // 序号可能来自 JSON，统一转成 i32 再作比较和下标。
 export fn whole(val): i32 {
     const s = String(val)
@@ -62,6 +69,15 @@ export fn expectedReleaseTree(db, step): string {
 }
 
 // 仅纳入会改变本次确认含义的内容（含角色当前实际执行端与已有授权），避免换端或授权变更后旧卡片仍生效。
+// 统一解析发布步骤实际命令：优先单步提议的 releaseCmd（不改全局配置），否则回退到全局 !release。
+export fn releaseCommand(db, step): string {
+    if step == null || step.role != "release" { return "" }
+    if JSON.has(step, "releaseCmd") && step.releaseCmd != null && !blank(String(step.releaseCmd)) {
+        return String(step.releaseCmd)
+    }
+    return String(db.config.release)
+}
+
 export fn stepStamp(db, stepId: string): string {
     const step = stepOf(db, stepId)
     const revs = JSON.parse("{}")
@@ -69,7 +85,7 @@ export fn stepStamp(db, stepId: string): string {
         const id = step.needs[i]
         revs[id] = stepOf(db, id).rev
     }
-    const release = step.role == "release" ? db.config.release : ""
+    const release = step.role == "release" ? releaseCommand(db, step) : ""
     const relTree = step.role == "release" ? expectedReleaseTree(db, step) : ""
     const binding = effectiveStepBinding(db, step)
     return JSON.stringify({ version: step.version, revs, release, relTree, binding, grants: step.grants })
@@ -88,12 +104,14 @@ fn hasGrant(step, kind: string): bool {
 // release 授权绑定当前步骤版本、前置步骤版本、发布命令与已审核代码树，防止上游返工或外部改动后复用旧授权。
 export fn hasValidReleaseGrant(db, step): bool {
     if step.role != "release" { return false }
+    const cmd = releaseCommand(db, step)
+    if blank(cmd) { return false }
     const wantTree = expectedReleaseTree(db, step)
     for i in 0..step.grants.length {
         const g = JSON.parse(step.grants[i])
         if g.kind != "release" { continue }
         if JSON.has(g, "rev") && whole(g.rev) != whole(step.rev) { continue }
-        if JSON.has(g, "command") && String(g.command) != String(db.config.release) { continue }
+        if JSON.has(g, "command") && String(g.command) != cmd { continue }
         if JSON.has(g, "inputRevs") && !revsMatch(db, step, g.inputRevs) { continue }
         if JSON.has(g, "tree") && String(g.tree) != "" && wantTree != "" && String(g.tree) != wantTree { continue }
         return true
@@ -385,30 +403,172 @@ export fn canStart(db, stepId: string) {
     return { ok: reason == "", reason }
 }
 
-// 逐层向上找返工对象。同一层优先选写角色。
-export fn reworkTarget(db, step): string {
+fn isDigitCh(ch: string): bool {
+    return "0123456789".indexOf(ch) >= 0
+}
+
+fn isAlphaNumCh(ch: string): bool {
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".indexOf(ch) >= 0
+}
+
+fn isClauseSep(ch: string): bool {
+    return ch == "\n" || ch == "," || ch == ";" || ch == "." || ch == "!" ||
+        ch == "，" || ch == "。" || ch == "；" || ch == "！" || ch == "："
+}
+
+// 在文本中查找明确要求返工某步骤的正向提示（如“重做S3”“返工 S3”“修改S3”“重跑S3”“只差界面方案S3”），
+// 严格校验右边界避免 S3 误命中 S30；将否定与参考语境限定在同一分句内，且禁止跨过另一个步骤编号或“参考/沿用/基于”命中，避免“重做 S3 并参考 S2”误伤 S2。
+fn mentionsPositiveRework(text: string, sid: string): bool {
+    if text == "" || sid == "" || text.length < sid.length { return false }
+    const cues: string[] = ["重做", "返工", "修改", "重跑", "补改", "补齐", "改好", "只差"]
+    const negsBefore: string[] = ["不要", "别", "不用", "无需", "不必", "无须", "参考", "对照", "沿用", "基于"]
+    const negsAfter: string[] = ["已通过", "可定稿"]
+    let start = 0
+    while start <= text.length - sid.length {
+        const idx = text.slice(start, text.length).indexOf(sid)
+        if idx < 0 { return false }
+        const pos = start + idx
+        const leftOk = pos == 0 || !isAlphaNumCh(text[pos - 1])
+        const rightPos = pos + sid.length
+        const rightOk = rightPos >= text.length || !isDigitCh(text[rightPos])
+        if leftOk && rightOk {
+            let winStart = pos > 16 ? pos - 16 : 0
+            let p = pos - 1
+            while p >= winStart {
+                if isClauseSep(text[p]) { winStart = p + 1; break }
+                // 若前面紧邻另一个步骤编号（如“S3 并参考 S2”），截断在那个步骤之后，不把前一步的动词借给后一步。
+                if p > winStart && isDigitCh(text[p]) {
+                    let k = p
+                    while k > winStart && isDigitCh(text[k - 1]) { k -= 1 }
+                    if k > winStart && (text[k - 1] == "S" || text[k - 1] == "s") {
+                        winStart = p + 1
+                        break
+                    }
+                }
+                p -= 1
+            }
+            const before = text.slice(winStart, pos)
+            let afterEnd = rightPos + 16 < text.length ? rightPos + 16 : text.length
+            let q = rightPos
+            while q < afterEnd {
+                if isClauseSep(text[q]) { afterEnd = q; break }
+                q += 1
+            }
+            const after = text.slice(rightPos, afterEnd)
+            let negated = false
+            for n in 0..negsBefore.length {
+                if before.indexOf(negsBefore[n]) >= 0 { negated = true; break }
+            }
+            if !negated {
+                for n in 0..negsAfter.length {
+                    if after.indexOf(negsAfter[n]) >= 0 { negated = true; break }
+                }
+            }
+            if !negated {
+                for c in 0..cues.length {
+                    if before.indexOf(cues[c]) >= 0 { return true }
+                }
+            }
+        }
+        start = pos + 1
+    }
+    return false
+}
+
+// 收集同目标内所有可返工的非检查、非发布祖先（用于校验审核显式点名的 reworkTargets，允许跨混合层级直接指定间接前置）。
+fn allReworkableAncestors(db, step): string[] {
+    const queue: string[] = []
+    const seen = JSON.parse("{}")
+    const out: string[] = []
+    for i in 0..step.needs.length { queue.push(step.needs[i]) }
+    let pos = 0
+    while pos < queue.length {
+        const id = queue[pos]
+        pos += 1
+        if JSON.has(seen, id) || !JSON.has(db.steps, id) { continue }
+        seen[id] = true
+        const prev = stepOf(db, id)
+        if prev.goalId != step.goalId || prev.state == "cancelled" { continue }
+        if !checking(prev.role) && prev.role != "release" { out.push(id) }
+        for j in 0..prev.needs.length { queue.push(prev.needs[j]) }
+    }
+    return out
+}
+
+// 收集同目标内可退回返工的上游候选步骤（穿透审核/测试层，排除发布与已取消步骤，同层写角色排前）。
+export fn upstreamCandidates(db, step): string[] {
     let level: string[] = []
     for i in 0..step.needs.length { level.push(step.needs[i]) }
     const seen = JSON.parse("{}")
+    const out: string[] = []
     while level.length > 0 {
-        let first = ""
+        const layerWriters: string[] = []
+        const layerOthers: string[] = []
         const next: string[] = []
         for i in 0..level.length {
             const id = level[i]
-            if JSON.has(seen, id) { continue }
+            if JSON.has(seen, id) || !JSON.has(db.steps, id) { continue }
             seen[id] = true
             const prev = stepOf(db, id)
+            if prev.goalId != step.goalId || prev.state == "cancelled" { continue }
             if checking(prev.role) {
                 for j in 0..prev.needs.length { next.push(prev.needs[j]) }
                 continue
             }
-            if writes(prev) { return id }
-            if first == "" { first = id }
+            if prev.role == "release" { continue }
+            if writes(prev) { layerWriters.push(id) }
+            else { layerOthers.push(id) }
         }
-        if first != "" { return first }
+        for i in 0..layerWriters.length { out.push(layerWriters[i]) }
+        for i in 0..layerOthers.length { out.push(layerOthers[i]) }
+        if out.length > 0 { return out }
         level = next
     }
-    return ""
+    return out
+}
+
+// 确定审核不通过时的返工目标列表：
+// 1. 优先采用审核结构化交回的 reworkTargets（按同目标所有可返工祖先白名单过滤并去重）；
+// 2. 若未填且上游仅 1 个候选，直接返回该唯一候选（兼容单链 dev→review）；
+// 3. 若有多个并行上游（如 S2 技术方案 + S3 界面设计），先匹配明确正向点名（如“重做S3”）；
+//    仍无法明确区分时返回空数组，绝不盲猜 needs[0]，交由卡片让用户点选。
+export fn reworkTargets(db, step): string[] {
+    const cands = upstreamCandidates(db, step)
+    const empty: string[] = []
+    if cands.length == 0 { return empty }
+    const allAnc = allReworkableAncestors(db, step)
+    const ancMap = JSON.parse("{}")
+    for i in 0..allAnc.length { ancMap[allAnc[i]] = true }
+
+    if step.ask != null && JSON.has(step.ask, "reworkTargets") && step.ask.reworkTargets != null {
+        const picked: string[] = []
+        const used = JSON.parse("{}")
+        for i in 0..step.ask.reworkTargets.length {
+            const tid = String(step.ask.reworkTargets[i])
+            if JSON.has(ancMap, tid) && !JSON.has(used, tid) {
+                used[tid] = true
+                picked.push(tid)
+            }
+        }
+        if picked.length > 0 { return picked }
+    }
+    if cands.length == 1 { return cands }
+
+    const askText = step.ask != null ? String(step.ask.text) : ""
+    if askText != "" {
+        const hinted: string[] = []
+        for i in 0..cands.length {
+            if mentionsPositiveRework(askText, cands[i]) { hinted.push(cands[i]) }
+        }
+        if hinted.length > 0 { return hinted }
+    }
+    return empty
+}
+
+// 兼容单目标调用：返回首个明确返工目标，歧义时返回空串。
+export fn reworkTarget(db, step): string {
+    const list = reworkTargets(db, step)
+    return list.length > 0 ? list[0] : ""
 }
 
 fn attemptRevs(db, step) {
@@ -416,36 +576,83 @@ fn attemptRevs(db, step) {
     return db.attempts[step.lastAttemptId].inputRevs
 }
 
-// 可自动处理的返工或复核。没有时返回空字符串。
-fn autoRedo(db, stepId: string): string {
+// 可自动处理的返工或复核动作列表（支持单次审核同时退回多个并行前置步骤，且崩溃恢复后先补退未升版目标再复核）。
+fn autoRedoActions(db, stepId: string): string[] {
+    const out: string[] = []
     const step = stepOf(db, stepId)
-    if db.goals[step.goalId].state != "active" || isHeld(db, stepId) { return "" }
-    if !needsReady(db, stepId) { return "" }
+    if db.goals[step.goalId].state != "active" || isHeld(db, stepId) { return out }
+    if !needsReady(db, stepId) { return out }
     if step.state == "done" {
-        if isFresh(db, stepId) { return "" }
+        if isFresh(db, stepId) { return out }
         // 上游已返工升版时，下游非 release 步骤（含 dev→dev→review 链路的第二个 dev）自动重跑，避免停滞。
         if step.evidence != null && !revsMatch(db, step, step.evidence.inputRevs) && step.role != "release" && step.redoCount < 2 {
-            return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置步骤已返工更新，自动重新执行" })
+            out.push(JSON.stringify({ kind: "redo_stale", stepId, reason: "前置步骤已返工更新，自动重新执行" }))
+            return out
         }
-        if !checking(step.role) { return "" }
+        if !checking(step.role) { return out }
         // 代码树不一致可能来自用户在外部的修改，重跑也未必消除；若 review 已基于外部改动通过且连续两次见到同一外部树，不再空跑第 3 次。
         if step.evidence != null && revsMatch(db, step, step.evidence.inputRevs) {
-            if step.role == "review" && step.evidence.verdict == "pass" && step.redoCount >= 1 { return "" }
-            if step.redoCount >= 2 { return "" }
+            if step.role == "review" && step.evidence.verdict == "pass" && step.redoCount >= 1 { return out }
+            if step.redoCount >= 2 { return out }
         }
-        return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置成果或代码已更新，需要重新核验" })
+        out.push(JSON.stringify({ kind: "redo_stale", stepId, reason: "前置成果或代码已更新，需要重新核验" }))
+        return out
     }
-    if !checking(step.role) { return "" }
-    if step.state != "needs_user" || step.ask == null || step.ask.kind != "review_fail" { return "" }
-    // 前置已经返工完成，原来的不通过结论只针对旧版本。
-    if !revsMatch(db, step, attemptRevs(db, step)) {
-        return JSON.stringify({ kind: "redo_stale", stepId, reason: "前置已返工，需要重新核验" })
+    if !checking(step.role) { return out }
+    if step.state != "needs_user" || step.ask == null || step.ask.kind != "review_fail" { return out }
+
+    const revs = attemptRevs(db, step)
+    const targets = reworkTargets(db, step)
+    if targets.length == 0 {
+        // 审核未指定且多前置歧义：仅在用户手动退回并完成了至少一个前置后才自动复核，否则交给用户卡片决定。
+        if !revsMatch(db, step, revs) {
+            out.push(JSON.stringify({ kind: "redo_stale", stepId, reason: "前置已返工，需要重新核验" }))
+        }
+        return out
     }
-    const targetId = reworkTarget(db, step)
-    if targetId == "" { return "" }
-    const dest = stepOf(db, targetId)
-    if dest.state != "done" || dest.redoCount >= 2 || isHeld(db, targetId) { return "" }
-    return JSON.stringify({ kind: "redo", stepId, targetId, reason: step.ask.text })
+
+    // 区分尚未返工升版的目标（pending）：若同一审核点了多个目标，必须全部退完再复核，避免中途崩溃漏退。
+    let attSeq = 0
+    if step.lastAttemptId.length >= 2 {
+        attSeq = whole(step.lastAttemptId.slice(1, step.lastAttemptId.length))
+    }
+    const pending: string[] = []
+    for i in 0..targets.length {
+        const tid = targets[i]
+        const dest = stepOf(db, tid)
+        let unchanged = false
+        if JSON.has(revs, tid) {
+            unchanged = String(revs[tid]) == String(dest.rev)
+        } else if attSeq > 0 && whole(dest.version) > 0 {
+            unchanged = whole(dest.version) <= attSeq
+        } else {
+            unchanged = revsMatch(db, step, revs)
+        }
+        if unchanged { pending.push(tid) }
+    }
+    if pending.length > 0 {
+        let allEligible = true
+        for i in 0..pending.length {
+            const dest = stepOf(db, pending[i])
+            if dest.state != "done" || dest.redoCount >= 2 || isHeld(db, pending[i]) { allEligible = false; break }
+        }
+        if allEligible {
+            for i in 0..pending.length {
+                out.push(JSON.stringify({ kind: "redo", stepId, targetId: pending[i], reason: step.ask.text }))
+            }
+            return out
+        }
+        // 若点名目标已达返工上限或被暂停，但用户已手动让另一前置升版并完成（!revsMatch），应立即触发复核，不能卡死在旧审核结论。
+        if !revsMatch(db, step, revs) {
+            out.push(JSON.stringify({ kind: "redo_stale", stepId, reason: "前置已返工，需要重新核验" }))
+        }
+        return out
+    }
+    // 所有点名返工目标均已升版完成，重新安排审核复核。
+    if !revsMatch(db, step, revs) {
+        out.push(JSON.stringify({ kind: "redo_stale", stepId, reason: "前置已返工，需要重新核验" }))
+    }
+    return out
 }
 
 // /must 单独占一轮，不能与聊天合并，避免一个动作吞掉后续输入。
@@ -481,14 +688,16 @@ export fn nextActions(db): string[] {
     // 两个审核可能指向同一个前置，一轮只退回一次。
     const redone = JSON.parse("{}")
     for i in 0..db.stepIds.length {
-        const raw = autoRedo(db, db.stepIds[i])
-        if raw == "" { continue }
-        const action = JSON.parse(raw)
-        if action.kind == "redo" {
-            if JSON.has(redone, action.targetId) { continue }
-            redone[action.targetId] = true
+        const list = autoRedoActions(db, db.stepIds[i])
+        for j in 0..list.length {
+            const raw = list[j]
+            const action = JSON.parse(raw)
+            if action.kind == "redo" {
+                if JSON.has(redone, action.targetId) { continue }
+                redone[action.targetId] = true
+            }
+            out.push(raw)
         }
-        out.push(raw)
     }
     const planned: string[] = []
     for i in 0..db.stepIds.length {
@@ -515,7 +724,7 @@ export fn openAsks(db): string[] {
         } else if step.state == "needs_user" {
             // 上游返工期间 autoRedo 尚不能安排复核，旧结论也不应要求用户处理。
             if step.ask != null && step.ask.kind == "review_fail" && !needsReady(db, id) { continue }
-            if autoRedo(db, id) == "" { out.push(id) }
+            if autoRedoActions(db, id).length == 0 { out.push(id) }
         }
     }
     return out

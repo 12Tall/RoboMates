@@ -466,6 +466,39 @@ def run_tests(rbm: str, parent=None) -> int:
         assert event["kind"] == "constraint.confirm" and event["expect"] == str(before_confirm - 1), event
         read_all(master, 0.2)
 
+        # 16c. Ctrl+O instant expand full output (no command!) & toggle close back to scrollback!
+        g_exp_seq = write_ev(evdir, {
+            "kind": "goal.propose", "title": "快捷键展开测试", "brief": "", "refs": [],
+            "steps": [{"role": "plan", "text": "长内容输出", "needs": []}], "autoStart": True
+        })
+        exp_dir = os.path.join(tmp, "exp_att")
+        os.makedirs(exp_dir, exist_ok=True)
+        exp_out = os.path.join(exp_dir, "out.txt")
+        with open(exp_out, "w", encoding="utf-8") as f:
+            f.write("## 完整长意见\n\n" + "\n".join(f"- 第 {i} 条详细审核意见" for i in range(1, 25)) + "\nFULL_EXPAND_TAIL_OK\n")
+        exp_att = write_ev(evdir, {
+            "kind": "attempt.start", "kindTag": "step", "stepId": "S8", "msgIds": [], "nonce": "exp8",
+            "provider": "codex", "model": "", "role": "plan", "dir": exp_dir,
+            "outFile": exp_out, "errFile": "", "treeBefore": ""
+        })
+        write_ev(evdir, {
+            "kind": "attempt.end", "attemptId": f"A{exp_att}", "exit": 0, "timedOut": False, "treeAfter": "",
+            "outcome": "accept", "verdict": "", "summary": "有 24 条改动意见", "askText": "有 24 条改动意见",
+            "options": [], "permRequest": None, "inputRevs": {}, "note": "", "msgText": ""
+        })
+        wait_for(master, "24 条改动意见".encode("utf-8"), 2.5)
+        read_all(master, 0.25)
+        os.write(master, b"\x0f")
+        exp_view = wait_for(master, "完整长意见".encode("utf-8"), 2.5)
+        assert b"\x1b[?1049h" in exp_view and "完整长意见".encode("utf-8") in exp_view, f"Ctrl+O did not expand full output:\n{exp_view.decode('utf-8', 'replace')}"
+        os.write(master, b"\x0f")
+        closed_view = wait_for(master, b"\x1b[?1049l", 2.0)
+        assert b"\x1b[?1049l" in closed_view, "Second Ctrl+O did not close detail view!"
+        read_all(master, 0.2)
+        os.write(master, f"cancel G{g_exp_seq}\r".encode("utf-8"))
+        wait_for(master, f"已取消目标 G{g_exp_seq}".encode("utf-8"), 2.0)
+        read_all(master, 0.2)
+
         # 17. Ctrl+D graceful drain STILL outputs final goodbye ("再见 🥕") AND restores termios!
         os.write(master, b"\x04")
         bye_out = wait_for(master, "再见".encode("utf-8"), 3.0)
@@ -479,7 +512,7 @@ def run_tests(rbm: str, parent=None) -> int:
 
         # 18. SIGKILL on tty_host still restores termios via JX stopHost!
         test_sigkill_restore(rbm, parent)
-        print("ALL 18 REAL-PTY SINGLE-OWNER HOST TESTS PASSED 100%!")
+        print("ALL 19 REAL-PTY SINGLE-OWNER HOST TESTS PASSED 100%!")
         return 0
     finally:
         if proc.poll() is None:

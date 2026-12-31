@@ -74,7 +74,7 @@ export fn buildArgs(provider: string, model: string, role: string, grants: strin
 fn defaultCaps() {
     return {
         probed: false, fp: "",
-        strictMcp: true, noSession: true, noExt: true, tools: true,
+        strictMcp: true, noSession: true, noExt: true, tools: true, addDir: true,
         permMode: true, bypassPerm: true, permAuto: true, acceptEdits: true, dangerSkip: true, allowedTools: true,
         ephemeral: true, skipGit: true, sandbox: true, configFlag: true, fullAuto: false, approveForMe: true,
         dangerBypass: true, dangerFullAccess: true,
@@ -95,6 +95,7 @@ fn parseHelpCaps(provider: string, fp: string, helpText: string) {
         noSession: provider == "pi" ? hasFlag(helpText, "--no-session") : hasFlag(helpText, "--no-session-persistence"),
         noExt: hasFlag(helpText, "--no-extensions"),
         tools: hasFlag(helpText, "--tools"),
+        addDir: hasFlag(helpText, "--add-dir"),
         permMode: hasFlag(helpText, "--permission-mode"),
         bypassPerm: hasFlag(helpText, "bypassPermissions"),
         permAuto: provider == "agy" ? (hasFlag(helpText, "--mode") && hasFlag(helpText, "auto")) : hasFlag(helpText, "\"auto\""),
@@ -155,7 +156,7 @@ export fn probeProviderCaps(provider: string, cacheDir: string) {
         try {
             const cached = JSON.parse(cachedRaw)
             if JSON.has(cached, "fp") && String(cached.fp) == fp && JSON.has(cached, "probed") && cached.probed == true &&
-               JSON.has(cached, "dangerBypass") && JSON.has(cached, "dangerFullAccess") {
+               JSON.has(cached, "dangerBypass") && JSON.has(cached, "dangerFullAccess") && JSON.has(cached, "addDir") {
                 return cached
             }
         } catch (_) {}
@@ -204,13 +205,24 @@ export fn buildArgsWithMode(provider: string, model: string, role: string, grant
 }
 
 export fn buildArgsAuto(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, cacheDir: string) {
+    const noDirs: string[] = []
+    return buildArgsAutoWithDirs(provider, model, role, grants, promptFile, permMode, cacheDir, noDirs)
+}
+
+export fn buildArgsAutoWithDirs(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, cacheDir: string, extraDirs: string[]) {
     const caps = probeProviderCaps(provider, cacheDir)
-    return buildArgsWithCaps(provider, model, role, grants, promptFile, permMode, caps)
+    return buildArgsWithCapsDirs(provider, model, role, grants, promptFile, permMode, caps, extraDirs)
+}
+
+export fn buildArgsWithCaps(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, caps) {
+    const noDirs: string[] = []
+    return buildArgsWithCapsDirs(provider, model, role, grants, promptFile, permMode, caps, noDirs)
 }
 
 // 根据实测 --help 能力与权限模式动态组装参数：
 // permMode="auto" 时为工作区非发布执行角色默认授予较大权限；intake 保持只读，release 仍须显式授权。
-export fn buildArgsWithCaps(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, caps) {
+// 当 intake 仅限于只读工具与 strict MCP 时，可附加经过白名单校验的同级产物目录（--add-dir），避免误开全局 bypassPermissions。
+export fn buildArgsWithCapsDirs(provider: string, model: string, role: string, grants: string[], promptFile: string, permMode: string, caps, extraDirs: string[]) {
     if !capabilities(provider).canRead { throw "无法启动执行端 " + provider }
     if model != "" && model[0] == "-" { throw "模型名称无效" }
     const autoMode = permMode == "auto" && role != "intake" && role != "release"
@@ -279,6 +291,14 @@ export fn buildArgsWithCaps(provider: string, model: string, role: string, grant
         if !autoMode && !needUnrestrictedWrite && rules.length > 0 && capOn(caps, "allowedTools") {
             argv.push("--allowedTools")
             for i in 0..rules.length { argv.push(rules[i]); actualScope += " " + rules[i] }
+        }
+        if role == "intake" && extraDirs.length > 0 && capOn(caps, "tools") && capOn(caps, "strictMcp") && capOn(caps, "addDir") {
+            for di in 0..extraDirs.length {
+                if extraDirs[di] != "" && extraDirs[di][0] == "/" {
+                    argv.push("--add-dir")
+                    argv.push(extraDirs[di])
+                }
+            }
         }
     } else if provider == "codex" {
         argv.push("exec")

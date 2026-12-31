@@ -13,7 +13,7 @@ import { load } from "./log"
 import { effectiveBinding } from "./model"
 import { cards, formatDuration, goalDoneKey, plain } from "./notice"
 import { openDetailView } from "./pager"
-import { goalBlocker, hasValidReleaseGrant, isFresh, isOpenGoal, isOpenStep, needsReady, openAsks, parseMs, whole } from "./policy"
+import { defaultStep, goalBlocker, hasValidReleaseGrant, isFresh, isOpenGoal, isOpenStep, needsReady, openAsks, parseMs, whole } from "./policy"
 import { clampDisp, renderCard, renderEventNoticeCols, renderGoalReportCols, renderHistoryCols, renderLog, renderMarkdownCols, renderPlanDetailScope, renderResult, renderStatus } from "./render"
 import { hostCols, recvInput, sendFrame, startHost, stopHost, waitInput } from "./tty"
 import { sampleAttempt } from "./worker"
@@ -962,6 +962,88 @@ fn runHostLoop(v2root: string, cwd: string, title: string, initBanner: string, h
                 })
                 continue
             }
+            if inp.kind == "expand" {
+                // Ctrl+O 一键展开当前截断/最新长内容：优先聚焦卡片（步骤输出或计划）→ 最近活跃步骤 → 最新会话记录。
+                const freshDb = load(v2root, cwd, title)
+                const dCols = hostCols(host)
+                const clist = cards(freshDb)
+                let eKind = ""
+                let eTarget = ""
+                let eTitle = ""
+                let eBody = ""
+                let eBottom = false
+                let eFollow = false
+                if clist.length > 0 {
+                    const fc = focusedCard(clist)
+                    const cidx = fc.idx >= 0 ? fc.idx : 0
+                    const c = JSON.parse(clist[cidx])
+                    const cTarget = JSON.has(c, "id") ? String(c.id) : ""
+                    if cTarget != "" && JSON.has(freshDb.steps, cTarget) {
+                        const st = freshDb.steps[cTarget]
+                        const rawRes = renderResult(freshDb, cTarget)
+                        if st.state == "running" || rawRes == "暂无可查看的步骤输出。" {
+                            eKind = "log"
+                            eTarget = cTarget
+                            eTitle = cTarget + " 执行日志"
+                            eBody = renderLog(freshDb, cTarget)
+                            eBottom = true
+                            eFollow = st.state == "running"
+                        } else {
+                            eKind = "res"
+                            eTarget = cTarget
+                            eTitle = cTarget + " 完整内容"
+                            eBody = renderMarkdownCols(rawRes, true, dCols)
+                        }
+                    } else if String(c.kind) == "goal" || String(c.kind) == "stall" {
+                        eKind = "plan"
+                        eTitle = "计划与工作区状态"
+                        eBody = renderPlanDetailScope(freshDb, true, false)
+                    }
+                }
+                if eKind == "" {
+                    const sid = defaultStep(freshDb, "res")
+                    if sid != "" && JSON.has(freshDb.steps, sid) {
+                        const st = freshDb.steps[sid]
+                        if st.state == "running" {
+                            eKind = "log"
+                            eTarget = sid
+                            eTitle = sid + " 执行日志"
+                            eBody = renderLog(freshDb, sid)
+                            eBottom = true
+                            eFollow = true
+                        } else {
+                            const rawRes = renderResult(freshDb, sid)
+                            if rawRes != "暂无可查看的步骤输出。" {
+                                eKind = "res"
+                                eTarget = sid
+                                eTitle = sid + " 完整内容"
+                                eBody = renderMarkdownCols(rawRes, true, dCols)
+                            }
+                        }
+                    }
+                }
+                if eKind == "" {
+                    eKind = "history"
+                    eTitle = "会话记录（共 " + String(freshDb.messages.length) + " 条）"
+                    eBody = renderHistoryCols(freshDb, true, dCols)
+                    eBottom = true
+                }
+                activeDetailKind = eKind
+                activeDetailTarget = eTarget
+                activeDetailTitle = eTitle
+                activeDetailLastBody = eBody
+                activeDetailLastFollow = eFollow
+                const _ = sendFrame(host, {
+                    detail: {
+                        key: eKind + ":" + eTarget,
+                        title: eTitle,
+                        content: eBody,
+                        startBottom: eBottom,
+                        follow: eFollow
+                    }
+                })
+                continue
+            }
             if inp.kind == "line" {
                 lastQuickJson = ""
                 let line = inp.line
@@ -1101,7 +1183,7 @@ export fn runLoop(v2root: string, cwd: string, title: string): i32 {
     if tty {
         const permLabel = String(db.config.perm) == "auto" ? "默认自动执行" : "逐项确认模式"
         initBanner += fromCode(27) + "[1;36m🥕 " + plain(db.title) + fromCode(27) + "[0m" +
-            fromCode(27) + "[90m  直接告诉我你想做什么就好（" + permLabel + " · 输入 / 看操作 · PgUp 翻聊天 · Ctrl+D 退出）" + fromCode(27) + "[0m\n"
+            fromCode(27) + "[90m  直接告诉我你想做什么就好（" + permLabel + " · Ctrl+O 展开全文 · PgUp 翻聊天 · Ctrl+D 退出）" + fromCode(27) + "[0m\n"
         const host = startHost(tmpDir)
         if host.ok {
             defer stopHost(host)

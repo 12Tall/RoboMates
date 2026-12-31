@@ -9,7 +9,7 @@ import { detectVerifyCandidate, executeInput, executeSeen, executeSeenStrict } f
 import { append, load } from "../src/v2/log"
 import { migrateV1 } from "../src/v2/migrate"
 import { cards, goalDoneKey, goalReport, stepReport } from "../src/v2/notice"
-import { activeConstraints, nextActions, whole } from "../src/v2/policy"
+import { activeConstraints, nextActions, reworkTargets, whole } from "../src/v2/policy"
 import { buildStepPrompt, buildTurnPrompt } from "../src/v2/prompts"
 import { clampDisp, dispWidth, renderCard, renderEventNotice, renderHistory, renderMarkdown, renderMarkdownCols, renderPlanDetail } from "../src/v2/render"
 import { bottomStatusLine, collectHeartbeats, directAnswer, flushNewEvents, hasPreTyped, quickChoice } from "../src/v2/ui"
@@ -640,5 +640,253 @@ cli(verifyHome, ["ok", "S1", "已完成"], true)
 const verifiedDb = load(verifyHome + "/v2", temp, "默认工作区")
 check(verifiedDb.steps.S2.state == "done" && verifiedDb.steps.S2.evidence.command == "printf verified" && verifiedDb.steps.S3.state == "queued", "验收后应自动核验并停在未完成的审核步骤")
 check(cli(verifyHome, ["res", "S2"], true).indexOf("verified") >= 0, "res 应读取真实核验结果")
+
+// 16. 多前置审核返工精准路由（只退 S3 / 双退 S2+S3 / 崩溃漏退补退 / 旧日志文本兜底 / 歧义多上游卡片与 /no S2,S3）+ 启动后用户对话决策注入
+const r21 = temp + "/v2rework"
+const _, _ = makeDir(r21)
+put(r21, { kind: "bind", role: "intake", provider: "offline", model: "" })
+put(r21, { kind: "bind", role: "plan", provider: "claude", model: "opus" })
+put(r21, { kind: "bind", role: "architect", provider: "claude", model: "opus" })
+put(r21, { kind: "bind", role: "design", provider: "agy", model: "" })
+put(r21, { kind: "bind", role: "review", provider: "claude", model: "opus" })
+const n0Only: i32[] = [0]
+const n12: i32[] = [1, 2]
+const mInit = put(r21, { kind: "message", role: "user", text: "做安卓平板版" })
+put(r21, { kind: "message", role: "assistant", text: "请选路线：1. 连接主机 2. 独立运行 3. 先连主机再逐步独立" })
+const refM1: string[] = ["M" + String(mInit.event.seq)]
+put(r21, { kind: "goal.propose", title: "安卓方案", brief: "技术与界面并行", refs: refM1, autoStart: true,
+    steps: [
+        { role: "plan", text: "盘点功能", needs: noNeeds },
+        { role: "architect", text: "技术方案", needs: n0Only },
+        { role: "design", text: "界面设计", needs: n0Only },
+        { role: "review", text: "联合审核", needs: n12 }
+    ] })
+// 目标启动后用户在聊天里回复 "3"，总管关联到后续目标 G
+const mUser3 = put(r21, { kind: "message", role: "user", text: "3" })
+const refM3: string[] = ["M" + String(mUser3.event.seq)]
+put(r21, { kind: "goal.propose", title: "两阶段路线图", brief: "承接", refs: refM3, after: String(load(r21, temp, "并行区").goalIds[0]), autoStart: true,
+    steps: [{ role: "plan", text: "路线图", needs: noNeeds }] })
+
+fn endingRevs(attemptId: string, outcome: string, summary: string, revsJson: string) {
+    const e = JSON.parse(JSON.stringify(ending(attemptId, outcome, summary)))
+    e.inputRevs = JSON.parse(revsJson)
+    return e
+}
+
+// 完成 S1、S2、S3
+put(r21, ending(begin(r21, "S1", "step", "plan"), "done", "清单完成"))
+put(r21, endingRevs(begin(r21, "S2", "step", "architect"), "done", "技术完成", "{\"S1\":1}"))
+put(r21, endingRevs(begin(r21, "S3", "step", "design"), "done", "界面完成", "{\"S1\":1}"))
+
+// 验证 buildStepPrompt：S2/S4 可看到目标启动后的用户选择 "3" 及上一条总管选项，且 S4 提示含 reworkTargets 与可选 S2/S3
+const db21Prompt = load(r21, temp, "并行区")
+const s2Prompt = buildStepPrompt(db21Prompt, "S2", "nonce2")
+check(s2Prompt.indexOf("目标启动后用户在对话中的最新补充") >= 0 && s2Prompt.indexOf("先连主机再逐步独立") >= 0 && s2Prompt.indexOf("] 3") >= 0, "在途/返工步骤应看到目标启动后用户在对话中的选择及原选项")
+const s4Prompt = buildStepPrompt(db21Prompt, "S4", "nonce4")
+check(s4Prompt.indexOf("reworkTargets") >= 0 && s4Prompt.indexOf("S2") >= 0 && s4Prompt.indexOf("S3") >= 0, "审核提示词应列出可退回返工的上游步骤及 reworkTargets 字段")
+
+// 16a. 结构化只退 S3：reworkTargets=["S3"] -> nextActions 只退 S3，绝不误退 S2！
+const rev1Start = begin(r21, "S4", "step", "review")
+const rev1End = JSON.parse(JSON.stringify(ending(rev1Start, "review_fail", "技术方案 S2 已通过，只差界面方案 S3")))
+rev1End.verdict = "fail"
+rev1End.reworkTargets = ["S3"]
+rev1End.inputRevs = JSON.parse("{\"S2\":1,\"S3\":1}")
+put(r21, rev1End)
+const db21a = load(r21, temp, "并行区")
+const actsA = nextActions(db21a)
+const redoActsA: string[] = []
+for ai in 0..actsA.length {
+    if JSON.parse(actsA[ai]).kind == "redo" { redoActsA.push(actsA[ai]) }
+}
+check(redoActsA.length == 1 && JSON.parse(redoActsA[0]).targetId == "S3", "reworkTargets=[\"S3\"] 必须只自动退回 S3，不得误退 S2，实际=" + JSON.stringify(redoActsA))
+
+// 16b. 结构化双退 S2+S3 + 中途崩溃补退：
+const r22 = temp + "/v2rework2"
+const _, _ = makeDir(r22)
+put(r22, { kind: "bind", role: "plan", provider: "claude", model: "opus" })
+put(r22, { kind: "bind", role: "architect", provider: "claude", model: "opus" })
+put(r22, { kind: "bind", role: "design", provider: "agy", model: "" })
+put(r22, { kind: "bind", role: "review", provider: "claude", model: "opus" })
+put(r22, { kind: "goal.propose", title: "双退测试", brief: "", refs: noRefs, autoStart: true,
+    steps: [
+        { role: "plan", text: "盘点", needs: noNeeds },
+        { role: "architect", text: "技术", needs: n0Only },
+        { role: "design", text: "界面", needs: n0Only },
+        { role: "review", text: "审核", needs: n12 }
+    ] })
+put(r22, ending(begin(r22, "S1", "step", "plan"), "done", "ok"))
+put(r22, endingRevs(begin(r22, "S2", "step", "architect"), "done", "ok", "{\"S1\":1}"))
+put(r22, endingRevs(begin(r22, "S3", "step", "design"), "done", "ok", "{\"S1\":1}"))
+const rev2Start = begin(r22, "S4", "step", "review")
+const rev2End = JSON.parse(JSON.stringify(ending(rev2Start, "review_fail", "S2 和 S3 均需修改")))
+rev2End.verdict = "fail"
+rev2End.reworkTargets = ["S2", "S3"]
+rev2End.inputRevs = JSON.parse("{\"S2\":1,\"S3\":1}")
+put(r22, rev2End)
+const actsB = nextActions(load(r22, temp, "双退区"))
+check(actsB.length == 2 && JSON.parse(actsB[0]).targetId == "S2" && JSON.parse(actsB[1]).targetId == "S3", "双退应在同轮同时安排 S2 与 S3 返工")
+// 模拟只提交了 S2 返工并完成、S3 尚未返工（崩溃恢复场景）-> 必须先补退 S3，绝不能跳过 S3 直接重跑 S4！
+put(r22, { kind: "step.redo", stepId: "S2", reason: "返工S2", auto: true })
+put(r22, endingRevs(begin(r22, "S2", "step", "architect"), "done", "S2第2版", "{\"S1\":1}"))
+const actsCrash = nextActions(load(r22, temp, "双退区"))
+check(actsCrash.length == 1 && JSON.parse(actsCrash[0]).kind == "redo" && JSON.parse(actsCrash[0]).targetId == "S3", "崩溃恢复后必须先补退未升版的 S3，再复核 S4")
+// S3 也完成返工后 -> 才重新安排 S4 复核
+put(r22, { kind: "step.redo", stepId: "S3", reason: "返工S3", auto: true })
+put(r22, endingRevs(begin(r22, "S3", "step", "design"), "done", "S3第2版", "{\"S1\":1}"))
+const actsRecheck = nextActions(load(r22, temp, "双退区"))
+check(actsRecheck.length == 1 && JSON.parse(actsRecheck[0]).kind == "redo_stale" && JSON.parse(actsRecheck[0]).stepId == "S4", "双退均完成后应自动重新核验 S4")
+
+// 16c. 旧日志兼容（无 reworkTargets 字段）：文本明确点名“重做S3”命中 S3；歧义时不盲猜 S2，卡片同时列出 S2 与 S3，且支持 /no S2,S3
+const r23 = temp + "/v2rework3"
+const _, _ = makeDir(r23)
+put(r23, { kind: "bind", role: "plan", provider: "claude", model: "opus" })
+put(r23, { kind: "bind", role: "architect", provider: "claude", model: "opus" })
+put(r23, { kind: "bind", role: "design", provider: "agy", model: "" })
+put(r23, { kind: "bind", role: "review", provider: "claude", model: "opus" })
+put(r23, { kind: "goal.propose", title: "旧日志兼容", brief: "", refs: noRefs, autoStart: true,
+    steps: [
+        { role: "plan", text: "盘点", needs: noNeeds },
+        { role: "architect", text: "技术", needs: n0Only },
+        { role: "design", text: "界面", needs: n0Only },
+        { role: "review", text: "审核", needs: n12 }
+    ] })
+put(r23, ending(begin(r23, "S1", "step", "plan"), "done", "ok"))
+put(r23, endingRevs(begin(r23, "S2", "step", "architect"), "done", "ok", "{\"S1\":1}"))
+put(r23, endingRevs(begin(r23, "S3", "step", "design"), "done", "ok", "{\"S1\":1}"))
+const rev3Start = begin(r23, "S4", "step", "review")
+const rev3End = JSON.parse(JSON.stringify(ending(rev3Start, "review_fail", "技术方案 S2 已通过，请直接重做 S3")))
+rev3End.verdict = "fail"
+rev3End.inputRevs = JSON.parse("{\"S2\":1,\"S3\":1}")
+put(r23, rev3End)
+const db23a = load(r23, temp, "旧日志区")
+const rtsHint = reworkTargets(db23a, db23a.steps.S4)
+check(rtsHint.length == 1 && rtsHint[0] == "S3", "旧日志无 reworkTargets 但正文明确点名重做 S3 时应命中 S3 而非 S2")
+// “重做 S3 并参考 S2”只能命中 S3，不得误把 S2 也退回
+db23a.steps.S4.ask.text = "请重做 S3 并参考 S2 的接口设计"
+const rtsRef = reworkTargets(db23a, db23a.steps.S4)
+check(rtsRef.length == 1 && rtsRef[0] == "S3", "“重做 S3 并参考 S2”不得误伤 S2")
+// 停用的约束源消息不得通过 postGoalUserBlock 泄露给其他步骤
+const mRet = put(r21, { kind: "message", role: "user", text: "必须用已废弃方案Z" })
+const cRet = put(r21, { kind: "constraint.draft", mid: "M" + String(mRet.event.seq), quote: "必须用已废弃方案Z", scope: "S3", rule: "必须用已废弃方案Z" })
+put(r21, { kind: "retire", cid: "C" + String(cRet.event.seq), expect: String(cRet.event.seq), reason: "作废" })
+check(buildStepPrompt(load(r21, temp, "并行区"), "S2", "nret").indexOf("已废弃方案Z") < 0, "已停用的约束源消息不得泄露给其他步骤")
+// S3 自动返工已达上限 2 次，用户手动改让 S2 返工完成后，S4 必须触发 redo_stale 重新复核
+put(r23, { kind: "step.redo", stepId: "S3", reason: "r1", auto: true })
+put(r23, endingRevs(begin(r23, "S3", "step", "design"), "done", "v2", "{\"S1\":1}"))
+put(r23, { kind: "step.redo", stepId: "S3", reason: "r2", auto: true })
+put(r23, endingRevs(begin(r23, "S3", "step", "design"), "done", "v3", "{\"S1\":1}"))
+put(r23, { kind: "step.redo", stepId: "S4", reason: "recheck", auto: true })
+const rev3bStart = begin(r23, "S4", "step", "review")
+const rev3bEnd = JSON.parse(JSON.stringify(ending(rev3bStart, "review_fail", "仍需重做 S3")))
+rev3bEnd.verdict = "fail"
+rev3bEnd.reworkTargets = ["S3"]
+rev3bEnd.inputRevs = JSON.parse("{\"S2\":1,\"S3\":3}")
+put(r23, rev3bEnd)
+// 用户改让 S2 回去修改并完成 -> S4 必须重新核验！
+put(r23, { kind: "step.redo", stepId: "S2", reason: "用户改让 S2 调整", auto: false })
+put(r23, endingRevs(begin(r23, "S2", "step", "architect"), "done", "S2第2版", "{\"S1\":1}"))
+const actsAlt = nextActions(load(r23, temp, "旧日志区"))
+check(actsAlt.length == 1 && JSON.parse(actsAlt[0]).kind == "redo_stale" && JSON.parse(actsAlt[0]).stepId == "S4", "点名目标满次后用户改让另一前置完成时，审核必须触发复核")
+
+// 歧义（未点名谁）：不得盲猜 S2 自动返工，卡片必须同时提供 S2 和 S3 选项，且 /no S2,S3 生效
+const r24 = temp + "/v2rework4"
+const _, _ = makeDir(r24)
+put(r24, { kind: "bind", role: "plan", provider: "claude", model: "opus" })
+put(r24, { kind: "bind", role: "architect", provider: "claude", model: "opus" })
+put(r24, { kind: "bind", role: "design", provider: "agy", model: "" })
+put(r24, { kind: "bind", role: "review", provider: "claude", model: "opus" })
+put(r24, { kind: "goal.propose", title: "歧义测试", brief: "", refs: noRefs, autoStart: true,
+    steps: [
+        { role: "plan", text: "盘点", needs: noNeeds },
+        { role: "architect", text: "技术", needs: n0Only },
+        { role: "design", text: "界面", needs: n0Only },
+        { role: "review", text: "审核", needs: n12 }
+    ] })
+put(r24, ending(begin(r24, "S1", "step", "plan"), "done", "ok"))
+put(r24, endingRevs(begin(r24, "S2", "step", "architect"), "done", "ok", "{\"S1\":1}"))
+put(r24, endingRevs(begin(r24, "S3", "step", "design"), "done", "ok", "{\"S1\":1}"))
+const rev4Start = begin(r24, "S4", "step", "review")
+const rev4End = JSON.parse(JSON.stringify(ending(rev4Start, "review_fail", "两份方案存在冲突，请处理")))
+rev4End.verdict = "fail"
+rev4End.inputRevs = JSON.parse("{\"S2\":1,\"S3\":1}")
+put(r24, rev4End)
+const db24 = load(r24, temp, "歧义区")
+check(nextActions(db24).length == 0, "多前置审核未点名时不得盲猜 needs[0] 自动返工")
+const ambCards = cards(db24)
+check(ambCards.length == 1 && ambCards[0].indexOf("/no S2 ") >= 0 && ambCards[0].indexOf("/no S3 ") >= 0, "多前置歧义卡片必须同时提供 S2 与 S3 返工选项")
+executeInput(r24, temp, "歧义区", "/no S2,S3 一起按新方案调整")
+const db24After = load(r24, temp, "歧义区")
+check(db24After.steps.S2.rev == 2 && db24After.steps.S3.rev == 2, "/no S2,S3 应一次退回多个步骤")
+
+// 25. 总管单步提议 release.command（免手配全局 !release，且不改全局配置、禁 goal 批量授权、禁单键确认）
+const r25 = temp + "/v2relcmd"
+const _, _ = makeDir(r25)
+const prompt25 = buildTurnPrompt(load(r25, temp, "发布区"), noRefs, "nonce25")
+check(prompt25.indexOf("command") >= 0 && prompt25.indexOf("release") >= 0, "未配全局 !release 时也应提示总管可用 release.command 提议发布")
+
+let badMulti = ""
+try {
+    put(r25, { kind: "goal.propose", title: "多行命令", brief: "拒绝", refs: noRefs, steps: [
+        { role: "release", text: "发布", command: "echo a\necho b", needs: noNeeds }
+    ] })
+} catch (err) { badMulti = String(err) }
+check(badMulti.indexOf("单行") >= 0, "多行 release.command 必须被拒绝")
+
+let badCtrl = ""
+try {
+    put(r25, { kind: "goal.propose", title: "控制字符", brief: "拒绝", refs: noRefs, steps: [
+        { role: "release", text: "发布", command: "echo " + fromCode(27) + "x", needs: noNeeds }
+    ] })
+} catch (err) { badCtrl = String(err) }
+check(badCtrl.indexOf("控制字符") >= 0, "含控制字符的 release.command 必须被拒绝")
+
+let badRoleCmd = ""
+try {
+    put(r25, { kind: "goal.propose", title: "非发布步骤带命令", brief: "拒绝", refs: noRefs, steps: [
+        { role: "dev", text: "开发", command: "echo nope", needs: noNeeds }
+    ] })
+} catch (err) { badRoleCmd = String(err) }
+check(badRoleCmd.indexOf("只有 release 步骤") >= 0, "非 release 步骤携带 command 必须被拒绝")
+
+put(r25, { kind: "goal.propose", title: "执行单步发布", brief: "直接发布", refs: noRefs, autoStart: true, startRelease: true, steps: [
+    { role: "release", text: "运行发布脚本", command: "echo SHIP_OK", needs: noNeeds }
+] })
+const db25 = load(r25, temp, "发布区")
+check(db25.config.release == "", "单步 release.command 不得改写全局 config.release")
+check(db25.steps.S1.releaseCmd == "echo SHIP_OK", "步骤应持久化保存 releaseCmd")
+const relCards25 = cards(db25)
+check(relCards25.length == 1 && relCards25[0].indexOf("总管拟定的发布命令") >= 0 && relCards25[0].indexOf("echo SHIP_OK") >= 0, "发布确认卡片应展示总管拟定的单步发布命令")
+const relCardObj25 = JSON.parse(relCards25[0])
+check(quickChoice(db25, true, String(relCardObj25.key), whole(db25.seq), 1, "1").action != "run", "发布卡片严禁数字单键放行")
+const seen25 = JSON.parse("{}")
+seen25[relCardObj25.id] = relCardObj25.stamp
+let badGoalScope = ""
+try {
+    executeSeenStrict(r25, temp, "发布区", "/allow S1 goal", seen25, true)
+} catch (err) { badGoalScope = String(err) }
+check(badGoalScope.indexOf("单步生效") >= 0, "发布步骤严禁 goal 批量授权")
+executeSeenStrict(r25, temp, "发布区", "/allow S1", seen25, true)
+const db25Allowed = load(r25, temp, "发布区")
+const acts25 = nextActions(db25Allowed)
+check(acts25.length == 1 && JSON.parse(acts25[0]).stepId == "S1", "单步发布经 /allow 确认后应进入可执行队列")
+
+// 26. 独立验收/审核步骤失败且无上游可返工步骤时，卡片把“看详细意见”排第一并提示先修复再重查
+const r26 = temp + "/v2standalone"
+const _, _ = makeDir(r26)
+put(r26, { kind: "bind", role: "test", provider: "claude", model: "" })
+put(r26, { kind: "goal.propose", title: "独立检查", brief: "仅检查", refs: noRefs, autoStart: true, steps: [
+    { role: "test", text: "跑联调验收", needs: noNeeds }
+] })
+const t26Start = begin(r26, "S1", "step", "test")
+const t26End = JSON.parse(JSON.stringify(ending(t26Start, "review_fail", "发现3个阻塞问题")))
+t26End.verdict = "fail"
+t26End.askText = "发现3个阻塞问题"
+put(r26, t26End)
+const db26 = load(r26, temp, "独立区")
+const standCards = cards(db26)
+check(standCards.length == 1, "独立检查失败应生成确认卡片")
+const sc26 = JSON.parse(standCards[0])
+check(sc26.body.indexOf("未修复前直接重查结果可能相同") >= 0, "无上游可返工时应提示先修复再重查")
+check(sc26.choices.length >= 2 && sc26.choices[0].line.indexOf("/res S1") == 0 && sc26.choices[1].line.indexOf("/retry S1") == 0, "无上游可返工时选项 1 应为查看详情，选项 2 为修复后再查")
 
 print("v2 命令/迁移/终端全部通过，检查数 " + String(checks))

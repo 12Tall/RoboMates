@@ -6,7 +6,7 @@ import { member } from "../roles"
 import { blank, excerpt } from "../text"
 import { grantEffectWith } from "./adapters"
 import { effectiveBinding } from "./model"
-import { effectiveStepBinding, isHeld, openAsks, parseMs, reworkTarget, stallReasons, stepStamp, whole } from "./policy"
+import { effectiveStepBinding, isHeld, openAsks, parseMs, releaseCommand, reworkTarget, reworkTargets, stallReasons, stepStamp, upstreamCandidates, whole } from "./policy"
 import { parseTail } from "./protocol"
 import { readFileTail } from "./worker"
 
@@ -249,18 +249,19 @@ fn releaseCard(db, s, stamp: string): string {
     const none: string[] = []
     const id = String(s.id)
     const who = agentTag(db, s)
-    const command = String(db.config.release)
+    const proposed = JSON.has(s, "releaseCmd") && s.releaseCmd != null && !blank(String(s.releaseCmd))
+    const command = releaseCommand(db, s)
     let body = "任务：" + oneLine(s.text, 160)
     if blank(command) {
         body = addLine(body, "尚未配置发布命令，现在无法自动发布。")
         return card("release", id, stamp, id + " " + who + " 发布等待处理", body, none,
             "先用 !release <命令> 配置；若已手工发布，输入 /ok " + id + " <说明>")
     }
-    body = addLine(body, "发布命令：" + exact(command))
+    body = addLine(body, (proposed ? "总管拟定的发布命令（仅本次生效，不改全局配置）：" : "发布命令：") + exact(command))
     body = addLine(body, "工作目录：" + exact(String(db.cwd)))
     body = addLine(body, "批准后会立即执行，可能无法撤销。")
     return card("release", id, stamp, id + " " + who + " 等待你授权发布", body, none,
-        "批准 /allow " + id + " · 若已手工发布，输入 /ok " + id + " <说明>")
+        "确认执行输入 allow " + id + " · 放弃输入 /cancel " + String(s.goalId) + " · 已手工发布输入 /ok " + id + " <说明>")
 }
 
 fn permissionCard(db, s, stamp: string): string {
@@ -293,7 +294,7 @@ fn askCard(db, s, stamp: string): string {
     const kind = String(s.ask.kind)
     if kind == "permission" { return permissionCard(db, s, stamp) }
     const choices: string[] = []
-    const more = "用 /res " + id + " 查看全文"
+    const more = "按 Ctrl+O 展开全文（或 /res " + id + "）"
     let body = kind == "question" ? "提出成员：" + who : ""
     body = addLine(body, "任务：" + oneLine(s.text, 160))
     body = addLine(body, clip(String(s.ask.text), 12, 1600, more))
@@ -334,16 +335,74 @@ fn askCard(db, s, stamp: string): string {
         hint = "要修改请说 /no " + id + " 修改意见"
     } else if kind == "review_fail" {
         title = id + " " + who + (role == "test" ? " 测试没通过" : " 发现需要修改")
-        const target = reworkTarget(db, s)
-        if target != "" && db.steps[target].state == "done" {
-            let tname = target
-            try { tname = String(member(String(db.steps[target].role)).name) + "(" + target + ")" } catch (_) {}
-            choices.push(choice("让 " + tname + " 回去修改", "/no " + target + " " + id + " 未通过：" + oneLine(String(s.ask.text), 500)))
-        } else {
-            choices.push(choice("再检查一次", "/retry " + id))
+        const rts = reworkTargets(db, s)
+        const cands = upstreamCandidates(db, s)
+        const doneRts: string[] = []
+        const doneCands: string[] = []
+        for ri in 0..rts.length {
+            if JSON.has(db.steps, rts[ri]) && db.steps[rts[ri]].state == "done" { doneRts.push(rts[ri]) }
         }
-        choices.push(choice("看详细意见", "/res " + id))
-        hint = "确定要跳过可输入 /override " + id + " 原因"
+        for ci in 0..cands.length {
+            if JSON.has(db.steps, cands[ci]) && db.steps[cands[ci]].state == "done" { doneCands.push(cands[ci]) }
+        }
+        const redoNote = id + " 未通过：" + oneLine(String(s.ask.text), 500)
+        if doneRts.length >= 2 {
+            let idsComma = ""
+            let idsCn = ""
+            for ri in 0..doneRts.length {
+                if ri > 0 { idsComma += ","; idsCn += "、" }
+                idsComma += doneRts[ri]
+                idsCn += doneRts[ri]
+            }
+            choices.push(choice("让 " + idsCn + " 一起回去修改", "/no " + idsComma + " " + redoNote))
+            for ri in 0..doneRts.length {
+                if choices.length >= 3 { break }
+                const tid = doneRts[ri]
+                let tname = tid
+                try { tname = String(member(String(db.steps[tid].role)).name) + "(" + tid + ")" } catch (_) {}
+                choices.push(choice("只让 " + tname + " 回去修改", "/no " + tid + " " + redoNote))
+            }
+        } else if doneRts.length == 1 {
+            const tid = doneRts[0]
+            let tname = tid
+            try { tname = String(member(String(db.steps[tid].role)).name) + "(" + tid + ")" } catch (_) {}
+            choices.push(choice("让 " + tname + " 回去修改", "/no " + tid + " " + redoNote))
+            for ci in 0..doneCands.length {
+                if choices.length >= 3 { break }
+                const oid = doneCands[ci]
+                if oid == tid { continue }
+                let oname = oid
+                try { oname = String(member(String(db.steps[oid].role)).name) + "(" + oid + ")" } catch (_) {}
+                choices.push(choice("改让 " + oname + " 回去修改", "/no " + oid + " " + redoNote))
+            }
+        } else if doneCands.length >= 1 {
+            for ci in 0..doneCands.length {
+                if choices.length >= 3 { break }
+                const cid = doneCands[ci]
+                let cname = cid
+                try { cname = String(member(String(db.steps[cid].role)).name) + "(" + cid + ")" } catch (_) {}
+                choices.push(choice("让 " + cname + " 回去修改", "/no " + cid + " " + redoNote))
+            }
+        } else {
+            body = addLine(body, "提示：当前没有可自动退回的上游开发步骤，未修复前直接重查结果可能相同。")
+            choices.push(choice("看详细意见", "/res " + id))
+            choices.push(choice("修复后再检查一次", "/retry " + id))
+        }
+        if doneCands.length >= 1 {
+            choices.push(choice("看详细意见", "/res " + id))
+        }
+        if doneCands.length >= 2 {
+            let allCsv = ""
+            for ci in 0..doneCands.length {
+                if ci > 0 { allCsv += "," }
+                allCsv += doneCands[ci]
+            }
+            hint = "也可同时退回多个：/no " + allCsv + " 意见 · 跳过可输入 /override " + id + " 原因"
+        } else if doneCands.length == 0 {
+            hint = "可直接打字让宫廷胡萝卜安排修复任务 · 或输入 /override " + id + " 原因跳过"
+        } else {
+            hint = "确定要跳过可输入 /override " + id + " 原因"
+        }
     } else {
         choices.push(choice("再试一次", "/retry " + id))
         choices.push(choice("看报错日志", "/log " + id))

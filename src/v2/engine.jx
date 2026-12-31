@@ -5,10 +5,10 @@ import { utf8Length } from "std.unicode"
 import { detectProviders } from "../doctor"
 import { append, load, refresh } from "./log"
 import { effectiveBinding } from "./model"
-import { canStart, constraintMessage, defaultAfter, effectiveStepBinding, expectedReleaseTree, hasReviewAfter, nextActions, stepStamp, whole } from "./policy"
+import { canStart, constraintMessage, defaultAfter, effectiveStepBinding, expectedReleaseTree, hasReviewAfter, nextActions, releaseCommand, stepStamp, whole } from "./policy"
 import { makeNonce, parseTail, validateTurnSchema } from "./protocol"
 import { buildStepPrompt, buildTurnPrompt } from "./prompts"
-import { buildArgsAuto, grantEffectWith, invalidateProviderCaps } from "./adapters"
+import { buildArgsAuto, buildArgsAutoWithDirs, grantEffectWith, invalidateProviderCaps } from "./adapters"
 import { changedFiles, judgeStep, snapshotTree } from "./evidence"
 import { surveyWorkspaceEnv } from "./env"
 import { isAlive, isStoppedMark, readExit, readFileTail, spawnAttempt, stopAttempt } from "./worker"
@@ -55,6 +55,13 @@ fn release(token: string) {
 fn field(obj, key: string): string {
     if !JSON.has(obj, key) || obj[key] == null { return "" }
     return String(obj[key])
+}
+
+fn blank(s: string): bool {
+    for i in 0..s.length {
+        if " \r\n\t".indexOf(s[i]) < 0 { return false }
+    }
+    return true
 }
 
 fn quotedMessage(db, ids: string[], quote: string) {
@@ -140,8 +147,9 @@ fn turnAction(db, attempt, data) {
 fn endEvent(db, a, code: i32, treeAfter: string) {
     const changes = changedFiles(db.cwd, a.treeBefore, treeAfter, 24)
     const noOpts: string[] = []
+    const noRework: string[] = []
     return { kind: "attempt.end", attemptId: a.id, exit: code, timedOut: code == 124 || code == 137,
-        treeAfter, changes, outcome: "failed", level: "verified", verdict: "", summary: "", askText: "", options: noOpts, permRequest: null,
+        treeAfter, changes, outcome: "failed", level: "verified", verdict: "", summary: "", askText: "", options: noOpts, reworkTargets: noRework, permRequest: null,
         inputRevs: a.inputRevs, note: "", msgText: "", stopped: false, keepMsgs: false }
 }
 
@@ -426,7 +434,7 @@ fn finish(db, a, code: i32, notices: string[]) {
         refresh(db)
         const original, failure = readText(a.dir + "/prompt.txt", 16777216)
         if failure != null { throw failure }
-        const current = a.kind == "verify" ? db.config.verify : db.config.release
+        const current = a.kind == "verify" ? db.config.verify : releaseCommand(db, step)
         if original != current { throw "执行期间命令配置已更改，请核对并重试" }
     }
     const result = judgeStep(db, step, a, tail, code, command ? raw : tail.body, tree)
@@ -436,6 +444,7 @@ fn finish(db, a, code: i32, notices: string[]) {
     event.summary = result.summary
     event.askText = result.askText
     event.options = result.options
+    event.reworkTargets = result.reworkTargets
     event.permRequest = result.permRequest
     event.note = result.note
 
@@ -531,10 +540,127 @@ fn recover(db, notices: string[]) {
     }
 }
 
+// 从当前工作区最近步骤成果、目标说明和用户消息中提取经白名单校验的同级产物目录（如 ../robotou-android-spike），
+// 仅用于只读 intake 的 --add-dir，严格排除 HOME 自身、隐藏目录（.ssh/.config 等）和符号链接越狱。
+export fn collectIntakeReadDirs(db): string[] {
+    const out: string[] = []
+    if db.cwd == "" { return out }
+    let corpus = ""
+    let si = db.stepIds.length - 1
+    let scanned = 0
+    while si >= 0 && scanned < 12 {
+        const s = db.steps[db.stepIds[si]]
+        if s != null && !blank(String(s.lastResult)) { corpus += " " + String(s.lastResult) }
+        si -= 1
+        scanned += 1
+    }
+    let gi = db.goalIds.length - 1
+    let gscan = 0
+    while gi >= 0 && gscan < 6 {
+        const g = db.goals[db.goalIds[gi]]
+        if g != null && !blank(String(g.brief)) { corpus += " " + String(g.brief) }
+        gi -= 1
+        gscan += 1
+    }
+    let mi = db.messages.length - 1
+    let mscan = 0
+    while mi >= 0 && mscan < 6 {
+        const m = JSON.parse(db.messages[mi])
+        if m != null && m.role == "user" && !blank(String(m.text)) {
+            corpus += " " + String(m.text)
+            mscan += 1
+        }
+        mi -= 1
+    }
+    if corpus.indexOf("/") < 0 { return out }
+    ensureDir(db.root + "/tmp")
+    const baseFile = db.root + "/tmp/intake-base-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
+    const baseScript =
+        "umask 077\n" +
+        "realcwd=$(/usr/bin/readlink -f \"$1\" 2>/dev/null || (cd -- \"$1\" 2>/dev/null && pwd -P) || true)\n" +
+        "[ -n \"$realcwd\" ] || exit 0\n" +
+        "parent=$(/usr/bin/dirname -- \"$realcwd\" 2>/dev/null || dirname -- \"$realcwd\" 2>/dev/null || true)\n" +
+        "[ -n \"$parent\" ] && [ \"$parent\" != \"/\" ] || exit 0\n" +
+        "printf '%s\\n%s\\n' \"$realcwd\" \"$parent\" > \"$2\"\n"
+    const _, _ = runProcess("/bin/bash", ["-c", baseScript, "intake-base", db.cwd, baseFile])
+    const baseRaw, berr = readText(baseFile, 4096)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", baseFile])
+    if berr != null { return out }
+    const nl = baseRaw.indexOf("\n")
+    if nl <= 0 { return out }
+    const realcwd = baseRaw.slice(0, nl)
+    const restBase = baseRaw.slice(nl + 1, baseRaw.length)
+    const nl2 = restBase.indexOf("\n")
+    const parent = nl2 >= 0 ? restBase.slice(0, nl2) : restBase
+    if blank(realcwd) || blank(parent) || parent == "/" { return out }
+
+    const prefix = parent + "/"
+    const stopChars = "/ \t\r\n\"'()[]{}<>，。；：、`"
+    const cands: string[] = []
+    const seen = JSON.parse("{}")
+    let pos = 0
+    while pos < corpus.length && cands.length < 8 {
+        const hit = corpus.slice(pos, corpus.length).indexOf(prefix)
+        if hit < 0 { break }
+        const segStart = pos + hit + prefix.length
+        let segEnd = segStart
+        while segEnd < corpus.length && stopChars.indexOf(corpus[segEnd]) < 0 { segEnd += 1 }
+        const top = corpus.slice(segStart, segEnd)
+        pos = segEnd > segStart ? segEnd : segStart + 1
+        if top == "" || top[0] == "." || top.indexOf("..") >= 0 { continue }
+        if parent + "/" + top == realcwd { continue }
+        if JSON.has(seen, top) { continue }
+        seen[top] = true
+        cands.push(top)
+    }
+    if cands.length == 0 { return out }
+
+    const outFile = db.root + "/tmp/intake-dirs-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
+    const checkScript =
+        "umask 077\n" +
+        "realcwd=$1; parent=$2; out=$3; shift 3\n" +
+        "for top in \"$@\"; do\n" +
+        "  cand=\"$parent/$top\"\n" +
+        "  [ \"$cand\" = \"$realcwd\" ] && continue\n" +
+        "  [ -d \"$cand\" ] || continue\n" +
+        "  realcand=$(/usr/bin/readlink -f \"$cand\" 2>/dev/null || true)\n" +
+        "  [ -n \"$realcand\" ] && [ \"$realcand\" != \"$realcwd\" ] || continue\n" +
+        "  case \"$realcand\" in\n" +
+        "    \"$parent\"/*) ;;\n" +
+        "    *) continue ;;\n" +
+        "  esac\n" +
+        "  realrel=${realcand#\"$parent/\"}\n" +
+        "  case \"$realrel\" in\n" +
+        "    \"\"|.*|*/.*|*..*) continue ;;\n" +
+        "  esac\n" +
+        "  printf '%s\\n' \"$realcand\"\n" +
+        "done | /usr/bin/sort -u | /usr/bin/head -n 3 > \"$out\" 2>/dev/null || true\n"
+    const argv: string[] = ["-c", checkScript, "intake-dirs", realcwd, parent, outFile]
+    for i in 0..cands.length { argv.push(cands[i]) }
+    const _, _ = runProcess("/bin/bash", argv)
+    const raw, rerr = readText(outFile, 4096)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", outFile])
+    if rerr != null { return out }
+    if blank(raw) { return out }
+    let start = 0
+    for i in 0..raw.length {
+        if raw[i] == "\n" {
+            const line = raw.slice(start, i)
+            if !blank(line) && line[0] == "/" { out.push(line) }
+            start = i + 1
+        }
+    }
+    if start < raw.length {
+        const tail = raw.slice(start, raw.length)
+        if !blank(tail) && tail[0] == "/" { out.push(tail) }
+    }
+    return out
+}
+
 fn prepare(db, a) {
     const file = a.dir + "/prompt.txt"
     if a.kind == "verify" || a.kind == "release" {
-        const command = a.kind == "verify" ? db.config.verify : db.config.release
+        const command = a.kind == "verify" ? db.config.verify : releaseCommand(db, db.steps[a.stepId])
         if command == "" { throw "请先配置 " + a.kind + " 命令" }
         // prompt.txt 保留原命令供配置一致性校验，argv 合并 stderr 避免编译错误丢失。
         save(file, command)
@@ -543,15 +669,17 @@ fn prepare(db, a) {
     }
     const grants: string[] = []
     let prompt = ""
+    let extraDirs: string[] = []
     if a.kind == "turn" {
         prompt = buildTurnPrompt(db, a.msgIds, a.nonce)
+        extraDirs = collectIntakeReadDirs(db)
     } else {
         const step = db.steps[a.stepId]
         for i in 0..step.grants.length { grants.push(step.grants[i]) }
         prompt = buildStepPrompt(db, a.stepId, a.nonce)
     }
     save(file, prompt)
-    return buildArgsAuto(a.provider, a.model, a.role, grants, file, String(db.config.perm), db.root + "/tmp")
+    return buildArgsAutoWithDirs(a.provider, a.model, a.role, grants, file, String(db.config.perm), db.root + "/tmp", extraDirs)
 }
 
 fn start(db, action, notices: string[]) {
@@ -595,7 +723,7 @@ fn start(db, action, notices: string[]) {
         }
     }
     const command = kind == "verify" || kind == "release"
-    const cmdText = kind == "verify" ? String(db.config.verify) : (kind == "release" ? String(db.config.release) : "")
+    const cmdText = kind == "verify" ? String(db.config.verify) : (kind == "release" ? releaseCommand(db, db.steps[stepId]) : "")
     const provider = command ? "shell" : binding.provider
     const model = command ? "" : binding.model
     const nonce = makeNonce(db.seq, monotonicNanos())
