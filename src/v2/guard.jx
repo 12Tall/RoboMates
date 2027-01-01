@@ -143,35 +143,52 @@ export fn probeHostGuard() {
     const rawDbus, dErr = getEnv("DBUS_SESSION_BUS_ADDRESS")
     const dbusVal = dErr == null ? rawDbus : ""
     const outFile = "/tmp/rbm-guard-probe-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
-    const script =
-        "umask 077; exec 2>/dev/null\n" +
-        "export PATH=\"$2\"\n" +
-        "[ -n \"$3\" ] && export XDG_RUNTIME_DIR=\"$3\"\n" +
-        "[ -n \"$4\" ] && export DBUS_SESSION_BUS_ADDRESS=\"$4\"\n" +
-        "TO=/usr/bin/timeout; [ -x \"$TO\" ] || TO=timeout\n" +
-        "cg2=0; [ -f /sys/fs/cgroup/cgroup.controllers ] && cg2=1\n" +
-        "usys=0\n" +
-        "if [ -x /usr/bin/systemd-run ] && [ -x /usr/bin/systemctl ]; then\n" +
-        "  \"$TO\" 2 /usr/bin/systemctl --user show rbm.slice -p Id >/dev/null 2>&1 && usys=1\n" +
-        "fi\n" +
-        "self_oom=$(cat /proc/self/oom_score_adj 2>/dev/null || echo 0)\n" +
-        "self_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -n 1)\n" +
-        "oomd=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active systemd-oomd 2>/dev/null)\" = active ] && oomd=1\n" +
-        "early=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active earlyoom 2>/dev/null)\" = active ] && early=1\n" +
-        "zram=0; [ -b /dev/zram0 ] && zram=1\n" +
-        "sys_min=$(cat /sys/fs/cgroup/system.slice/memory.min 2>/dev/null || echo 0)\n" +
-        "ssh_unit=\"\"; ssh_cfg_oom=\"\"\n" +
-        "if [ -x /usr/bin/systemctl ]; then\n" +
-        "  for u in ssh.service sshd.service; do\n" +
-        "    if \"$TO\" 2 /usr/bin/systemctl list-unit-files \"$u\" 2>/dev/null | grep -q \"$u\"; then\n" +
-        "      ssh_unit=$u\n" +
-        "      ssh_cfg_oom=$(\"$TO\" 2 /usr/bin/systemctl show \"$u\" -p OOMScoreAdjust --value 2>/dev/null || true)\n" +
-        "      break\n" +
-        "    fi\n" +
-        "  done\n" +
-        "fi\n" +
-        "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' " +
-        "\"$cg2\" \"$usys\" \"$self_oom\" \"$self_cg\" \"$oomd\" \"$early\" \"$zram\" \"$sys_min\" \"$ssh_unit\" \"$ssh_cfg_oom\" > \"$1\"\n"
+    let script = "umask 077; exec 2>/dev/null\n"
+    script += "export PATH=\"$2\"\n"
+    script += "[ -n \"$3\" ] && export XDG_RUNTIME_DIR=\"$3\"\n"
+    script += "[ -n \"$4\" ] && export DBUS_SESSION_BUS_ADDRESS=\"$4\"\n"
+    script += "TO=/usr/bin/timeout; [ -x \"$TO\" ] || TO=timeout\n"
+    script += "cg2=0; [ -f /sys/fs/cgroup/cgroup.controllers ] && cg2=1\n"
+    script += "usys=0\n"
+    script += "if [ -x /usr/bin/systemd-run ] && [ -x /usr/bin/systemctl ]; then\n"
+    script += "  \"$TO\" 2 /usr/bin/systemctl --user show rbm.slice -p Id >/dev/null 2>&1 && usys=1\n"
+    script += "fi\n"
+    script += "self_oom=$(cat /proc/self/oom_score_adj 2>/dev/null || echo 0)\n"
+    script += "self_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -n 1)\n"
+    script += "oomd=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active systemd-oomd 2>/dev/null)\" = active ] && oomd=1\n"
+    script += "early=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active earlyoom 2>/dev/null)\" = active ] && early=1\n"
+    script += "zram=0; [ -b /dev/zram0 ] && zram=1\n"
+    script += "sys_min=$(cat /sys/fs/cgroup/system.slice/memory.min 2>/dev/null || echo 0)\n"
+    script += "ssh_unit=\"\"; ssh_cfg_oom=\"\"\n"
+    script += "cf_unit=\"\"; cf_pid=0; cf_oom=0; cf_cg=\"\"; cf_min=\"0\"\n"
+    script += "if [ -x /usr/bin/systemctl ]; then\n"
+    script += "  for u in ssh.service sshd.service; do\n"
+    script += "    if \"$TO\" 2 /usr/bin/systemctl list-unit-files \"$u\" 2>/dev/null | grep -q \"$u\"; then\n"
+    script += "      ssh_unit=$u\n"
+    script += "      ssh_cfg_oom=$(\"$TO\" 2 /usr/bin/systemctl show \"$u\" -p OOMScoreAdjust --value 2>/dev/null || true)\n"
+    script += "      break\n"
+    script += "    fi\n"
+    script += "  done\n"
+    script += "  if \"$TO\" 2 /usr/bin/systemctl list-unit-files cloudflared.service 2>/dev/null | grep -q cloudflared.service; then\n"
+    script += "    cf_unit=cloudflared.service\n"
+    script += "    cf_pid=$(\"$TO\" 2 /usr/bin/systemctl show cloudflared.service -p MainPID --value 2>/dev/null || echo 0)\n"
+    script += "    cf_oom=$(\"$TO\" 2 /usr/bin/systemctl show cloudflared.service -p OOMScoreAdjust --value 2>/dev/null || echo 0)\n"
+    script += "    cf_min=$(\"$TO\" 2 /usr/bin/systemctl show cloudflared.service -p MemoryMin --value 2>/dev/null || echo 0)\n"
+    script += "  fi\n"
+    script += "fi\n"
+    script += "if [ \"${cf_pid:-0}\" -le 0 ] 2>/dev/null; then\n"
+    script += "  cf_pid=$(pgrep -x cloudflared 2>/dev/null | head -n 1)\n"
+    script += "  [ -n \"$cf_pid\" ] || cf_pid=0\n"
+    script += "fi\n"
+    script += "if [ \"${cf_pid:-0}\" -gt 0 ] 2>/dev/null && [ -r \"/proc/$cf_pid/oom_score_adj\" ]; then\n"
+    script += "  cf_oom=$(cat \"/proc/$cf_pid/oom_score_adj\" 2>/dev/null || echo \"${cf_oom:-0}\")\n"
+    script += "  cf_cg=$(sed -n 's/^0:://p' \"/proc/$cf_pid/cgroup\" 2>/dev/null | head -n 1)\n"
+    script += "  if [ -n \"$cf_cg\" ] && [ -r \"/sys/fs/cgroup$cf_cg/memory.min\" ]; then\n"
+    script += "    cf_min=$(cat \"/sys/fs/cgroup$cf_cg/memory.min\" 2>/dev/null || echo \"${cf_min:-0}\")\n"
+    script += "  fi\n"
+    script += "fi\n"
+    script += "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' "
+    script += "\"$cg2\" \"$usys\" \"$self_oom\" \"$self_cg\" \"$oomd\" \"$early\" \"$zram\" \"$sys_min\" \"$ssh_unit\" \"$ssh_cfg_oom\" \"$cf_unit\" \"$cf_pid\" \"$cf_oom\" \"$cf_cg\" \"$cf_min\" > \"$1\"\n"
     const _, _ = runProcess("/bin/bash", ["-c", script, "guard-probe", outFile, pathVal, xdgVal, dbusVal])
     const raw, rerr = readText(outFile, 8192)
     const _, _ = runProcess("/bin/rm", ["-f", "--", outFile])
@@ -179,7 +196,8 @@ export fn probeHostGuard() {
         return {
             cgroup2: false, userSystemd: false, selfOom: 0, selfCgroup: "",
             oomd: false, earlyoom: false, zram: false, systemSliceMin: "0",
-            sshUnit: "", sshConfigOom: ""
+            sshUnit: "", sshConfigOom: "",
+            cfUnit: "", cfPid: 0, cfOom: 0, cfCgroup: "", cfMemMin: "0"
         }
     }
     const ls = split(raw, "\n")
@@ -193,7 +211,12 @@ export fn probeHostGuard() {
         zram: ls.length > 6 && ls[6] == "1",
         systemSliceMin: ls.length > 7 ? ls[7] : "0",
         sshUnit: ls.length > 8 ? ls[8] : "",
-        sshConfigOom: ls.length > 9 ? ls[9] : ""
+        sshConfigOom: ls.length > 9 ? ls[9] : "",
+        cfUnit: ls.length > 10 ? ls[10] : "",
+        cfPid: ls.length > 11 ? parseSignedInt(ls[11]) : 0,
+        cfOom: ls.length > 12 ? parseSignedInt(ls[12]) : 0,
+        cfCgroup: ls.length > 13 ? ls[13] : "",
+        cfMemMin: ls.length > 14 ? ls[14] : "0"
     }
 }
 
@@ -221,6 +244,46 @@ export fn workspaceSliceName(v2root: string): string {
     return "rbm-ws" + hex + ".slice"
 }
 
+// 评估 cloudflared 隧道守护进程的 OOM/cgroup 防护状态：
+// 与 ssh.service 不同，cloudflared 不派生用户登录 shell，建议放进 system.slice 并设 OOMScoreAdjust=-900 + MemoryMin=64M。
+export fn assessCloudflared(cfUnit: string, cfPid: i32, cfOom: i32, cfCgroup: string, cfMemMin: string) {
+    if cfUnit == "" && cfPid <= 0 {
+        return { present: false, ok: true, status: "", detail: "", tip: "" }
+    }
+    const inUserSlice = cfCgroup.indexOf("/user.slice/") >= 0
+    const hasMin = cfMemMin != "" && cfMemMin != "0" && cfMemMin != "infinity" && cfMemMin != "[not set]"
+    if inUserSlice {
+        return {
+            present: true, ok: false,
+            status: "⚠ 运行在 user.slice（oom=" + String(cfOom) + "）",
+            detail: "位于用户会话切片，内存吃紧时会连同用户任务被 OOM/oomd 干掉；请改用系统服务 cloudflared.service",
+            tip: "cloudflared 当前运行在用户切片中，建议用系统服务 cloudflared.service 运行并配置 OOMScoreAdjust=-900 与 MemoryMin=64M"
+        }
+    }
+    if cfOom >= 0 {
+        return {
+            present: true, ok: false,
+            status: "◐ 未设 OOM 保护（oom=" + String(cfOom) + "）",
+            detail: "在 system.slice 中但 OOMScoreAdjust=" + String(cfOom) + "、MemoryMin=" + (hasMin ? cfMemMin : "0") + "；建议设 OOMScoreAdjust=-900 + MemoryMin=64M + CPUWeight=500 + Restart=always",
+            tip: "cloudflared.service 当前 OOMScoreAdjust=" + String(cfOom) + "（未受保护），建议加 drop-in 设为 -900 与 MemoryMin=64M"
+        }
+    }
+    if !hasMin {
+        return {
+            present: true, ok: true,
+            status: "✓ OOM 已保护（oom=" + String(cfOom) + "）",
+            detail: "已免于优先被杀；可再补 MemoryMin=64M（需 system.slice 同步保底）与 CPUWeight=500 防卡顿",
+            tip: ""
+        }
+    }
+    return {
+        present: true, ok: true,
+        status: "✓ 已保护（oom=" + String(cfOom) + " · min=" + cfMemMin + "）",
+        detail: "位于 system.slice 且已配 OOMScoreAdjust 与保底内存",
+        tip: ""
+    }
+}
+
 export fn renderGuardOneLiner(db): string {
     const mode = JSON.has(db.config, "guard") ? String(db.config.guard) : "auto"
     const mem = JSON.has(db.config, "mem") ? String(db.config.mem) : "75%"
@@ -231,6 +294,10 @@ export fn renderGuardOneLiner(db): string {
     let line = "资源隔离：" + mode + " · 内存上限 " + (blank(mem) ? "不限" : mem) + " · " + tier
     if h.selfOom < 0 {
         line += " · ⚠ 当前会话 oom_score_adj=" + String(h.selfOom) + "（疑似继承了 sshd 保护，建议用 /guard 查看修复）"
+    }
+    const cf = assessCloudflared(h.cfUnit, h.cfPid, h.cfOom, h.cfCgroup, h.cfMemMin)
+    if cf.present && !cf.ok {
+        line += " · ⚠ cloudflared " + cf.status + "（用 /guard 查看加固建议）"
     }
     return line
 }
@@ -264,8 +331,12 @@ export fn renderGuardReport(db): string {
         out += "| `" + h.sshUnit + "` 启动值 | `" + (h.sshConfigOom == "" ? "0" : h.sshConfigOom) + "` | " +
             (sshOomNum < 0 ? "⚠ 负值易导致登录 shell 继承免杀，建议改回 0 由 OpenSSH 自管" : "✓ 正常（OpenSSH 监听器自设 -1000，子会话恢复 0）") + " |\n"
     }
+    const cf = assessCloudflared(h.cfUnit, h.cfPid, h.cfOom, h.cfCgroup, h.cfMemMin)
+    if cf.present {
+        out += "| `cloudflared` 隧道 | " + cf.status + " | " + cf.detail + " |\n"
+    }
     out += "| `system.slice` 保底内存 | `" + h.systemSliceMin + "` | " +
-        (h.systemSliceMin == "0" || h.systemSliceMin == "" ? "◐ 未设 MemoryMin，建议设为 256M 并给 ssh.service 设 64M" : "✓ 已配置底层内存保护") + " |\n"
+        (h.systemSliceMin == "0" || h.systemSliceMin == "" ? "◐ 未设 MemoryMin，建议设为 " + (cf.present ? "384M（同时覆盖 ssh + cloudflared）" : "256M 并给 ssh.service 设 64M") : "✓ 已配置底层内存保护") + " |\n"
     out += "| 前置止损（oomd / earlyoom） | " +
         ((h.oomd || h.earlyoom) ? "✓ 运行中" : "◐ 未运行") + " | " +
         (h.oomd ? "systemd-oomd 已启用" : (h.earlyoom ? "earlyoom 已启用" : "建议启用 systemd-oomd 或 earlyoom 防止 Swap 抖动")) + " |\n"
@@ -276,6 +347,9 @@ export fn renderGuardReport(db): string {
     out += "- 切换隔离模式：`!guard auto`（默认）、`!guard strict`（无 cgroup v2 拒绝运行）、`!guard off`\n"
     if h.selfOom < 0 {
         out += "\n> ⚠ 检测到当前会话 `oom_score_adj=" + String(h.selfOom) + "`：rbm 会在拉起子进程时强制提高到 `+500`，但建议仍在宿主机将 `ssh.service` 的 `OOMScoreAdjust` 保持为 `0` 并重启 SSH，避免其他普通终端任务免杀。\n"
+    }
+    if cf.present && !cf.ok {
+        out += "\n> ⚠ " + cf.tip + "（`/etc/systemd/system/cloudflared.service.d/10-protect.conf` 设 `[Unit] StartLimitIntervalSec=0`、`[Service] OOMScoreAdjust=-900 / MemoryMin=64M / MemoryLow=128M / CPUWeight=500 / IOWeight=500 / Restart=always / RestartSec=2s`）。\n"
     }
     return out
 }

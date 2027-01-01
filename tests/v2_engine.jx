@@ -5,7 +5,7 @@ import { getEnv, processId, runProcess } from "std.os"
 import { monotonicNanos } from "std.time"
 import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithCapsDirs, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
 import { snapshotTree, changedFiles, changedFilesCount, judgeStep, siblingChangedFiles } from "../src/v2/evidence"
-import { parseMemSpec, workspaceSliceName } from "../src/v2/guard"
+import { assessCloudflared, parseMemSpec, workspaceSliceName } from "../src/v2/guard"
 import { spawnAttempt, spawnAttemptGuarded, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
 import { collectIntakeReadDirs, collectStepSiblingDirs, pump, stepOnce } from "../src/v2/engine"
 import { executeInput } from "../src/v2/command"
@@ -822,6 +822,10 @@ fn automationHardening(temp: string) {
     const wsA = workspaceSliceName("/tmp/projA/.robomet/v2")
     const wsB = workspaceSliceName("/tmp/projB/.robomet/v2")
     expect(wsA.indexOf("rbm-ws") == 0 && wsA.indexOf(".slice") == wsA.length - 6 && wsA != wsB, "不同工作区应分配各自独立的 rbm-ws<hash>.slice 子切片防跨项目误杀")
+    expect(!assessCloudflared("", 0, 0, "", "0").present, "未安装且未运行 cloudflared 时不应报警")
+    expect(!assessCloudflared("cloudflared.service", 1643, 0, "/system.slice/cloudflared.service", "0").ok, "cloudflared OOMScoreAdjust=0 应提示未受保护")
+    expect(!assessCloudflared("", 2000, -900, "/user.slice/user-1000.slice/session-3.scope", "0").ok, "cloudflared 运行在 user.slice 应提示迁移到系统服务")
+    expect(assessCloudflared("cloudflared.service", 1643, -900, "/system.slice/cloudflared.service", "67108864").ok, "system.slice + oom=-900 + MemoryMin 应判定已保护")
     const gAutoDir = temp + "/guard_auto"
     mkdir(gAutoDir)
     const gAutoArgv: string[] = ["/bin/sh", "-c", "/bin/cat /proc/self/oom_score_adj; echo XDG=${XDG_RUNTIME_DIR:-UNSET}"]
