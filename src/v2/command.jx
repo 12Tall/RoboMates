@@ -4,6 +4,7 @@ import { split } from "std.string"
 import { detectProviders, recommendTarget } from "../doctor"
 import { blank } from "../text"
 import { recordWorkspaceLearning, renderEnvDetail, renderEnvOneLiner, surveyWorkspaceEnv } from "./env"
+import { renderGuardOneLiner, renderGuardReport } from "./guard"
 import { append, load } from "./log"
 import { effectiveBinding, findConstraint } from "./model"
 import { cards, constraintText } from "./notice"
@@ -388,6 +389,9 @@ fn helpText(): string {
         "  /chat <内容>            有提问等待时，改与宫廷胡萝卜聊别的事\n" +
         "\n【进阶设置】\n" +
         "  /tools [scan]           查看或重新扫描项目环境与本机专业工具\n" +
+        "  /guard                  查看子进程资源隔离与宿主机 SSH/OOM 防护体检\n" +
+        "  !guard auto|strict|off  切换子进程资源隔离（默认 auto：cgroup v2 + oom+500 + nice）\n" +
+        "  !mem <75%|8G|none>      设置单步与汇总内存上限（默认 75%，防吃光内存拖死 SSH）\n" +
         "  /setup                  自动检测并配置本机可用模型与工具\n" +
         "  /verify <命令>          配置自动测试命令（完成后自动跑测试）\n" +
         "  /must [G编号|S编号] <规矩>  提交原话，整理后等你确认（默认全局）\n" +
@@ -425,7 +429,7 @@ export fn normalizeBareCommand(line: string): string {
     if h == "tools" && (sp.rest == "" || sp.rest == "scan") { return "/" + line }
     if h == "exit" || h == "quit" || h == "q" || h == "help" || h == "status" || h == "ls" ||
        h == "history" || h == "hist" || h == "chatlog" || h == "constraints" ||
-       h == "pending" || h == "patterns" || h == "setup" || h == "swap" || h == "scan" {
+       h == "pending" || h == "patterns" || h == "setup" || h == "swap" || h == "scan" || h == "guard" {
         if sp.rest == "" { return "/" + h }
     }
     if h == "ok" || h == "go" || h == "res" || h == "detail" || h == "log" || h == "stop" || h == "retry" || h == "hold" || h == "resume" {
@@ -544,8 +548,12 @@ export fn executeSeenStrict(v2root: string, cwd: string, title: string, rawLine:
         if cmd == "tools" || cmd == "scan" {
             const doForce = cmd == "scan" || rest == "scan"
             const prof = surveyWorkspaceEnv(v2root, cwd, db, doForce)
-            lines.push(renderEnvDetail(prof, db))
+            lines.push(renderEnvDetail(prof, db) + "\n" + renderGuardOneLiner(db))
             return cmdResult(false, lines, "tools", "项目环境与本机专业工具")
+        }
+        if cmd == "guard" {
+            lines.push(renderGuardReport(db))
+            return cmdResult(false, lines, "guard", "资源隔离与 SSH 防卡死保护")
         }
         if cmd == "patterns" {
             lines.push(patternsText(db))

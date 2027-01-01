@@ -11,7 +11,7 @@ import { buildStepPrompt, buildTurnPrompt } from "./prompts"
 import { buildArgsAuto, buildArgsAutoWithDirs, grantEffectWith, invalidateProviderCaps } from "./adapters"
 import { changedFiles, judgeStep, siblingChangedFiles, snapshotTree } from "./evidence"
 import { surveyWorkspaceEnv } from "./env"
-import { isAlive, isStoppedMark, readExit, readFileTail, spawnAttempt, stopAttempt } from "./worker"
+import { isAlive, isOomKilledMark, isStoppedMark, isTimedOutMark, readExit, readFileTail, spawnAttemptGuarded, stopAttempt } from "./worker"
 
 fn ensureDir(path: string) {
     const _, err = makeDir(path)
@@ -144,11 +144,26 @@ fn turnAction(db, attempt, data) {
     } else { throw "不支持的对话动作 " + action }
 }
 
+fn attemptHadTimeout(db, a): bool {
+    if a.dir != "" {
+        const raw, err = readText(a.dir + "/spec.json", 65536)
+        if err == null {
+            try {
+                const sp = JSON.parse(raw)
+                if JSON.has(sp, "timeoutSec") { return whole(sp.timeoutSec) > 0 }
+            } catch (_) {}
+        }
+    }
+    return a.kind == "turn" || db.config.timeout > 0
+}
+
 fn endEvent(db, a, code: i32, treeAfter: string) {
     const changes = changedFiles(db.cwd, a.treeBefore, treeAfter, 24)
     const noOpts: string[] = []
     const noRework: string[] = []
-    return { kind: "attempt.end", attemptId: a.id, exit: code, timedOut: code == 124 || code == 137,
+    const oom = isOomKilledMark(a.dir)
+    const isTimedOut = !oom && (code == 124 || isTimedOutMark(a.dir) || (code == 137 && a.dir == "" && attemptHadTimeout(db, a)))
+    return { kind: "attempt.end", attemptId: a.id, exit: code, timedOut: isTimedOut,
         treeAfter, changes, outcome: "failed", level: "verified", verdict: "", summary: "", askText: "", options: noOpts, reworkTargets: noRework, permRequest: null,
         inputRevs: a.inputRevs, note: "", msgText: "", stopped: false, keepMsgs: false }
 }
@@ -510,7 +525,11 @@ fn finish(db, a, code: i32, notices: string[]) {
         invalidateProviderCaps(String(a.provider), db.root + "/tmp")
     }
     if event.outcome == "failed" {
-        if event.timedOut && tree != "" && a.treeBefore != "" && tree != a.treeBefore {
+        if isOomKilledMark(a.dir) {
+            event.askText += "（触发 cgroup 内存隔离上限被终止；可先调大 !mem 后 /retry " + step.id + "，输入 /guard 查看隔离详情）"
+        } else if code == 137 && !event.timedOut {
+            event.askText += "（进程收到 SIGKILL 被强制终止，可能因内存不足或外部终止；输入 /guard 查看隔离状态，或调大 !mem 后 /retry " + step.id + "）"
+        } else if event.timedOut && tree != "" && a.treeBefore != "" && tree != a.treeBefore {
             event.askText += "（工作区已有代码改动；用 /log " + step.id + " 查看过程，或调大 !timeout 后 /retry " + step.id + " 继续）"
         }
         event.askText += "，详见 " + a.errFile
@@ -813,11 +832,13 @@ fn start(db, action, notices: string[]) {
             return
         }
         const envNames = db.config.env
+        const guardMode = JSON.has(db.config, "guard") ? String(db.config.guard) : "auto"
+        const memSpec = JSON.has(db.config, "mem") ? String(db.config.mem) : "75%"
         // 对话轮次（turn）在未配硬超时时兜底 300 秒上限，防止总管 CLI 挂死永久锁住会话；任务步骤保持不限。
         const timeoutSec = (kind == "turn" && db.config.timeout == 0) ? 300 : db.config.timeout
         save(dir + "/spec.json", JSON.stringify({ id: a.id, kind, stepId, role, nonce, provider, model,
-            cwd: db.cwd, argv: spec.argv, stdinFile: spec.stdinFile, actualScope: spec.actualScope, envNames, timeoutSec }))
-        spawnAttempt(db.root, dir, db.cwd, spec.argv, spec.stdinFile, envNames, timeoutSec)
+            cwd: db.cwd, argv: spec.argv, stdinFile: spec.stdinFile, actualScope: spec.actualScope, envNames, timeoutSec, guard: guardMode, mem: memSpec }))
+        spawnAttemptGuarded(db.root, dir, db.cwd, spec.argv, spec.stdinFile, envNames, timeoutSec, guardMode, memSpec)
         notices.push(a.id + " 启动 " + (stepId == "" ? "对话" : stepId) + " [" + provider + "]")
     } catch (err) { fail(db, a, -1, "启动失败：" + String(err), notices, false) }
 }

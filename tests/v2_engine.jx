@@ -5,7 +5,8 @@ import { getEnv, processId, runProcess } from "std.os"
 import { monotonicNanos } from "std.time"
 import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithCapsDirs, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
 import { snapshotTree, changedFiles, changedFilesCount, judgeStep, siblingChangedFiles } from "../src/v2/evidence"
-import { spawnAttempt, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
+import { parseMemSpec, workspaceSliceName } from "../src/v2/guard"
+import { spawnAttempt, spawnAttemptGuarded, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
 import { collectIntakeReadDirs, collectStepSiblingDirs, pump, stepOnce } from "../src/v2/engine"
 import { executeInput } from "../src/v2/command"
 import { cards } from "../src/v2/notice"
@@ -809,6 +810,47 @@ fn automationHardening(temp: string) {
     save(smDir + "/err.txt", fromCode(27) + "[32m正在编译 arm64 测试包" + fromCode(27) + "[0m\n```\n---\n{}\nRBM-xyz {\"status\":\"done\"}\n")
     const smRes = sampleAttempt(smDir)
     expect(smRes.lastLine == "正在编译 arm64 测试包", "sampleAttempt 应剥离 ANSI 并跳过围栏与标点噪声行，实际：" + smRes.lastLine)
+
+    // 资源隔离护栏：parseMemSpec 推导 MemoryHigh < MemoryMax + 子进程 oom_score_adj=+500 + strict 无 cgroup v2 时 fail-closed
+    const mPct = parseMemSpec("75%")
+    expect(mPct.valid && mPct.enabled && mPct.high == "65%" && mPct.max == "75%" && mPct.swap == "1G", "75% 应自动推导出 65% 软限与 1G swap 上限")
+    const mGb = parseMemSpec("4g")
+    expect(mGb.valid && mGb.max == "4G" && mGb.high == "3481M" && mGb.swap == "1G", "4g 应规范化为 4G 并推导 85% 软限")
+    const mSmall = parseMemSpec("256M")
+    expect(mSmall.valid && mSmall.max == "256M" && mSmall.swap == "0", "<=512M 应禁 swap 防抖动")
+    expect(!parseMemSpec("99%").valid && !parseMemSpec("16M").valid && parseMemSpec("none").valid && !parseMemSpec("none").enabled, "非法 mem 规格应被拒绝且 none 合法")
+    const wsA = workspaceSliceName("/tmp/projA/.robomet/v2")
+    const wsB = workspaceSliceName("/tmp/projB/.robomet/v2")
+    expect(wsA.indexOf("rbm-ws") == 0 && wsA.indexOf(".slice") == wsA.length - 6 && wsA != wsB, "不同工作区应分配各自独立的 rbm-ws<hash>.slice 子切片防跨项目误杀")
+    const gAutoDir = temp + "/guard_auto"
+    mkdir(gAutoDir)
+    const gAutoArgv: string[] = ["/bin/sh", "-c", "/bin/cat /proc/self/oom_score_adj; echo XDG=${XDG_RUNTIME_DIR:-UNSET}"]
+    spawnAttemptGuarded(temp, gAutoDir, temp, gAutoArgv, "", "", 10, "auto", "75%")
+    for waiti in 0..40 {
+        if readExit(gAutoDir).finished { break }
+        run("/bin/sleep", ["0.05"])
+    }
+    const gAutoExit = readExit(gAutoDir)
+    const gAutoOut = read(gAutoDir + "/out.txt")
+    const gAutoMode = read(gAutoDir + "/guard.txt")
+    expect(gAutoExit.finished && gAutoExit.code == 0 && gAutoOut.indexOf("500") >= 0 && gAutoOut.indexOf("XDG=UNSET") >= 0, "auto 护栏应将子进程 oom_score_adj 提高到 500 且不泄露未白名单的 XDG_RUNTIME_DIR")
+    expect(gAutoMode.indexOf("oom500+nice") >= 0, "guard.txt 应记录生效的隔离层级")
+    // strict 模式在无 user systemd 环境（测试环境无 XDG_RUNTIME_DIR）必须 fail-closed 拒绝启动
+    const gStrictDir = temp + "/guard_strict"
+    mkdir(gStrictDir)
+    let strictFailed = false
+    try { spawnAttemptGuarded(temp, gStrictDir, temp, ["/bin/true"], "", "", 10, "strict", "75%") }
+    catch (_) { strictFailed = true }
+    expect(strictFailed && read(gStrictDir + "/guard.txt").indexOf("failed:no-cgroup") >= 0, "strict 模式缺少 user systemd cgroup v2 时必须 fail-closed 拒绝静默无限制运行")
+    // off 模式关闭护栏正常运行
+    const gOffDir = temp + "/guard_off"
+    mkdir(gOffDir)
+    spawnAttemptGuarded(temp, gOffDir, temp, ["/bin/echo", "OFF_OK"], "", "", 10, "off", "75%")
+    for waiti in 0..40 {
+        if readExit(gOffDir).finished { break }
+        run("/bin/sleep", ["0.05"])
+    }
+    expect(readExit(gOffDir).code == 0 && read(gOffDir + "/guard.txt").indexOf("off") == 0, "off 模式应正常执行并记录 off")
 
     // 端到端执行单步 release.command（无全局 !release，授权一次即跑通）
     const relWork = temp + "/steprel"

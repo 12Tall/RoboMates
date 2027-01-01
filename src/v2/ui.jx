@@ -8,6 +8,7 @@ import { unixMillis } from "std.time"
 import { member } from "../roles"
 import { autoSetupV2, detectVerifyCandidate, executeSeenStrict, normalizeBareCommand } from "./command"
 import { renderEnvDetail, renderEnvOneLiner, surveyWorkspaceEnv } from "./env"
+import { probeHostGuard } from "./guard"
 import { stepOnce } from "./engine"
 import { load } from "./log"
 import { effectiveBinding } from "./model"
@@ -669,10 +670,10 @@ fn buildCompletionList(db, cwd: string): string[] {
     const words: string[] = [
         "/plan", "/history", "/hist", "/status", "/pending", "/patterns", "/res", "/detail", "/log", "/stop", "/say", "/chat", "/go", "/ok", "/no", "/override",
         "/allow", "/deny", "/retry", "/cancel", "/hold", "/resume",
-        "/must", "/draft", "/confirm", "/constraints", "/retire", "/verify", "/setup",
+        "/must", "/draft", "/confirm", "/constraints", "/retire", "/verify", "/setup", "/tools", "/guard",
         "/use", "/bind", "/swap", "/task", "/migrate", "/help", "/exit",
-        "plan", "history", "status", "pending", "patterns", "res", "log", "go", "ok", "no", "allow", "deny", "retry", "stop", "hold", "resume", "cancel", "setup", "swap",
-        "!perm", "!timeout", "!context", "!parallel", "!verify", "!release",
+        "plan", "history", "status", "pending", "patterns", "res", "log", "go", "ok", "no", "allow", "deny", "retry", "stop", "hold", "resume", "cancel", "setup", "swap", "tools", "guard",
+        "!perm", "!guard", "!mem", "!timeout", "!context", "!parallel", "!verify", "!release",
         "!rotate", "!autoStart", "!env", "!fallback"
     ]
     // 仅收录未结束的步骤/目标编号；#S 仅收录正在提问的步骤。
@@ -1133,7 +1134,7 @@ fn runHostLoop(v2root: string, cwd: string, title: string, initBanner: string, h
                                 let atBottom = false
                                 let isFollow = false
                                 const dTarget = res.detailTarget
-                                if res.detailKind == "res" {
+                                if res.detailKind == "res" || res.detailKind == "guard" {
                                     formatted = renderMarkdownCols(res.lines[0], true, dCols)
                                 } else if res.detailKind == "history" {
                                     formatted = renderHistoryCols(freshDb, true, dCols)
@@ -1221,6 +1222,12 @@ export fn runLoop(v2root: string, cwd: string, title: string): i32 {
     }
 
     if tty {
+        try {
+            const hg = probeHostGuard()
+            if hg.selfOom < 0 {
+                initBanner += fromCode(27) + "[33m⚠ 当前 SSH 会话 oom_score_adj=" + String(hg.selfOom) + "（疑似继承了 sshd 免杀）；rbm 会自动将子任务设为 +500，输入 /guard 查看宿主机修复建议" + fromCode(27) + "[0m\n"
+            }
+        } catch (_) {}
         const permLabel = String(db.config.perm) == "auto" ? "默认自动执行" : "逐项确认模式"
         initBanner += fromCode(27) + "[1;36m🥕 " + plain(db.title) + fromCode(27) + "[0m" +
             fromCode(27) + "[90m  直接告诉我你想做什么就好（" + permLabel + " · Ctrl+O 展开全文 · PgUp 翻聊天 · Ctrl+D 退出）" + fromCode(27) + "[0m\n"

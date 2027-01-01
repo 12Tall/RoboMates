@@ -3,6 +3,7 @@ import { getEnv, processId, runProcess } from "std.os"
 import { split } from "std.string"
 import { marker } from "./collector"
 import { rejected } from "./agents"
+import { probeHostGuard } from "./v2/guard"
 
 fn locate(name, path) {
     const dirs = split(path, ":")
@@ -180,6 +181,11 @@ export fn doctor(root, db) {
         count += 1
     }
     print(count == 0 ? "任务      没有需要处理的项" : "任务      需要关注 " + String(count) + " 项")
+    const hg = probeHostGuard()
+    print("资源隔离 ", hg.userSystemd ? "cgroup v2(rbm.slice) + oom_score_adj(+500) + nice/ionice" : "oom_score_adj(+500) + nice/ionice（未检测到 user systemd）")
+    if hg.selfOom < 0 {
+        print("SSH风险   ⚠ 当前会话 oom_score_adj=" + String(hg.selfOom) + "（疑似从 sshd 继承，请保持 ssh.service OOMScoreAdjust=0）")
+    }
     metrics(db)
     return ok ? 0 : 1
 }

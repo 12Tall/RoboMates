@@ -1,0 +1,281 @@
+// Linux 宿主机与子进程资源隔离护栏：
+// 1. 校验 !guard / !mem 配置并推导 MemoryHigh < MemoryMax 与 MemorySwapMax；
+// 2. 只读体检当前宿主机 cgroup v2、user systemd、OpenSSH oom_score_adj 继承陷阱、systemd-oomd/earlyoom 与 zram 状态；
+// 3. 渲染面向用户的中文护栏报告（供 /guard、/tools 与启动风险提醒复用）。
+import { readText } from "std.fs"
+import { getEnv, processId, runProcess } from "std.os"
+import { split } from "std.string"
+import { monotonicNanos } from "std.time"
+import { blank } from "../text"
+
+fn trimWs(s: string): string {
+    let a = 0
+    while a < s.length && " \t\r\n".indexOf(s[a]) >= 0 { a += 1 }
+    let b = s.length
+    while b > a && " \t\r\n".indexOf(s[b - 1]) >= 0 { b -= 1 }
+    return s.slice(a, b)
+}
+
+fn toUpperAscii(s: string): string {
+    const low = "abcdefghijklmnopqrstuvwxyz"
+    const up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let out = ""
+    for i in 0..s.length {
+        const idx = low.indexOf(s[i])
+        out += idx >= 0 ? up[idx] : s[i]
+    }
+    return out
+}
+
+fn parsePosInt(s: string): i32 {
+    if s == "" || s.length > 7 { return -1 }
+    let n = 0
+    for i in 0..s.length {
+        const d = "0123456789".indexOf(s[i])
+        if d < 0 { return -1 }
+        n = n * 10 + d
+    }
+    return n
+}
+
+fn parseSignedInt(s: string): i32 {
+    const t = trimWs(s)
+    if t == "" { return 0 }
+    let neg = false
+    let start = 0
+    if t[0] == "-" { neg = true; start = 1 }
+    else if t[0] == "+" { start = 1 }
+    if start >= t.length { return 0 }
+    let n = 0
+    for i in start..t.length {
+        const d = "0123456789".indexOf(t[i])
+        if d < 0 { return 0 }
+        n = n * 10 + d
+    }
+    return neg ? -n : n
+}
+
+fn floorMulDiv(n: i32, mul: i32, div: i32): i32 {
+    if n <= 0 || mul <= 0 || div <= 0 { return 0 }
+    const prod = n * mul
+    return i32(f64(prod - (prod % div)) / f64(div))
+}
+
+// 解析并校验 !mem 配置，返回 cgroup v2 的 MemoryHigh / MemoryMax / MemorySwapMax。
+export fn parseMemSpec(raw: string) {
+    const s = toUpperAscii(trimWs(raw))
+    if s == "" || s == "NONE" || s == "0" {
+        return { valid: true, enabled: false, norm: "", max: "", high: "", swap: "", err: "" }
+    }
+    if s[s.length - 1] == "%" {
+        const pct = parsePosInt(s.slice(0, s.length - 1))
+        if pct < 10 || pct > 95 {
+            return { valid: false, enabled: false, norm: "", max: "", high: "", swap: "",
+                err: "mem 百分比须在 10% 到 95% 之间（推荐 75%，为系统与 SSH 留出余量）" }
+        }
+        const highPct = pct > 20 ? pct - 10 : pct - 5
+        return {
+            valid: true, enabled: true,
+            norm: String(pct) + "%",
+            max: String(pct) + "%",
+            high: String(highPct) + "%",
+            swap: "1G",
+            err: ""
+        }
+    }
+    if s.length >= 2 {
+        let unit = ""
+        let numStr = ""
+        if s.length >= 3 && (s.slice(s.length - 2, s.length) == "MB" || s.slice(s.length - 2, s.length) == "GB") {
+            unit = s.slice(s.length - 2, s.length - 1)
+            numStr = s.slice(0, s.length - 2)
+        } else if s[s.length - 1] == "M" || s[s.length - 1] == "G" {
+            unit = s[s.length - 1]
+            numStr = s.slice(0, s.length - 1)
+        }
+        if unit == "M" {
+            const mb = parsePosInt(numStr)
+            if mb < 64 || mb > 1048576 {
+                return { valid: false, enabled: false, norm: "", max: "", high: "", swap: "",
+                    err: "mem 兆字节容量须在 64M 到 1048576M 之间（如 2048M）" }
+            }
+            let h = floorMulDiv(mb, 85, 100)
+            if h < 48 { h = 48 }
+            if h >= mb { h = mb - 8 }
+            return {
+                valid: true, enabled: true,
+                norm: String(mb) + "M",
+                max: String(mb) + "M",
+                high: String(h) + "M",
+                swap: mb <= 512 ? "0" : "1G",
+                err: ""
+            }
+        }
+        if unit == "G" {
+            const gb = parsePosInt(numStr)
+            if gb < 1 || gb > 1024 {
+                return { valid: false, enabled: false, norm: "", max: "", high: "", swap: "",
+                    err: "mem 容量须在 1G 到 1024G 之间（如 4G、8G）" }
+            }
+            const hMb = floorMulDiv(gb * 1024, 85, 100)
+            return {
+                valid: true, enabled: true,
+                norm: String(gb) + "G",
+                max: String(gb) + "G",
+                high: String(hMb) + "M",
+                swap: "1G",
+                err: ""
+            }
+        }
+    }
+    return {
+        valid: false, enabled: false, norm: "", max: "", high: "", swap: "",
+        err: "mem 格式无效，可用百分比（10%~95%，如 75%）、容量（如 4G、2048M）或 none"
+    }
+}
+
+// 只读体检当前 Linux 宿主机的 cgroup v2、user systemd、OpenSSH oom_score_adj 与 OOM 防护组件。
+export fn probeHostGuard() {
+    const rawPath, pErr = getEnv("PATH")
+    const pathVal = pErr == null ? rawPath : "/usr/local/bin:/usr/bin:/bin"
+    const rawXdg, xErr = getEnv("XDG_RUNTIME_DIR")
+    const xdgVal = xErr == null ? rawXdg : ""
+    const rawDbus, dErr = getEnv("DBUS_SESSION_BUS_ADDRESS")
+    const dbusVal = dErr == null ? rawDbus : ""
+    const outFile = "/tmp/rbm-guard-probe-" + String(processId()) + "-" + String(monotonicNanos()) + ".txt"
+    const script =
+        "umask 077; exec 2>/dev/null\n" +
+        "export PATH=\"$2\"\n" +
+        "[ -n \"$3\" ] && export XDG_RUNTIME_DIR=\"$3\"\n" +
+        "[ -n \"$4\" ] && export DBUS_SESSION_BUS_ADDRESS=\"$4\"\n" +
+        "TO=/usr/bin/timeout; [ -x \"$TO\" ] || TO=timeout\n" +
+        "cg2=0; [ -f /sys/fs/cgroup/cgroup.controllers ] && cg2=1\n" +
+        "usys=0\n" +
+        "if [ -x /usr/bin/systemd-run ] && [ -x /usr/bin/systemctl ]; then\n" +
+        "  \"$TO\" 2 /usr/bin/systemctl --user show rbm.slice -p Id >/dev/null 2>&1 && usys=1\n" +
+        "fi\n" +
+        "self_oom=$(cat /proc/self/oom_score_adj 2>/dev/null || echo 0)\n" +
+        "self_cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null | head -n 1)\n" +
+        "oomd=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active systemd-oomd 2>/dev/null)\" = active ] && oomd=1\n" +
+        "early=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active earlyoom 2>/dev/null)\" = active ] && early=1\n" +
+        "zram=0; [ -b /dev/zram0 ] && zram=1\n" +
+        "sys_min=$(cat /sys/fs/cgroup/system.slice/memory.min 2>/dev/null || echo 0)\n" +
+        "ssh_unit=\"\"; ssh_cfg_oom=\"\"\n" +
+        "if [ -x /usr/bin/systemctl ]; then\n" +
+        "  for u in ssh.service sshd.service; do\n" +
+        "    if \"$TO\" 2 /usr/bin/systemctl list-unit-files \"$u\" 2>/dev/null | grep -q \"$u\"; then\n" +
+        "      ssh_unit=$u\n" +
+        "      ssh_cfg_oom=$(\"$TO\" 2 /usr/bin/systemctl show \"$u\" -p OOMScoreAdjust --value 2>/dev/null || true)\n" +
+        "      break\n" +
+        "    fi\n" +
+        "  done\n" +
+        "fi\n" +
+        "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' " +
+        "\"$cg2\" \"$usys\" \"$self_oom\" \"$self_cg\" \"$oomd\" \"$early\" \"$zram\" \"$sys_min\" \"$ssh_unit\" \"$ssh_cfg_oom\" > \"$1\"\n"
+    const _, _ = runProcess("/bin/bash", ["-c", script, "guard-probe", outFile, pathVal, xdgVal, dbusVal])
+    const raw, rerr = readText(outFile, 8192)
+    const _, _ = runProcess("/bin/rm", ["-f", "--", outFile])
+    if rerr != null {
+        return {
+            cgroup2: false, userSystemd: false, selfOom: 0, selfCgroup: "",
+            oomd: false, earlyoom: false, zram: false, systemSliceMin: "0",
+            sshUnit: "", sshConfigOom: ""
+        }
+    }
+    const ls = split(raw, "\n")
+    return {
+        cgroup2: ls.length > 0 && ls[0] == "1",
+        userSystemd: ls.length > 1 && ls[1] == "1",
+        selfOom: ls.length > 2 ? parseSignedInt(ls[2]) : 0,
+        selfCgroup: ls.length > 3 ? ls[3] : "",
+        oomd: ls.length > 4 && ls[4] == "1",
+        earlyoom: ls.length > 5 && ls[5] == "1",
+        zram: ls.length > 6 && ls[6] == "1",
+        systemSliceMin: ls.length > 7 ? ls[7] : "0",
+        sshUnit: ls.length > 8 ? ls[8] : "",
+        sshConfigOom: ls.length > 9 ? ls[9] : ""
+    }
+}
+
+// 为每个工作区生成独立的 user systemd 子切片名（rbm-ws<8位哈希>.slice，隶属于 rbm.slice），
+// 避免同时运行多个项目时一个小内存项目把另一个项目的汇总上限拉低导致误杀。
+export fn workspaceSliceName(v2root: string): string {
+    const chars = "0123456789abcdef"
+    let h: i64 = 2166136261
+    for i in 0..v2root.length {
+        const ch = v2root[i]
+        let code: i64 = i64(i + 1)
+        const ascii = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        const pos = ascii.indexOf(ch)
+        if pos >= 0 { code = i64(pos + 32) }
+        h = (h * 16777619 + code) % 4294967296
+        if h < 0 { h += 4294967296 }
+    }
+    let hex = ""
+    let v = h
+    for _ in 0..8 {
+        const rem = i32(v % 16)
+        hex = chars[rem] + hex
+        v = i64(f64(v - i64(rem)) / 16.0)
+    }
+    return "rbm-ws" + hex + ".slice"
+}
+
+export fn renderGuardOneLiner(db): string {
+    const mode = JSON.has(db.config, "guard") ? String(db.config.guard) : "auto"
+    const mem = JSON.has(db.config, "mem") ? String(db.config.mem) : "75%"
+    if mode == "off" { return "资源隔离：已关闭（!guard auto 可重新开启防 OOM 保护）" }
+    const h = probeHostGuard()
+    const wsSlice = workspaceSliceName(String(db.root))
+    const tier = h.userSystemd ? "cgroup v2(" + wsSlice + ") + oom_score_adj(+500) + nice/ionice" : "oom_score_adj(+500) + nice/ionice（当前无 user systemd 切片）"
+    let line = "资源隔离：" + mode + " · 内存上限 " + (blank(mem) ? "不限" : mem) + " · " + tier
+    if h.selfOom < 0 {
+        line += " · ⚠ 当前会话 oom_score_adj=" + String(h.selfOom) + "（疑似继承了 sshd 保护，建议用 /guard 查看修复）"
+    }
+    return line
+}
+
+export fn renderGuardReport(db): string {
+    const mode = JSON.has(db.config, "guard") ? String(db.config.guard) : "auto"
+    const mem = JSON.has(db.config, "mem") ? String(db.config.mem) : "75%"
+    const spec = parseMemSpec(mem)
+    const h = probeHostGuard()
+    const wsSlice = workspaceSliceName(String(db.root))
+
+    let out = "# 资源隔离与 SSH 防卡死保护（/guard）\n\n"
+    out += "## 1. RoboMates 子进程护栏（已自动生效）\n\n"
+    out += "| 配置项 | 当前值 | 作用 |\n|---|---|---|\n"
+    out += "| 隔离模式 `!guard` | `" + mode + "` | " +
+        (mode == "off" ? "已关闭（仅保留进程组）" : (mode == "strict" ? "严格模式：无 cgroup v2 时拒绝启动" : "自动：优先 cgroup v2 切片，否则降级 oom+nice")) + " |\n"
+    out += "| 内存封顶 `!mem` | `" + (spec.enabled ? spec.norm : "不限") + "` | " +
+        (spec.enabled ? "软限 " + spec.high + " · 硬限 " + spec.max + " · Swap上限 " + spec.swap : "未设内存硬顶（已重置为 infinity）") + " |\n"
+    out += "| 进程与调度 | `oom_score_adj=+500` | 子进程优先被 OOM 回收，不连累 SSH 与 rbm；`nice 10` + `ionice` 最低 |\n"
+    out += "| 工作区独立切片 | `" + wsSlice + "`（属 `rbm.slice`） | " +
+        (h.userSystemd ? "已可用（本工作区总任务数≤4096、单步≤2048，多项目互不干扰，/stop 清理整棵子树）" : "当前环境无 user systemd（如容器/沙箱），仅启用 oom+nice+ionice") + " |\n\n"
+
+    out += "## 2. 宿主机 SSH & OOM 防护体检\n\n"
+    out += "| 检查项 | 状态 | 说明 |\n|---|---|---|\n"
+    out += "| cgroup v2 | " + (h.cgroup2 ? "✓ 已启用" : "✗ 未挂载") + " | 统一资源控制基础 |\n"
+    out += "| user systemd 切片 | " + (h.userSystemd ? "✓ 可用" : "◐ 未启用") + " | 决定 rbm 能否对子任务施加重度内存/PID 硬限 |\n"
+    out += "| 当前会话 oom_score_adj | `" + String(h.selfOom) + "` | " +
+        (h.selfOom < 0 ? "⚠ 负值！疑似从 sshd 继承，请保持 ssh.service OOMScoreAdjust=0" : "✓ 正常（不会阻挡 OOM 回收肇事子任务）") + " |\n"
+    if h.sshUnit != "" {
+        const sshOomNum = parseSignedInt(h.sshConfigOom)
+        out += "| `" + h.sshUnit + "` 启动值 | `" + (h.sshConfigOom == "" ? "0" : h.sshConfigOom) + "` | " +
+            (sshOomNum < 0 ? "⚠ 负值易导致登录 shell 继承免杀，建议改回 0 由 OpenSSH 自管" : "✓ 正常（OpenSSH 监听器自设 -1000，子会话恢复 0）") + " |\n"
+    }
+    out += "| `system.slice` 保底内存 | `" + h.systemSliceMin + "` | " +
+        (h.systemSliceMin == "0" || h.systemSliceMin == "" ? "◐ 未设 MemoryMin，建议设为 256M 并给 ssh.service 设 64M" : "✓ 已配置底层内存保护") + " |\n"
+    out += "| 前置止损（oomd / earlyoom） | " +
+        ((h.oomd || h.earlyoom) ? "✓ 运行中" : "◐ 未运行") + " | " +
+        (h.oomd ? "systemd-oomd 已启用" : (h.earlyoom ? "earlyoom 已启用" : "建议启用 systemd-oomd 或 earlyoom 防止 Swap 抖动")) + " |\n"
+    out += "| zram 压缩交换 | " + (h.zram ? "✓ 已启用" : "◐ 未检测到") + " | 缓解磁盘 Swap I/O 风暴 |\n\n"
+
+    out += "## 3. 常用调节命令\n"
+    out += "- 调整单步与汇总内存上限：`!mem 75%`、`!mem 8G` 或 `!mem none`\n"
+    out += "- 切换隔离模式：`!guard auto`（默认）、`!guard strict`（无 cgroup v2 拒绝运行）、`!guard off`\n"
+    if h.selfOom < 0 {
+        out += "\n> ⚠ 检测到当前会话 `oom_score_adj=" + String(h.selfOom) + "`：rbm 会在拉起子进程时强制提高到 `+500`，但建议仍在宿主机将 `ssh.service` 的 `OOMScoreAdjust` 保持为 `0` 并重启 SSH，避免其他普通终端任务免杀。\n"
+    }
+    return out
+}

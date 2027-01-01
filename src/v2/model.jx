@@ -1,5 +1,6 @@
 import { fromCode } from "std.ascii"
 import { split } from "std.string"
+import { parseMemSpec } from "./guard"
 import { canStart, expectedReleaseTree, goalBlocker, isFresh, needsReady, releaseCommand, resolveBinding, reviewChanged, stepStamp, usesVerify, whole } from "./policy"
 
 export fn emptyDb(v2root: string, cwd: string, title: string) {
@@ -11,7 +12,7 @@ export fn emptyDb(v2root: string, cwd: string, title: string) {
     const stepIds: string[] = []
     const attemptIds: string[] = []
     const constraints: string[] = []
-    const config = { timeout: 0, context: 49152, parallel: 2, env: "", verify: "", release: "", rotate: 0, autoStart: "on", fallback: "", perm: "auto" }
+    const config = { timeout: 0, context: 49152, parallel: 2, env: "", verify: "", release: "", rotate: 0, autoStart: "on", fallback: "", perm: "auto", guard: "auto", mem: "75%" }
     return { root: v2root, cwd, title, seq: 1, held: null, bindSeen: false, config, bindings, messages,
         goals: JSON.parse("{}"), goalIds, steps: JSON.parse("{}"), stepIds, attempts: JSON.parse("{}"), attemptIds,
         constraints, patterns: JSON.parse("{}"), turnRetries: JSON.parse("{}"), lastRotateDone: 0 }
@@ -109,6 +110,11 @@ fn checkConfig(key: string, value: string) {
         if value != "on" && value != "off" { throw "autoStart 可用 on 或 off" }
     } else if key == "perm" {
         if value != "auto" && value != "strict" { throw "perm 可用 auto 或 strict" }
+    } else if key == "guard" {
+        if value != "auto" && value != "strict" && value != "off" { throw "guard 可用 auto、strict 或 off" }
+    } else if key == "mem" {
+        const sp = parseMemSpec(value)
+        if !sp.valid { throw sp.err }
     } else if key == "env" {
         if value == "" || value == "none" { return }
         const names = split(value, ",")
@@ -130,7 +136,7 @@ fn checkConfig(key: string, value: string) {
             checkModel(name)
         }
     } else if key != "verify" && key != "release" {
-        throw "未知设置 " + key + "，可用 timeout、context、parallel、env、verify、release、rotate、autoStart、fallback、perm"
+        throw "未知设置 " + key + "，可用 timeout、context、parallel、env、verify、release、rotate、autoStart、fallback、perm、guard、mem"
     }
 }
 
@@ -433,6 +439,8 @@ fn applyConfig(config, key: string, value: string) {
     else if key == "rotate" { config.rotate = whole(value) }
     else if key == "autoStart" { config.autoStart = value }
     else if key == "perm" { config.perm = value }
+    else if key == "guard" { config.guard = value }
+    else if key == "mem" { config.mem = parseMemSpec(value).norm }
     else if key == "env" { config.env = text }
     else if key == "verify" { config.verify = text }
     else if key == "release" { config.release = text }

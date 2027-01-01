@@ -1,49 +1,148 @@
 import { makeDir, readText } from "std.fs"
-import { processId, runProcess } from "std.os"
+import { getEnv, processId, runProcess } from "std.os"
 import { split } from "std.string"
 import { monotonicNanos } from "std.time"
+import { parseMemSpec, workspaceSliceName } from "./guard"
 
 // runProcess 使用空环境。在父进程返回前读完白名单，保留含换行的值，
 // 不把密钥放进 argv 或 spec.json。锁先取后派生，消除启动和恢复之间的空窗。
+// 资源护栏（默认 guard=auto）：
+// 1. 若宿主存在可用 user systemd cgroup v2，先为汇总切片 rbm.slice 设总体封顶，再以 --quiet --scope 隔离本次子进程树；
+// 2. 子进程内主动提高 /proc/self/oom_score_adj 至 +500，并以 nice 10 + ionice 最低优先级运行，防止拖死 SSH 与宿主机；
+// 3. guard=strict 时校验 cgroup v2 与 oom_score_adj 必须真实生效（fail-closed），绝不静默退化成无限制运行。
 fn launcher(): string {
-    return "umask 077\n" +
+    let s = "umask 077\n" +
         "dir=$(cd -- \"$1\" && pwd -P) || exit 125\n" +
         "exec 9>>\"$dir/lock\" || exit 125\n" +
         "/usr/bin/flock -n 9 || exit 125\n" +
         "[[ ! -e $dir/exit && ! -e $dir/pgid ]] || exit 125\n" +
         "exec 8<\"$3\" || exit 125\n" +
         "cd -- \"$2\" || exit 125\n" +
-        "names=,HOME,PATH,RBM_JX,$4,; duration=$5; parent=$6; shift 6; allowed=()\n" +
+        "names=,HOME,PATH,RBM_JX,$4,; dur_sec=$5; duration=${5}s; parent=$6; guard=$7; mem_high=$8; mem_max=$9; mem_swap=${10}; scope=${11}; ws_slice=${12}; shift 12; allowed=()\n" +
+        "_xdg_rt=''; _dbus_addr=''; _keep_xdg=0; _keep_dbus=0\n" +
         "while IFS= read -r -d '' entry; do\n" +
         "  key=${entry%%=*}\n" +
-        "  if [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && $names == *\",$key,\"* ]]; then allowed+=(\"$entry\"); fi\n" +
+        "  val=${entry#*=}\n" +
+        "  if [[ $key == XDG_RUNTIME_DIR ]]; then _xdg_rt=$val; fi\n" +
+        "  if [[ $key == DBUS_SESSION_BUS_ADDRESS ]]; then _dbus_addr=$val; fi\n" +
+        "  if [[ $key =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ && $names == *\",$key,\"* ]]; then\n" +
+        "    allowed+=(\"$entry\")\n" +
+        "    [[ $key == XDG_RUNTIME_DIR ]] && _keep_xdg=1\n" +
+        "    [[ $key == DBUS_SESSION_BUS_ADDRESS ]] && _keep_dbus=1\n" +
+        "  fi\n" +
         "done < \"/proc/$parent/environ\" || exit 125\n" +
         "exec </dev/null >\"$dir/out.txt\" 2>\"$dir/err.txt\" || exit 125\n" +
-        "export \"${allowed[@]}\" LANG=C.UTF-8\n" +
-        "if [[ $duration == 0s ]]; then\n" +
-        "  set -- /usr/bin/setsid \"$@\"\n" +
-        "else\n" +
-        "  set -- /usr/bin/setsid /usr/bin/timeout --kill-after=10s \"$duration\" \"$@\"\n" +
+        "export \"${allowed[@]}\" LANG=C.UTF-8\n"
+    s += "use_cg=0\n" +
+        "TO=/usr/bin/timeout; [[ -x $TO ]] || TO=timeout\n" +
+        "if [[ $guard != off && -x /usr/bin/systemd-run && -x /usr/bin/systemctl ]]; then\n" +
+        "  if XDG_RUNTIME_DIR=\"$_xdg_rt\" DBUS_SESSION_BUS_ADDRESS=\"$_dbus_addr\" \"$TO\" 2 /usr/bin/systemctl --user show \"$ws_slice\" -p Id >/dev/null 2>&1; then\n" +
+        "    use_cg=1\n" +
+        "  fi\n" +
         "fi\n" +
+        "if [[ $guard == strict && $use_cg -ne 1 ]]; then\n" +
+        "  printf '%s\\n' 'strict 资源隔离已启用，但当前环境无法连接 user systemd cgroup v2（可切换 !guard auto 或先启用 systemd --user）' >&2\n" +
+        "  printf 'failed:no-cgroup\\n' > \"$dir/guard.txt\"\n" +
+        "  exit 125\n" +
+        "fi\n" +
+        "if [[ $use_cg -eq 1 ]]; then\n" +
+        "  slice_props=(MemoryAccounting=yes CPUWeight=50 IOWeight=30 TasksMax=4096)\n" +
+        "  if [[ -n $mem_max ]]; then\n" +
+        "    slice_props+=(\"MemoryHigh=$mem_high\" \"MemoryMax=$mem_max\" \"MemorySwapMax=$mem_swap\")\n" +
+        "  else\n" +
+        "    slice_props+=(MemoryHigh=infinity MemoryMax=infinity MemorySwapMax=infinity)\n" +
+        "  fi\n" +
+        "  XDG_RUNTIME_DIR=\"$_xdg_rt\" DBUS_SESSION_BUS_ADDRESS=\"$_dbus_addr\" \"$TO\" 2 /usr/bin/systemctl --user set-property --runtime \"$ws_slice\" \"${slice_props[@]}\" >/dev/null 2>&1 || true\n" +
+        "  printf '%s\\n' \"$scope\" > \"$dir/scope\"\n" +
+        "  printf 'cgroup+oom500+nice\\n' > \"$dir/guard.txt\"\n" +
+        "elif [[ $guard != off ]]; then\n" +
+        "  printf 'oom500+nice\\n' > \"$dir/guard.txt\"\n" +
+        "else\n" +
+        "  printf 'off\\n' > \"$dir/guard.txt\"\n" +
+        "fi\n"
+    s += "if [[ $duration != 0s ]]; then\n" +
+        "  set -- /usr/bin/timeout --kill-after=10s \"$duration\" \"$@\"\n" +
+        "fi\n" +
+        "if [[ $guard != off ]]; then\n" +
+        "  inner='g=$1; use_cg=$2; want_mem=$3; keep_x=$4; keep_d=$5; shift 5\n" +
+        "    [[ $keep_x -eq 0 ]] && unset XDG_RUNTIME_DIR\n" +
+        "    [[ $keep_d -eq 0 ]] && unset DBUS_SESSION_BUS_ADDRESS\n" +
+        "    printf 500 > /proc/self/oom_score_adj 2>/dev/null || true\n" +
+        "    if [[ $g == strict ]]; then\n" +
+        "      cur_oom=0; read -r cur_oom < /proc/self/oom_score_adj 2>/dev/null || true\n" +
+        "      if [[ ! $cur_oom =~ ^[0-9]+$ || $cur_oom -lt 500 ]]; then\n" +
+        "        printf \"%s\\n\" \"strict 资源隔离校验失败：oom_score_adj 未生效（当前 $cur_oom）\" >&2; exit 125\n" +
+        "      fi\n" +
+        "      if [[ $use_cg -eq 1 && -n $want_mem ]]; then\n" +
+        "        cg=\"\"\n" +
+        "        while IFS= read -r _cgl; do case \"$_cgl\" in 0::*) cg=${_cgl#0::}; break ;; esac; done < /proc/self/cgroup 2>/dev/null\n" +
+        "        mmax=max; [ -n \"$cg\" ] && read -r mmax < \"/sys/fs/cgroup$cg/memory.max\" 2>/dev/null || true\n" +
+        "        if [[ ! $mmax =~ ^[0-9]+$ ]]; then\n" +
+        "          printf \"%s\\n\" \"strict 资源隔离校验失败：cgroup memory.max 未生效（当前 $mmax）\" >&2; exit 125\n" +
+        "        fi\n" +
+        "      fi\n" +
+        "    fi\n" +
+        "    [[ -x /usr/bin/ionice ]] && /usr/bin/ionice -c 2 -n 7 -p $$ 2>/dev/null || true\n" +
+        "    if [[ -x /usr/bin/nice ]]; then exec /usr/bin/nice -n 10 \"$@\"; else exec \"$@\"; fi'\n" +
+        "  set -- /bin/bash -c \"$inner\" rbm-guard \"$guard\" \"$use_cg\" \"$mem_max\" \"$_keep_xdg\" \"$_keep_dbus\" \"$@\"\n" +
+        "fi\n"
+    s += "mon_scope=''\n" +
+        "if [[ $use_cg -eq 1 ]]; then\n" +
+        "  mon_scope=$scope\n" +
+        "  export XDG_RUNTIME_DIR=\"$_xdg_rt\" DBUS_SESSION_BUS_ADDRESS=\"$_dbus_addr\"\n" +
+        "  srun=(/usr/bin/systemd-run --user --quiet --scope \"--unit=$scope\" \"--slice=$ws_slice\" -p MemoryAccounting=yes -p CPUWeight=50 -p IOWeight=30 -p TasksMax=2048)\n" +
+        "  if [[ -n $mem_max ]]; then\n" +
+        "    srun+=(-p \"MemoryHigh=$mem_high\" -p \"MemoryMax=$mem_max\" -p \"MemorySwapMax=$mem_swap\")\n" +
+        "  fi\n" +
+        "  set -- \"${srun[@]}\" -- \"$@\"\n" +
+        "fi\n" +
+        "set -- /usr/bin/setsid \"$@\"\n" +
         "/usr/bin/setsid /bin/bash -c '\n" +
-        "  dir=$1; shift\n" +
+        "  dir=$1; dur=$2; sc=$3; xdg=$4; dbus=$5; shift 5\n" +
+        "  t0=$SECONDS\n" +
         "  exec \"$@\" <&8 8<&- 9>&- &\n" +
         "  group=$!; printf \"%s\\n\" \"$group\" > \"$dir/pgid\"\n" +
         "  wait \"$group\"; code=$?\n" +
+        "  elapsed=$((SECONDS - t0))\n" +
+        "  if [[ $code -eq 137 ]]; then\n" +
+        "    oom=0\n" +
+        "    if [[ -n $sc && -x /usr/bin/systemctl ]]; then\n" +
+        "      TO=/usr/bin/timeout; [[ -x $TO ]] || TO=timeout\n" +
+        "      res=$(XDG_RUNTIME_DIR=\"$xdg\" DBUS_SESSION_BUS_ADDRESS=\"$dbus\" \"$TO\" 2 /usr/bin/systemctl --user show \"$sc\" -p Result --value 2>/dev/null || true)\n" +
+        "      if [[ $res == oom-kill ]]; then oom=1; printf \"oom-kill\\n\" > \"$dir/oom.txt\"; fi\n" +
+        "    fi\n" +
+        "    if [[ $oom -eq 0 && $dur -gt 0 && $elapsed -ge $dur ]]; then printf \"timeout\\n\" > \"$dir/timedout.txt\"; fi\n" +
+        "  elif [[ $code -eq 124 ]]; then\n" +
+        "    printf \"timeout\\n\" > \"$dir/timedout.txt\"\n" +
+        "  fi\n" +
         "  printf \"%s\\n\" \"$code\" > \"$dir/exit.tmp\" && /bin/mv -- \"$dir/exit.tmp\" \"$dir/exit\"\n" +
-        "' monitor \"$dir\" \"$@\" &\n"
+        "' monitor \"$dir\" \"$dur_sec\" \"$mon_scope\" \"$_xdg_rt\" \"$_dbus_addr\" \"$@\" &\n"
+    return s
 }
 
-export fn spawnAttempt(v2root: string, attemptDir: string, cwd: string, argv: string[], stdinFile: string, envNames: string, timeoutSec: i32) {
+export fn spawnAttemptGuarded(v2root: string, attemptDir: string, cwd: string, argv: string[], stdinFile: string, envNames: string, timeoutSec: i32, guardMode: string, memSpec: string) {
     if argv.length == 0 || timeoutSec < 0 { throw "缺少命令或超时时间无效" }
+    const gMode = (guardMode == "off" || guardMode == "strict") ? guardMode : "auto"
+    const ms = parseMemSpec(memSpec)
+    if !ms.valid { throw ms.err }
     const _, failure = makeDir(attemptDir)
     if failure != null && failure != "AlreadyExists" { throw failure }
     const input = stdinFile == "" ? "/dev/null" : stdinFile
-    const args: string[] = ["-c", launcher(), "worker", attemptDir, cwd, input, envNames, String(timeoutSec) + "s", String(processId())]
+    const scope = "rbm-" + String(processId()) + "-" + String(monotonicNanos()) + ".scope"
+    const wsSlice = workspaceSliceName(v2root)
+    const args: string[] = [
+        "-c", launcher(), "worker", attemptDir, cwd, input, envNames,
+        String(timeoutSec), String(processId()), gMode,
+        ms.high, ms.max, ms.swap, scope, wsSlice
+    ]
     for i in 0..argv.length { args.push(argv[i]) }
     const code, err = runProcess("/bin/bash", args)
     if err != null { throw "无法启动执行进程：" + err }
     if code != 0 { throw "无法启动执行进程：" + attemptDir }
+}
+
+export fn spawnAttempt(v2root: string, attemptDir: string, cwd: string, argv: string[], stdinFile: string, envNames: string, timeoutSec: i32) {
+    spawnAttemptGuarded(v2root, attemptDir, cwd, argv, stdinFile, envNames, timeoutSec, "auto", "75%")
 }
 
 export fn isAlive(attemptDir: string): bool {
@@ -72,29 +171,59 @@ export fn readExit(attemptDir: string) {
 
 export fn stopAttempt(attemptDir: string) {
     if attemptDir == "" { return }
-    // 先落盘中止标记，再向进程组发信号；若已中止超过 10 秒仍存活（忽略 SIGTERM），升级发 SIGKILL。
+    // 先落盘中止标记，再向进程组发信号；若已中止超过 10 秒仍存活（忽略 SIGTERM），升级发 SIGKILL，并清理瞬态 scope 内可能脱离进程组的孙进程。
     const _, _ = runProcess("/bin/bash", ["-c", "exec 2>/dev/null; umask 077; test -d \"$1\" && [ ! -f \"$1/stopped\" ] && : > \"$1/stopped\"", "mark-stop", attemptDir])
     if !isAlive(attemptDir) || readExit(attemptDir).finished { return }
+    const rawXdg, xErr = getEnv("XDG_RUNTIME_DIR")
+    const xdgVal = xErr == null ? rawXdg : ""
+    const rawDbus, dErr = getEnv("DBUS_SESSION_BUS_ADDRESS")
+    const dbusVal = dErr == null ? rawDbus : ""
     const script = "exec 2>/dev/null\n" +
         "sig=TERM\n" +
         "if [ -f \"$1/stopped\" ]; then\n" +
         "  now=$(date +%s); mt=$(stat -c %Y \"$1/stopped\" || echo \"$now\")\n" +
         "  [ $((now - mt)) -ge 10 ] && sig=KILL\n" +
         "fi\n" +
+        "killed=0\n" +
         "for i in 1 2 3 4 5; do\n" +
-        "  [[ ! -f $1/exit ]] || exit 0\n" +
+        "  [[ ! -f $1/exit ]] || break\n" +
         "  if [[ -s $1/pgid ]] && read -r group < \"$1/pgid\" &&\n" +
         "    [[ $group =~ ^[1-9][0-9]+$ && /proc/$group/fd/1 -ef $1/out.txt ]]; then\n" +
-        "    kill -\"$sig\" -- \"-$group\" && exit 0\n" +
+        "    kill -\"$sig\" -- \"-$group\" && { killed=1; break; }\n" +
         "  fi\n" +
         "  /bin/sleep 0.005\n" +
-        "done"
-    const _, _ = runProcess("/bin/bash", ["-c", script, "stop", attemptDir])
+        "done\n" +
+        "if [[ -s $1/scope && -x /usr/bin/systemctl ]]; then\n" +
+        "  read -r sc < \"$1/scope\"\n" +
+        "  TO=/usr/bin/timeout; [[ -x $TO ]] || TO=timeout\n" +
+        "  if [[ $sc =~ ^rbm-[0-9]+-[0-9]+\\.scope$ ]]; then\n" +
+        "    if [[ $sig == KILL ]]; then\n" +
+        "      XDG_RUNTIME_DIR=\"$2\" DBUS_SESSION_BUS_ADDRESS=\"$3\" \"$TO\" 2 /usr/bin/systemctl --user kill -s KILL \"$sc\" >/dev/null 2>&1 || true\n" +
+        "    elif [[ $killed -eq 0 ]]; then\n" +
+        "      XDG_RUNTIME_DIR=\"$2\" DBUS_SESSION_BUS_ADDRESS=\"$3\" \"$TO\" 2 /usr/bin/systemctl --user stop \"$sc\" >/dev/null 2>&1 || true\n" +
+        "    fi\n" +
+        "  fi\n" +
+        "fi\n"
+    const _, _ = runProcess("/bin/bash", ["-c", script, "stop", attemptDir, xdgVal, dbusVal])
 }
 
 export fn isStoppedMark(attemptDir: string): bool {
     if attemptDir == "" { return false }
     const code, err = runProcess("/usr/bin/test", ["-f", attemptDir + "/stopped"])
+    if err != null { return false }
+    return code == 0
+}
+
+export fn isOomKilledMark(attemptDir: string): bool {
+    if attemptDir == "" { return false }
+    const code, err = runProcess("/usr/bin/test", ["-f", attemptDir + "/oom.txt"])
+    if err != null { return false }
+    return code == 0
+}
+
+export fn isTimedOutMark(attemptDir: string): bool {
+    if attemptDir == "" { return false }
+    const code, err = runProcess("/usr/bin/test", ["-f", attemptDir + "/timedout.txt"])
     if err != null { return false }
     return code == 0
 }

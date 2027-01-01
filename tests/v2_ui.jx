@@ -1021,9 +1021,9 @@ const r32 = temp + "/v2ctxedge"
 const _, _ = makeDir(r32)
 put(r32, { kind: "bind", role: "dev", provider: "codex", model: "" })
 put(r32, { kind: "bind", role: "review", provider: "claude", model: "" })
-// 制造 120 个历史已完成目标，验证最新 active 目标绝不会被挤掉
-for gidx in 0..120 {
-    put(r32, { kind: "goal.propose", title: "历史目标编号" + String(gidx) + "用于测试目标块预算保护不会挤掉活跃任务", brief: "", refs: noRefs, autoStart: true, steps: [
+// 制造 45 个长标题历史已完成目标（单行折叠总字节 > 10240），验证最新 active 目标绝不会被挤掉
+for gidx in 0..45 {
+    put(r32, { kind: "goal.propose", title: "历史目标编号" + String(gidx) + "用于测试目标块预算保护绝对不会把当前活跃目标和最近四个已完成目标挤出总管上下文窗口的边界验证标题", brief: "", refs: noRefs, autoStart: true, steps: [
         { role: "dev", text: "历史步骤", needs: noNeeds }
     ] })
     const histSid = "S" + String(gidx + 1)
@@ -1097,6 +1097,30 @@ put(r34, { kind: "goal.propose", title: "补齐编辑器与终端联动", brief:
 ] })
 const rep34 = goalReport(load(r34, temp, "自主区"), g34First)
 check(rep34.indexOf("接下来自动推进排队目标") >= 0 && rep34.indexOf("补齐编辑器与终端联动") >= 0, "目标完成汇报应提示接下来自动推进的排队目标")
+
+// 35. 资源隔离与 SSH 防护配置（!guard / !mem / /guard / /tools）
+const r35 = temp + "/v2guard"
+const _, _ = makeDir(r35)
+const db35Init = load(r35, temp, "护栏区")
+check(db35Init.config.guard == "auto" && db35Init.config.mem == "75%", "默认应启用 auto 资源隔离与 75% 内存封顶")
+executeInput(r35, temp, "护栏区", "!guard strict")
+executeInput(r35, temp, "护栏区", "!mem 4g")
+let db35 = load(r35, temp, "护栏区")
+check(db35.config.guard == "strict" && db35.config.mem == "4G", "!guard 与 !mem 应规范化保存")
+let badGuard = ""
+try { executeInput(r35, temp, "护栏区", "!guard invalid") } catch (err) { badGuard = String(err) }
+check(badGuard.indexOf("auto") >= 0, "非法 !guard 应被拒绝")
+let badMem = ""
+try { executeInput(r35, temp, "护栏区", "!mem 99%") } catch (err) { badMem = String(err) }
+check(badMem.indexOf("95%") >= 0, "超过 95% 的 !mem 必须被拒绝以保留系统与 SSH 余量")
+executeInput(r35, temp, "护栏区", "!mem none")
+check(load(r35, temp, "护栏区").config.mem == "", "!mem none 应清空内存上限")
+executeInput(r35, temp, "护栏区", "!guard auto")
+executeInput(r35, temp, "护栏区", "!mem 75%")
+const gRes35 = executeInput(r35, temp, "护栏区", "guard")
+check(gRes35.detailKind == "guard" && gRes35.lines[0].indexOf("rbm.slice") >= 0 && gRes35.lines[0].indexOf("oom_score_adj=+500") >= 0 && gRes35.lines[0].indexOf("cgroup v2") >= 0, "/guard 应输出子进程与宿主机 SSH/OOM 防护体检报告")
+const tRes35 = executeInput(r35, temp, "护栏区", "tools")
+check(tRes35.lines[0].indexOf("资源隔离：") >= 0, "/tools 应附带当前资源隔离状态摘要")
 
 // 用同文规则区分两个任务，另一个已取消的任务没有对应步骤。
 fn migrationScopes(home: string) {
