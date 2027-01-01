@@ -16,6 +16,7 @@ import { doctor, metrics, detectProviders, allOffline, recommendTarget, swapTarg
 import { renderTree } from "./view"
 import { runTui } from "./tui"
 import { executeCli, fileExists as v2FileExists, setupCheckV2 } from "./v2/command"
+import { parseProtectFlag as v2ParseProtectFlag, runGuardSetup as v2RunGuardSetup, runGuardUndo as v2RunGuardUndo } from "./v2/guard"
 import { pump as v2Pump } from "./v2/engine"
 import { load as v2Load } from "./v2/log"
 import { migrateV1 } from "./v2/migrate"
@@ -476,6 +477,7 @@ fn main() {
         print("  res [S编号]          查看最近或指定步骤的执行结果")
         print("  swap [角色A 角色B]   互换两个角色的执行端与模型")
         print("  setup | use <端>     自动检测并按推荐绑定 / 一键绑定执行端")
+        print("  guard [setup|undo]   宿主机 SSH/cloudflared 防 OOM 体检与一步配置")
         print("  doctor | help all    环境检查 / 查看全部底层命令")
         return 0
     }
@@ -553,6 +555,29 @@ fn main() {
     if op == "setup" && id == "--check" {
         print(setupCheckV2(v2Load(v2root, wsCwd, ws.title)))
         return 0
+    }
+    if op == "guard" {
+        const sub = optional(n + 1)
+        const rest = commandText(n + 1)
+        const dry = rest.indexOf("--dry-run") >= 0 || rest.indexOf("--print") >= 0
+        const noRestart = rest.indexOf("--no-restart") >= 0
+        if sub == "" {
+            const res = executeCli(v2root, wsCwd, ws.title, "v2-cmd", "/guard")
+            for i in 0..res.lines.length { print(res.lines[i]) }
+            return 0
+        }
+        if sub == "setup" {
+            const extras = v2ParseProtectFlag(rest)
+            const res = v2RunGuardSetup(dry, noRestart, true, extras)
+            print(res.output)
+            return res.ok ? 0 : 1
+        }
+        if sub == "undo" {
+            const res = v2RunGuardUndo(dry, true)
+            print(res.output)
+            return res.ok ? 0 : 1
+        }
+        throw "用法：rbm guard [setup [--dry-run] [--no-restart] | undo [--dry-run]]"
     }
     if op == "v2-cmd" || op == "res" || op == "swap" || op == "setup" || op == "use" {
         const res = executeCli(v2root, wsCwd, ws.title, op, commandText(n + 1))

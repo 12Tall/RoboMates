@@ -2,7 +2,7 @@
 // 1. 校验 !guard / !mem 配置并推导 MemoryHigh < MemoryMax 与 MemorySwapMax；
 // 2. 只读体检当前宿主机 cgroup v2、user systemd、OpenSSH oom_score_adj 继承陷阱、systemd-oomd/earlyoom 与 zram 状态；
 // 3. 渲染面向用户的中文护栏报告（供 /guard、/tools 与启动风险提醒复用）。
-import { readText } from "std.fs"
+import { readText, writeTextNew } from "std.fs"
 import { getEnv, processId, runProcess } from "std.os"
 import { split } from "std.string"
 import { monotonicNanos } from "std.time"
@@ -159,6 +159,11 @@ export fn probeHostGuard() {
     script += "early=0; [ -x /usr/bin/systemctl ] && [ \"$(\"$TO\" 2 /usr/bin/systemctl is-active earlyoom 2>/dev/null)\" = active ] && early=1\n"
     script += "zram=0; [ -b /dev/zram0 ] && zram=1\n"
     script += "sys_min=$(cat /sys/fs/cgroup/system.slice/memory.min 2>/dev/null || echo 0)\n"
+    script += "mem_kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)\n"
+    script += "mem_mb=$(( ${mem_kb:-0} / 1024 ))\n"
+    script += "udel=0\n"
+    script += "ucg=\"/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers\"\n"
+    script += "if [ -r \"$ucg\" ] && grep -qw memory \"$ucg\" && grep -qw pids \"$ucg\"; then udel=1; fi\n"
     script += "ssh_unit=\"\"; ssh_cfg_oom=\"\"\n"
     script += "cf_unit=\"\"; cf_pid=0; cf_oom=0; cf_cg=\"\"; cf_min=\"0\"\n"
     script += "if [ -x /usr/bin/systemctl ]; then\n"
@@ -187,8 +192,8 @@ export fn probeHostGuard() {
     script += "    cf_min=$(cat \"/sys/fs/cgroup$cf_cg/memory.min\" 2>/dev/null || echo \"${cf_min:-0}\")\n"
     script += "  fi\n"
     script += "fi\n"
-    script += "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' "
-    script += "\"$cg2\" \"$usys\" \"$self_oom\" \"$self_cg\" \"$oomd\" \"$early\" \"$zram\" \"$sys_min\" \"$ssh_unit\" \"$ssh_cfg_oom\" \"$cf_unit\" \"$cf_pid\" \"$cf_oom\" \"$cf_cg\" \"$cf_min\" > \"$1\"\n"
+    script += "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' "
+    script += "\"$cg2\" \"$usys\" \"$self_oom\" \"$self_cg\" \"$oomd\" \"$early\" \"$zram\" \"$sys_min\" \"$ssh_unit\" \"$ssh_cfg_oom\" \"$cf_unit\" \"$cf_pid\" \"$cf_oom\" \"$cf_cg\" \"$cf_min\" \"$mem_mb\" \"$udel\" > \"$1\"\n"
     const _, _ = runProcess("/bin/bash", ["-c", script, "guard-probe", outFile, pathVal, xdgVal, dbusVal])
     const raw, rerr = readText(outFile, 8192)
     const _, _ = runProcess("/bin/rm", ["-f", "--", outFile])
@@ -197,7 +202,8 @@ export fn probeHostGuard() {
             cgroup2: false, userSystemd: false, selfOom: 0, selfCgroup: "",
             oomd: false, earlyoom: false, zram: false, systemSliceMin: "0",
             sshUnit: "", sshConfigOom: "",
-            cfUnit: "", cfPid: 0, cfOom: 0, cfCgroup: "", cfMemMin: "0"
+            cfUnit: "", cfPid: 0, cfOom: 0, cfCgroup: "", cfMemMin: "0",
+            memTotalMb: 0, userDelegateOk: false
         }
     }
     const ls = split(raw, "\n")
@@ -216,7 +222,9 @@ export fn probeHostGuard() {
         cfPid: ls.length > 11 ? parseSignedInt(ls[11]) : 0,
         cfOom: ls.length > 12 ? parseSignedInt(ls[12]) : 0,
         cfCgroup: ls.length > 13 ? ls[13] : "",
-        cfMemMin: ls.length > 14 ? ls[14] : "0"
+        cfMemMin: ls.length > 14 ? ls[14] : "0",
+        memTotalMb: ls.length > 15 ? parseSignedInt(ls[15]) : 0,
+        userDelegateOk: ls.length > 16 && ls[16] == "1"
     }
 }
 
@@ -342,14 +350,275 @@ export fn renderGuardReport(db): string {
         (h.oomd ? "systemd-oomd 已启用" : (h.earlyoom ? "earlyoom 已启用" : "建议启用 systemd-oomd 或 earlyoom 防止 Swap 抖动")) + " |\n"
     out += "| zram 压缩交换 | " + (h.zram ? "✓ 已启用" : "◐ 未检测到") + " | 缓解磁盘 Swap I/O 风暴 |\n\n"
 
-    out += "## 3. 常用调节命令\n"
+    out += "## 3. 常用调节与一步配置命令\n"
+    out += "- **一步配置宿主机（SSH + cloudflared + system.slice + user-.slice）**：在终端运行 `rbm guard setup`（仅预览不改动：`rbm guard setup --dry-run`；不重启 cloudflared：`rbm guard setup --no-restart`；一键撤销：`rbm guard undo`）\n"
     out += "- 调整单步与汇总内存上限：`!mem 75%`、`!mem 8G` 或 `!mem none`\n"
     out += "- 切换隔离模式：`!guard auto`（默认）、`!guard strict`（无 cgroup v2 拒绝运行）、`!guard off`\n"
     if h.selfOom < 0 {
-        out += "\n> ⚠ 检测到当前会话 `oom_score_adj=" + String(h.selfOom) + "`：rbm 会在拉起子进程时强制提高到 `+500`，但建议仍在宿主机将 `ssh.service` 的 `OOMScoreAdjust` 保持为 `0` 并重启 SSH，避免其他普通终端任务免杀。\n"
+        out += "\n> ⚠ 检测到当前会话 `oom_score_adj=" + String(h.selfOom) + "`：rbm 会在拉起子进程时强制提高到 `+500`，建议运行 `rbm guard setup` 将 `ssh.service` 固定为 `OOMScoreAdjust=0` 并择机重启 SSH。\n"
     }
     if cf.present && !cf.ok {
-        out += "\n> ⚠ " + cf.tip + "（`/etc/systemd/system/cloudflared.service.d/10-protect.conf` 设 `[Unit] StartLimitIntervalSec=0`、`[Service] OOMScoreAdjust=-900 / MemoryMin=64M / MemoryLow=128M / CPUWeight=500 / IOWeight=500 / Restart=always / RestartSec=2s`）。\n"
+        out += "\n> ⚠ " + cf.tip + "。直接运行 `rbm guard setup` 即可一步写入 systemd drop-in 并生效。\n"
     }
     return out
+}
+
+// 校验用户额外指定的 systemd 服务名（严格白名单，防止路径穿越或脚本注入，且排除 ssh 避免误设负值）。
+export fn normalizeExtraServices(rawList: string[]) {
+    const out: string[] = []
+    const allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@._-"
+    for i in 0..rawList.length {
+        const item = trimWs(rawList[i])
+        if item == "" { continue }
+        const name = item.indexOf(".service") == item.length - 8 && item.length > 8 ? item : (item + ".service")
+        if name.length > 128 || name.indexOf("..") >= 0 || name[0] == "-" || name[0] == "." {
+            throw "无效的 systemd 服务名：" + item
+        }
+        let okChars = true
+        for k in 0..name.length {
+            if allowed.indexOf(name[k]) < 0 { okChars = false; break }
+        }
+        if !okChars { throw "无效的 systemd 服务名：" + item }
+        if name == "ssh.service" || name == "sshd.service" || name == "cloudflared.service" { continue }
+        let dup = false
+        for j in 0..out.length {
+            if out[j] == name { dup = true; break }
+        }
+        if !dup { out.push(name) }
+    }
+    return out
+}
+
+// 从命令行参数文本中解析 --protect svc1,svc2（支持多次传入）。
+export fn parseProtectFlag(rest: string): string[] {
+    const parts = split(rest, " ")
+    const raw: string[] = []
+    let i = 0
+    while i < parts.length {
+        const p = trimWs(parts[i])
+        if p == "--protect" && i + 1 < parts.length {
+            const items = split(parts[i + 1], ",")
+            for k in 0..items.length { raw.push(items[k]) }
+            i += 2
+            continue
+        }
+        if p.indexOf("--protect=") == 0 {
+            const items = split(p.slice(10, p.length), ",")
+            for k in 0..items.length { raw.push(items[k]) }
+        }
+        i += 1
+    }
+    return normalizeExtraServices(raw)
+}
+
+// 根据宿主机体检结果生成幂等、可撤销的 systemd drop-in 配置方案（全部写入独立的 10-rbm-protect.conf / 10-rbm-delegate.conf）。
+export fn buildGuardSetupPlan(h, noRestart: bool, extraServices: string[]) {
+    const extras = normalizeExtraServices(extraServices)
+    const hasCf = h.cfUnit == "cloudflared.service"
+    const hasSsh = h.sshUnit == "ssh.service" || h.sshUnit == "sshd.service"
+    const svcCount = (hasSsh ? 1 : 0) + (hasCf ? 1 : 0) + extras.length
+    const smallHost = h.memTotalMb > 0 && h.memTotalMb < 4096
+    const svcMinMb = smallHost ? 32 : 64
+    const svcLowMb = smallHost ? 64 : 128
+    const baseMinMb = smallHost ? 96 : 192
+    const sysMinMb = baseMinMb + svcCount * svcMinMb
+    const sysLowMb = sysMinMb + (smallHost ? 128 : 256)
+    const sysMin = String(sysMinMb) + "M"
+    const sysLow = String(sysLowMb) + "M"
+    const svcMin = String(svcMinMb) + "M"
+    const svcLow = String(svcLowMb) + "M"
+    const userSwap = smallHost ? "1G" : "2G"
+
+    const dirs: string[] = []
+    const paths: string[] = []
+    const descs: string[] = []
+    const contents: string[] = []
+    const restartUnits: string[] = []
+
+    dirs.push("/etc/systemd/system/system.slice.d")
+    paths.push("/etc/systemd/system/system.slice.d/10-rbm-protect.conf")
+    descs.push("system.slice 底层保底内存与 CPU/IO 权重（MemoryMin=" + sysMin + "）")
+    contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Slice]\nMemoryMin=" + sysMin + "\nMemoryLow=" + sysLow + "\nCPUWeight=200\nIOWeight=200\n")
+
+    if hasSsh {
+        dirs.push("/etc/systemd/system/" + h.sshUnit + ".d")
+        paths.push("/etc/systemd/system/" + h.sshUnit + ".d/10-rbm-protect.conf")
+        descs.push(h.sshUnit + " 保持 OOMScoreAdjust=0（防子会话继承免杀）并保底 " + svcMin)
+        contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Service]\nOOMScoreAdjust=0\nMemoryMin=" + svcMin + "\nMemoryLow=" + svcLow + "\nCPUWeight=500\nIOWeight=500\n")
+    }
+    if hasCf {
+        dirs.push("/etc/systemd/system/cloudflared.service.d")
+        paths.push("/etc/systemd/system/cloudflared.service.d/10-rbm-protect.conf")
+        descs.push("cloudflared.service 隧道防 OOM（OOMScoreAdjust=-900、MemoryMin=" + svcMin + "、异常 2s 自愈）")
+        contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nOOMScoreAdjust=-900\nMemoryMin=" + svcMin + "\nMemoryLow=" + svcLow + "\nCPUWeight=500\nIOWeight=500\nRestart=always\nRestartSec=2s\n")
+        restartUnits.push("cloudflared.service")
+    }
+    for i in 0..extras.length {
+        const u = extras[i]
+        dirs.push("/etc/systemd/system/" + u + ".d")
+        paths.push("/etc/systemd/system/" + u + ".d/10-rbm-protect.conf")
+        descs.push(u + " 关键服务防 OOM（OOMScoreAdjust=-900、MemoryMin=" + svcMin + "、CPU/IO 优先）")
+        contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Service]\nOOMScoreAdjust=-900\nMemoryMin=" + svcMin + "\nMemoryLow=" + svcLow + "\nCPUWeight=500\nIOWeight=500\n")
+        restartUnits.push(u)
+    }
+
+    dirs.push("/etc/systemd/system/user-.slice.d")
+    paths.push("/etc/systemd/system/user-.slice.d/10-rbm-protect.conf")
+    descs.push("user-.slice 单用户总资源封顶（MemoryHigh=80%、MemoryMax=90%、TasksMax=4096）")
+    contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Slice]\nMemoryAccounting=yes\nMemoryHigh=80%\nMemoryMax=90%\nMemorySwapMax=" + userSwap + "\nTasksMax=4096\nCPUWeight=50\nIOWeight=50\n")
+
+    if !h.userDelegateOk {
+        dirs.push("/etc/systemd/system/user@.service.d")
+        paths.push("/etc/systemd/system/user@.service.d/10-rbm-delegate.conf")
+        descs.push("user@.service 委托 cgroup v2 cpu/memory/pids 控制器给非 root 切片")
+        contents.push("# Managed by RoboMates (rbm guard setup / rbm guard undo)\n[Service]\nDelegate=cpu cpuset io memory pids\n")
+    }
+
+    let script = "#!/bin/bash\nset -eu\n"
+    for i in 0..paths.length {
+        script += "install -d -m 0755 '" + dirs[i] + "'\n"
+        script += "cat <<'RBM_GUARD_EOF' > '" + paths[i] + "'\n"
+        script += contents[i]
+        script += "RBM_GUARD_EOF\n"
+        script += "chmod 0644 '" + paths[i] + "'\n"
+    }
+    script += "systemctl daemon-reload\n"
+    if !noRestart {
+        for i in 0..restartUnits.length {
+            const u = restartUnits[i]
+            script += "if systemctl is-active --quiet '" + u + "'; then\n"
+            script += "  p=$(systemctl show '" + u + "' -p MainPID --value 2>/dev/null || echo 0)\n"
+            script += "  o=$(cat \"/proc/${p}/oom_score_adj\" 2>/dev/null || echo 0)\n"
+            script += "  if [ \"${o:-0}\" -ge 0 ] 2>/dev/null; then\n"
+            script += "    systemctl restart '" + u + "'\n"
+            script += "  fi\n"
+            script += "fi\n"
+        }
+    }
+
+    let preview = "# 宿主机 SSH / cloudflared / 关键服务一步防护配置方案\n\n"
+    preview += "检测到宿主机内存：" + (h.memTotalMb > 0 ? String(h.memTotalMb) + " MiB" : "未知（按标准规格）") +
+        " · SSH：" + (hasSsh ? h.sshUnit : "未检测到") +
+        " · cloudflared：" + (hasCf ? "已检测到 cloudflared.service" : "未检测到")
+    if extras.length > 0 { preview += " · 额外保护：" + String(extras.length) + " 个服务" }
+    preview += "\n\n将写入以下独立 drop-in 文件（不会覆盖原有系统配置，随时可用 `rbm guard undo` 撤销）：\n"
+    for i in 0..paths.length {
+        preview += "- `" + paths[i] + "` — " + descs[i] + "\n"
+    }
+    preview += "\n执行动作：\n"
+    preview += "1. 写入上述配置文件并执行 `systemctl daemon-reload`\n"
+    if restartUnits.length > 0 {
+        preview += noRestart
+            ? "2. 已指定 `--no-restart`，暂不重启受保护服务（稍后重启对应服务后 `OOMScoreAdjust=-900` 生效）\n"
+            : "2. 若受保护服务当前 `oom_score_adj >= 0`，自动重启以立即应用 `-900`（如含 `cloudflared` 隧道会闪断约 2 秒后自愈；可加 `--no-restart` 延后）\n"
+    }
+    if hasSsh && parseSignedInt(h.sshConfigOom) < 0 {
+        preview += "3. 注意：`ssh.service` 此前配置了负值 `OOMScoreAdjust`，本次不会强制断开现有 SSH；可择机执行 `sudo systemctl restart " + h.sshUnit + "` 让新会话生效\n"
+    }
+    return { paths, descs, contents, script, preview, hasCf, hasSsh, extras }
+}
+
+export fn buildGuardUndoScript(): string {
+    let script = "#!/bin/bash\nset -eu\n"
+    script += "for f in /etc/systemd/system/*.d/10-rbm-protect.conf /etc/systemd/system/*.d/10-rbm-delegate.conf; do\n"
+    script += "  [ -e \"$f\" ] || continue\n"
+    script += "  d=$(dirname \"$f\")\n"
+    script += "  rm -f \"$f\"\n"
+    script += "  rmdir \"$d\" 2>/dev/null || true\n"
+    script += "done\n"
+    script += "systemctl daemon-reload\n"
+    return script
+}
+
+fn exitOk(cmd: string, args: string[]): bool {
+    const code, err = runProcess(cmd, args)
+    if err != null { return false }
+    return code == 0
+}
+
+fn runPrivilegedScript(script: string, allowInteractiveSudo: bool, actionCmd: string) {
+    if !exitOk("/usr/bin/test", ["-d", "/run/systemd/system"]) {
+        return { ok: false, needCli: false, message: "当前环境未运行宿主机 systemd（如容器或无 systemd 环境），无需也无法写入 /etc/systemd/system。" }
+    }
+    const tmpFile = "/tmp/rbm-guard-apply-" + String(processId()) + "-" + String(monotonicNanos()) + ".sh"
+    const _, werr = writeTextNew(tmpFile, script)
+    if werr != null {
+        return { ok: false, needCli: false, message: "写入临时配置脚本失败：" + String(werr) }
+    }
+    const _chmodOk = exitOk("/bin/chmod", ["0600", tmpFile])
+    let ok = false
+    let errText = ""
+    if exitOk("/bin/sh", ["-c", "[ \"$(id -u)\" -eq 0 ]"]) {
+        const c, e = runProcess("/bin/bash", [tmpFile])
+        if e != null { errText = String(e) }
+        else if c == 0 { ok = true }
+        else { errText = "退出码 " + String(c) }
+    } else {
+        if !exitOk("/usr/bin/test", ["-x", "/usr/bin/sudo"]) {
+            const _rm1 = exitOk("/bin/rm", ["-f", "--", tmpFile])
+            return { ok: false, needCli: true, message: "当前非 root 且未找到 /usr/bin/sudo，请切换到 root 后运行 `" + actionCmd + "`。" }
+        }
+        if exitOk("/usr/bin/sudo", ["-n", "true"]) {
+            const c, e = runProcess("/usr/bin/sudo", ["-n", "/bin/bash", tmpFile])
+            if e != null { errText = String(e) }
+            else if c == 0 { ok = true }
+            else { errText = "退出码 " + String(c) }
+        } else if allowInteractiveSudo {
+            const c, e = runProcess("/usr/bin/sudo", ["/bin/bash", tmpFile])
+            if e != null { errText = String(e) }
+            else if c == 0 { ok = true }
+            else { errText = "退出码 " + String(c) }
+        } else {
+            const _rm2 = exitOk("/bin/rm", ["-f", "--", tmpFile])
+            return { ok: false, needCli: true, message: "写入 `/etc/systemd/system` 需要输入一次 sudo 密码（交互界面内无法直接输入密码）。\n请在终端直接运行一步命令：\n  `" + actionCmd + "`" }
+        }
+    }
+    const _rm3 = exitOk("/bin/rm", ["-f", "--", tmpFile])
+    if !ok {
+        return { ok: false, needCli: false, message: "执行宿主机防护脚本失败（" + errText + "）。" }
+    }
+    return { ok: true, needCli: false, message: "" }
+}
+
+export fn runGuardSetup(dryRun: bool, noRestart: bool, allowInteractiveSudo: bool, extraServices: string[]) {
+    const h = probeHostGuard()
+    const plan = buildGuardSetupPlan(h, noRestart, extraServices)
+    if dryRun {
+        let out = plan.preview + "\n## 生成的配置内容预览\n"
+        for i in 0..plan.paths.length {
+            out += "\n### `" + plan.paths[i] + "`\n```ini\n" + plan.contents[i] + "```\n"
+        }
+        out += "\n确认无误后执行 `rbm guard setup` 即可一步生效。\n"
+        return { ok: true, output: out }
+    }
+    const cmdHint = noRestart ? "rbm guard setup --no-restart" : "rbm guard setup"
+    const res = runPrivilegedScript(plan.script, allowInteractiveSudo, cmdHint)
+    if !res.ok {
+        const out = res.needCli ? (plan.preview + "\n" + res.message) : res.message
+        return { ok: false, output: out }
+    }
+    const after = probeHostGuard()
+    const cf = assessCloudflared(after.cfUnit, after.cfPid, after.cfOom, after.cfCgroup, after.cfMemMin)
+    let out = "✓ 宿主机 SSH / cloudflared / systemd 防护已一步配置生效！\n\n"
+    out += "| 检查项 | 生效状态 |\n|---|---|\n"
+    out += "| `system.slice` 保底内存 | `" + after.systemSliceMin + "` |\n"
+    if after.sshUnit != "" {
+        out += "| `" + after.sshUnit + "` 启动值 | `" + (after.sshConfigOom == "" ? "0" : after.sshConfigOom) + "`（OpenSSH 监听器自管 -1000） |\n"
+    }
+    if cf.present {
+        out += "| `cloudflared` 隧道 | " + cf.status + " |\n"
+    }
+    out += "| 当前会话 oom_score_adj | `" + String(after.selfOom) + "` |\n"
+    out += "\n随时可运行 `rbm guard` 复查，或运行 `rbm guard undo` 一键撤销本工具写入的 drop-in。\n"
+    return { ok: true, output: out }
+}
+
+export fn runGuardUndo(dryRun: bool, allowInteractiveSudo: bool) {
+    const script = buildGuardUndoScript()
+    if dryRun {
+        return { ok: true, output: "# 撤销宿主机 RoboMates 防护配置（预览）\n\n```bash\n" + script + "```\n确认后运行 `rbm guard undo` 执行。\n" }
+    }
+    const res = runPrivilegedScript(script, allowInteractiveSudo, "rbm guard undo")
+    if !res.ok { return { ok: false, output: res.message } }
+    return { ok: true, output: "✓ 已撤销 RoboMates 写入的 `10-rbm-protect.conf` / `10-rbm-delegate.conf` 并重新加载 systemd。\n" }
 }

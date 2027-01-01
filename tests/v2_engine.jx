@@ -5,7 +5,7 @@ import { getEnv, processId, runProcess } from "std.os"
 import { monotonicNanos } from "std.time"
 import { capabilities, buildArgs, buildArgsWithCaps, buildArgsWithCapsDirs, buildArgsWithMode, grantEffect, grantEffectWith, invalidateProviderCaps, probeProviderCaps } from "../src/v2/adapters"
 import { snapshotTree, changedFiles, changedFilesCount, judgeStep, siblingChangedFiles } from "../src/v2/evidence"
-import { assessCloudflared, parseMemSpec, workspaceSliceName } from "../src/v2/guard"
+import { assessCloudflared, buildGuardSetupPlan, buildGuardUndoScript, parseMemSpec, workspaceSliceName } from "../src/v2/guard"
 import { spawnAttempt, spawnAttemptGuarded, isAlive, readExit, readFileTail, sampleAttempt, stopAttempt } from "../src/v2/worker"
 import { collectIntakeReadDirs, collectStepSiblingDirs, pump, stepOnce } from "../src/v2/engine"
 import { executeInput } from "../src/v2/command"
@@ -826,6 +826,14 @@ fn automationHardening(temp: string) {
     expect(!assessCloudflared("cloudflared.service", 1643, 0, "/system.slice/cloudflared.service", "0").ok, "cloudflared OOMScoreAdjust=0 应提示未受保护")
     expect(!assessCloudflared("", 2000, -900, "/user.slice/user-1000.slice/session-3.scope", "0").ok, "cloudflared 运行在 user.slice 应提示迁移到系统服务")
     expect(assessCloudflared("cloudflared.service", 1643, -900, "/system.slice/cloudflared.service", "67108864").ok, "system.slice + oom=-900 + MemoryMin 应判定已保护")
+    const extraSvcs: string[] = ["tailscaled"]
+    const noSvcs: string[] = []
+    const planFull = buildGuardSetupPlan({ memTotalMb: 16384, sshUnit: "ssh.service", sshConfigOom: "0", cfUnit: "cloudflared.service", userDelegateOk: false }, false, extraSvcs)
+    expect(planFull.paths.length == 6 && planFull.script.indexOf("OOMScoreAdjust=-900") >= 0 && planFull.script.indexOf("OOMScoreAdjust=0") >= 0 && planFull.script.indexOf("MemoryMin=384M") >= 0 && planFull.script.indexOf("tailscaled.service") >= 0 && planFull.script.indexOf("systemctl restart 'cloudflared.service'") >= 0, "完整宿主机方案应包含 system.slice/ssh/cloudflared/额外服务/user-.slice/user@.service 委托且自动重启受保护服务")
+    const planSmall = buildGuardSetupPlan({ memTotalMb: 2048, sshUnit: "sshd.service", sshConfigOom: "0", cfUnit: "", userDelegateOk: true }, true, noSvcs)
+    expect(planSmall.paths.length == 3 && planSmall.script.indexOf("MemoryMin=128M") >= 0 && planSmall.script.indexOf("MemoryMin=32M") >= 0 && planSmall.script.indexOf("cloudflared") < 0, "小内存无 cloudflared 宿主机应按小规格缩放且跳过 cloudflared 与委托文件")
+    const undoSh = buildGuardUndoScript()
+    expect(undoSh.indexOf("10-rbm-protect.conf") >= 0 && undoSh.indexOf("systemctl daemon-reload") >= 0, "undo 脚本应只清理 rbm 写入的 drop-in 并 reload systemd")
     const gAutoDir = temp + "/guard_auto"
     mkdir(gAutoDir)
     const gAutoArgv: string[] = ["/bin/sh", "-c", "/bin/cat /proc/self/oom_score_adj; echo XDG=${XDG_RUNTIME_DIR:-UNSET}"]
