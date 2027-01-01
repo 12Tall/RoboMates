@@ -985,7 +985,8 @@ fn runHostLoop(v2root: string, cwd: string, title: string, initBanner: string, h
             }
             if inp.kind == "pgup" {
                 const freshDb = load(v2root, cwd, title)
-                const hTitle = "会话记录（共 " + String(freshDb.messages.length) + " 条）"
+                const emptyChat = freshDb.messages.length == 0
+                const hTitle = emptyChat ? "会话屏幕记录" : ("会话记录（共 " + String(freshDb.messages.length) + " 条）")
                 const hBody = renderHistoryCols(freshDb, true, hostCols(host))
                 activeDetailKind = "history"
                 activeDetailTarget = ""
@@ -997,6 +998,7 @@ fn runHostLoop(v2root: string, cwd: string, title: string, initBanner: string, h
                         key: "history:",
                         title: hTitle,
                         content: hBody,
+                        fallbackScreen: emptyChat,
                         startBottom: true,
                         follow: false
                     }

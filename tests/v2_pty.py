@@ -229,19 +229,29 @@ def run_tests(rbm: str, parent=None) -> int:
         ev_hist = json.load(open(os.path.join(evdir, f"{seq_hist}.json"), encoding="utf-8"))
         assert ev_hist["text"] == "临时草稿", f"Up/Down did not restore draft: {ev_hist}"
 
-        # 8. PageUp opens history at bottom (>28 rows), g genuinely scrolls to top, Esc+xyz keeps xyz!
+        # 8. PageUp opens history at bottom (>28 rows), wheel/Shift+PgUp/Ctrl+U/g scroll cleanly, Esc+xyz keeps xyz!
         os.write(master, b"\x1b[5~")  # PageUp
         pg = wait_for(master, b"\x1b[?1049h", 2.0)
         pg += read_all(master, 0.3)
-        assert b"\x1b[?1049h" in pg and "会话记录".encode("utf-8") in pg, "PageUp did not open history"
+        assert b"\x1b[?1049h" in pg and b"\x1b[?1006h" in pg and "会话记录".encode("utf-8") in pg, "PageUp did not open history with SGR mouse wheel"
         assert "旧消息A_MSG_1".encode("utf-8") not in pg, "History should start at bottom (msg 1 off-screen)"
+        # SGR mouse wheel UP (wide >=16 byte coordinate), X10 wheel UP, Shift+PgUp, Ctrl+U must all move upward!
+        os.write(master, b"\x1b[<64;180;40M")
+        w_out = read_all(master, 0.15)
+        assert b"\x1b[?1049l" not in w_out and w_out, "Wide SGR mouse wheel UP exited or failed to scroll"
+        os.write(master, b"\x1b[M\x60!!")
+        x10_out = read_all(master, 0.15)
+        assert b"\x1b[?1049l" not in x10_out and x10_out, "X10 mouse wheel UP exited or failed to scroll"
+        os.write(master, b"\x1b[5;2~\x15\x02")  # Shift+PgUp + Ctrl+U + Ctrl+B
+        mod_out = read_all(master, 0.2)
+        assert b"\x1b[?1049l" not in mod_out and mod_out, "Modified PgUp / Ctrl+U / Ctrl+B failed to scroll"
         os.write(master, b"g")
         top_out = read_all(master, 0.25)
         assert "旧消息A_MSG_1".encode("utf-8") in top_out, "g did not scroll to top in history view"
         seq_esc = next_seq(evdir)
         os.write(master, b"\x1bxyz")
         esc_out = read_all(master, 0.4)
-        assert b"\x1b[?1049l" in esc_out, "Esc did not exit detail view"
+        assert b"\x1b[?1006l" in esc_out and b"\x1b[?1049l" in esc_out, "Esc did not disable mouse tracking and exit detail view"
         os.write(master, b"\r")
         read_all(master, 0.6)
         ev_esc = json.load(open(os.path.join(evdir, f"{seq_esc}.json"), encoding="utf-8"))

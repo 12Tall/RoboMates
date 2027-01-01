@@ -283,6 +283,8 @@ class TtyHost:
         self.detail_top = 0
         self.detail_start_bottom = False
         self.detail_inited = False
+        self.pending_pgup_until = 0.0
+        self.screen_log: list[str] = []
         self.pending_appends: list[str] = []
 
         # Render cache for diff-only updates
@@ -565,6 +567,9 @@ class TtyHost:
             return
         if not text.endswith("\n"):
             text += "\n"
+        self.screen_log.extend(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())
+        if len(self.screen_log) > 4000:
+            self.screen_log = self.screen_log[-4000:]
         if self.mode == "detail":
             self.pending_appends.append(text)
             return
@@ -595,7 +600,7 @@ class TtyHost:
         self.detail_wrapped = out
         self.detail_row_src_idx = src_map
         if anchor_src >= 0:
-            new_top = 0
+            new_top = len(src_map) - 1
             for wi, si in enumerate(src_map):
                 if si >= anchor_src:
                     new_top = wi
@@ -634,11 +639,13 @@ class TtyHost:
             else:
                 ft = "● 实时跟随中（上翻暂停）" if self.detail_pinned_bottom else "‖ 已暂停跟随（按 G 恢复实时跟随）"
                 ftr_txt = f" {ft} · ↑/↓翻页 · Esc/Ctrl+O返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}行] "
+        elif max_top == 0:
+            ftr_txt = f" 已全部显示（共 {len(self.detail_wrapped)} 行）· Esc/Ctrl+O/q 返回原位置 "
         elif self.cols < 68:
-            ftr_txt = f" ↑↓翻页 · Esc/Ctrl+O返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
+            ftr_txt = f" ↑↓/滚轮翻页 · Esc/Ctrl+O返回  [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}] "
         else:
             ftr_txt = (
-                f" ↑/↓ PgUp/PgDn 翻页 · Home/End g/G 首尾 · Esc/Ctrl+O/q 返回原位置"
+                f" ↑/↓ PgUp/PgDn/滚轮 翻页 · Home/End g/G 首尾 · Esc/Ctrl+O/q 返回原位置"
                 f"   [{self.detail_top + 1}-{end_idx}/{len(self.detail_wrapped)}行] "
             )
         ftr = clip_ansi(ftr_txt, self.cols)
@@ -655,8 +662,15 @@ class TtyHost:
         self.draw_detail()
 
     def enter_detail(self, title: str, content: str, start_bottom: bool, key: str = "", follow: bool = False) -> None:
+        self.pending_pgup_until = 0.0
+        clean_key = sanitize_plain(key)
+        # If user pressed PgUp multiple times before the first frame arrived, don't snap back to bottom!
+        if self.mode == "detail" and clean_key and clean_key == self.detail_key and clean_key == "history:":
+            body_h = max(1, self.rows - 2)
+            self.scroll_detail_to(self.detail_top - body_h)
+            return
         self.detail_title = sanitize_plain(title)
-        self.detail_key = sanitize_plain(key)
+        self.detail_key = clean_key
         self.detail_follow = bool(follow)
         self.detail_pinned_bottom = bool(start_bottom or follow)
         self.detail_src = content.replace("\r\n", "\n").replace("\r", "\n").splitlines() or ["（无内容）"]
@@ -668,7 +682,7 @@ class TtyHost:
         self.detail_inited = False
         if self.mode != "detail":
             self.mode = "detail"
-            write_all(self.out_fd, b"\x1b[?1049h\x1b[?25l")
+            write_all(self.out_fd, b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?25l")
         self.draw_detail()
 
     def update_detail(self, title: str, content: str, key: str, follow: bool) -> None:
@@ -677,18 +691,21 @@ class TtyHost:
         clean_key = sanitize_plain(key)
         if clean_key and self.detail_key and clean_key != self.detail_key:
             return
+        body_h = max(1, self.rows - 2)
+        old_max_top = max(0, len(self.detail_wrapped) - body_h)
+        old_ratio = (self.detail_top / old_max_top) if old_max_top > 0 else 0.0
         was_pinned = self.detail_pinned_bottom
         self.detail_title = sanitize_plain(title)
         self.detail_follow = bool(follow)
         self.detail_src = content.replace("\r\n", "\n").replace("\r", "\n").splitlines() or ["（无内容）"]
+        self.detail_row_src_idx = []
         self.detail_last_cols = 0
         self.detail_rebuild()
-        body_h = max(1, self.rows - 2)
         max_top = max(0, len(self.detail_wrapped) - body_h)
         if was_pinned:
             self.detail_top = max_top
-        elif self.detail_top > max_top:
-            self.detail_top = max_top
+        else:
+            self.detail_top = max(0, min(max_top, int(round(old_ratio * max_top))))
         self.detail_pinned_bottom = (self.detail_top >= max_top)
         self.draw_detail()
 
@@ -707,7 +724,8 @@ class TtyHost:
         self.detail_key = ""
         self.detail_follow = False
         self.detail_pinned_bottom = False
-        write_all(self.out_fd, b"\x1b[?1049l\x1b[?25h")
+        self.pending_pgup_until = 0.0
+        write_all(self.out_fd, b"\x1b[?1006l\x1b[?1000l\x1b[?1049l\x1b[?25h")
         if self.pending_appends:
             joined = "".join(self.pending_appends)
             self.pending_appends.clear()
@@ -835,17 +853,20 @@ class TtyHost:
             self.activate_displayed_view()
         detail = frame.get("detail")
         if isinstance(detail, dict) and detail.get("content") is not None:
+            content_str = str(detail.get("content", ""))
+            if bool(detail.get("fallbackScreen", False)) and self.screen_log:
+                content_str = "\n".join(self.screen_log)
             if bool(detail.get("update", False)):
                 self.update_detail(
                     str(detail.get("title", self.detail_title or "详情")),
-                    str(detail.get("content", "")),
+                    content_str,
                     str(detail.get("key", "")),
                     bool(detail.get("follow", False)),
                 )
             else:
                 self.enter_detail(
                     str(detail.get("title", "详情")),
-                    str(detail.get("content", "")),
+                    content_str,
                     bool(detail.get("startBottom", False)),
                     str(detail.get("key", "")),
                     bool(detail.get("follow", False)),
@@ -1058,8 +1079,8 @@ class TtyHost:
             b0 = self.inbuf[0]
             if b0 == 0x1B:
                 if len(self.inbuf) == 1:
-                    # Wait briefly (30ms) to distinguish standalone Esc from escape sequence
-                    r, _, _ = select.select([self.in_fd], [], [], 0.03)
+                    # Wait briefly (50ms) to distinguish standalone Esc from split SSH/tunnel escape sequences
+                    r, _, _ = select.select([self.in_fd], [], [], 0.05)
                     if r:
                         more = os.read(self.in_fd, 64)
                         if more:
@@ -1073,7 +1094,7 @@ class TtyHost:
                     # Linux console F1..F5: ESC [ [ A..E
                     if len(self.inbuf) >= 3 and self.inbuf[2] == ord("["):
                         if len(self.inbuf) < 4:
-                            r, _, _ = select.select([self.in_fd], [], [], 0.02)
+                            r, _, _ = select.select([self.in_fd], [], [], 0.08)
                             if r:
                                 more = os.read(self.in_fd, 64)
                                 if more:
@@ -1083,17 +1104,35 @@ class TtyHost:
                         else:
                             del self.inbuf[:3]
                         continue
-                    # CSI sequence: find final byte in 0x40..0x7e
+                    # Legacy X10 mouse report: ESC [ M <btn> <x> <y> (6 bytes total)
+                    if len(self.inbuf) >= 3 and self.inbuf[2] == ord("M"):
+                        if len(self.inbuf) < 6:
+                            r, _, _ = select.select([self.in_fd], [], [], 0.08)
+                            if r:
+                                more = os.read(self.in_fd, 64)
+                                if more:
+                                    self.inbuf.extend(more)
+                        if len(self.inbuf) >= 6:
+                            btn = self.inbuf[3]
+                            del self.inbuf[:6]
+                            if btn == 96:
+                                self.on_key("WHEEL_UP")
+                            elif btn == 97:
+                                self.on_key("WHEEL_DOWN")
+                        else:
+                            del self.inbuf[:3]
+                        continue
+                    # CSI sequence (including SGR mouse reports up to 32 bytes): final byte in 0x40..0x7e
                     end = -1
-                    for j in range(2, min(len(self.inbuf), 16)):
+                    for j in range(2, min(len(self.inbuf), 32)):
                         if 0x40 <= self.inbuf[j] <= 0x7E:
                             end = j
                             break
                     if end < 0:
-                        if len(self.inbuf) >= 16:
+                        if len(self.inbuf) >= 32:
                             del self.inbuf[0]
                             continue
-                        r, _, _ = select.select([self.in_fd], [], [], 0.02)
+                        r, _, _ = select.select([self.in_fd], [], [], 0.08)
                         if r:
                             more = os.read(self.in_fd, 64)
                             if more:
@@ -1112,7 +1151,7 @@ class TtyHost:
                     continue
                 if b1 == ord("O"):
                     if len(self.inbuf) < 3:
-                        r, _, _ = select.select([self.in_fd], [], [], 0.02)
+                        r, _, _ = select.select([self.in_fd], [], [], 0.08)
                         if r:
                             more = os.read(self.in_fd, 64)
                             if more:
@@ -1121,6 +1160,19 @@ class TtyHost:
                         del self.inbuf[0]
                         self.on_key("ESC")
                         continue
+                    # Some terminals emit ESC O 5 ~ / ESC O 6 ~ (4 bytes)
+                    if self.inbuf[2] in (ord("5"), ord("6")):
+                        if len(self.inbuf) < 4:
+                            r, _, _ = select.select([self.in_fd], [], [], 0.08)
+                            if r:
+                                more = os.read(self.in_fd, 64)
+                                if more:
+                                    self.inbuf.extend(more)
+                        if len(self.inbuf) >= 4 and self.inbuf[3] == ord("~"):
+                            seq = bytes(self.inbuf[1:4])
+                            del self.inbuf[:4]
+                            self.on_ss3(seq)
+                            continue
                     seq = bytes(self.inbuf[1:3])
                     del self.inbuf[:3]
                     self.on_ss3(seq)
@@ -1147,20 +1199,54 @@ class TtyHost:
                 self.on_text(text)
 
     def on_csi(self, seq: bytes) -> None:
+        # SGR mouse tracking: ESC [ < btn ; x ; y M (press) / m (release)
+        if seq.startswith(b"[<") and len(seq) >= 4 and seq[-1:] in (b"M", b"m"):
+            if seq[-1:] == b"M":
+                parts = seq[2:-1].split(b";")
+                if parts and parts[0].isdigit():
+                    btn = int(parts[0])
+                    if btn & 64:
+                        if (btn & 3) == 0:
+                            self.on_key("WHEEL_UP")
+                        elif (btn & 3) == 1:
+                            self.on_key("WHEEL_DOWN")
+            return
         mapping = {
             b"[A": "UP",
             b"[B": "DOWN",
             b"[C": "RIGHT",
             b"[D": "LEFT",
+            b"[a": "UP",
+            b"[b": "DOWN",
+            b"[1;2A": "UP",
+            b"[1;2B": "DOWN",
+            b"[1;3A": "UP",
+            b"[1;3B": "DOWN",
+            b"[1;5A": "UP",
+            b"[1;5B": "DOWN",
             b"[H": "HOME",
             b"[1~": "HOME",
             b"[7~": "HOME",
+            b"[1;2H": "HOME",
+            b"[1;5H": "HOME",
             b"[F": "END",
             b"[4~": "END",
             b"[8~": "END",
+            b"[1;2F": "END",
+            b"[1;5F": "END",
             b"[3~": "DELETE",
             b"[5~": "PGUP",
+            b"[5;2~": "PGUP",
+            b"[5;3~": "PGUP",
+            b"[5;5~": "PGUP",
+            b"[5^": "PGUP",
+            b"[5$": "PGUP",
             b"[6~": "PGDN",
+            b"[6;2~": "PGDN",
+            b"[6;3~": "PGDN",
+            b"[6;5~": "PGDN",
+            b"[6^": "PGDN",
+            b"[6$": "PGDN",
             b"[Z": "SHIFT_TAB",
             b"[1;5C": "WORD_RIGHT",
             b"[1;5D": "WORD_LEFT",
@@ -1170,7 +1256,16 @@ class TtyHost:
             self.on_key(key)
 
     def on_ss3(self, seq: bytes) -> None:
-        mapping = {b"OA": "UP", b"OB": "DOWN", b"OC": "RIGHT", b"OD": "LEFT", b"OH": "HOME", b"OF": "END"}
+        mapping = {
+            b"OA": "UP",
+            b"OB": "DOWN",
+            b"OC": "RIGHT",
+            b"OD": "LEFT",
+            b"OH": "HOME",
+            b"OF": "END",
+            b"O5~": "PGUP",
+            b"O6~": "PGDN",
+        }
         key = mapping.get(seq)
         if key:
             self.on_key(key)
@@ -1182,6 +1277,8 @@ class TtyHost:
             self.on_key("BKSP")
         elif b == 0x09:
             self.on_key("TAB")
+        elif b == 0x02:
+            self.on_key("CTRL_B")
         elif b == 0x03:
             self.on_key("CTRL_C")
         elif b == 0x04:
@@ -1190,14 +1287,22 @@ class TtyHost:
             self.on_key("HOME")
         elif b == 0x05:
             self.on_key("END")
+        elif b == 0x06:
+            self.on_key("CTRL_F")
+        elif b == 0x0E:
+            self.on_key("CTRL_N")
         elif b == 0x0F:
             self.on_key("CTRL_O")
+        elif b == 0x10:
+            self.on_key("CTRL_P")
         elif b == 0x15:
             self.on_key("CTRL_U")
         elif b == 0x0B:
             self.on_key("CTRL_K")
         elif b == 0x17:
             self.on_key("CTRL_W")
+        elif b == 0x19:
+            self.on_key("CTRL_Y")
 
     def on_text(self, text: str) -> None:
         if self.mode == "detail":
@@ -1215,7 +1320,7 @@ class TtyHost:
                     self.scroll_detail_to(self.detail_top - 1)
                 elif ch == " ":
                     self.scroll_detail_to(self.detail_top + body_h)
-                elif ch == "b":
+                elif ch in ("b", "w"):
                     self.scroll_detail_to(self.detail_top - body_h)
                 elif ch == "d":
                     self.scroll_detail_to(self.detail_top + max(1, body_h // 2))
@@ -1248,14 +1353,22 @@ class TtyHost:
             body_h = max(1, self.rows - 2)
             if key in ("ESC", "CTRL_C", "CTRL_O"):
                 self.exit_detail()
-            elif key == "UP":
+            elif key == "WHEEL_UP":
+                self.scroll_detail_to(self.detail_top - 3)
+            elif key == "WHEEL_DOWN":
+                self.scroll_detail_to(self.detail_top + 3)
+            elif key in ("UP", "CTRL_P", "CTRL_Y"):
                 self.scroll_detail_to(self.detail_top - 1)
-            elif key in ("DOWN", "ENTER"):
+            elif key in ("DOWN", "ENTER", "CTRL_N"):
                 self.scroll_detail_to(self.detail_top + 1)
-            elif key == "PGUP":
+            elif key in ("PGUP", "CTRL_B", "BKSP"):
                 self.scroll_detail_to(self.detail_top - body_h)
-            elif key == "PGDN":
+            elif key in ("PGDN", "CTRL_F"):
                 self.scroll_detail_to(self.detail_top + body_h)
+            elif key == "CTRL_U":
+                self.scroll_detail_to(self.detail_top - max(1, body_h // 2))
+            elif key == "CTRL_D":
+                self.scroll_detail_to(self.detail_top + max(1, body_h // 2))
             elif key == "HOME":
                 self.scroll_detail_to(0)
             elif key == "END":
@@ -1277,19 +1390,25 @@ class TtyHost:
         if key == "SHIFT_TAB":
             self.handle_tab(reverse=True)
             return
-        if key == "UP":
+        if key in ("UP", "CTRL_P"):
             self.handle_history(-1)
             return
-        if key == "DOWN":
+        if key in ("DOWN", "CTRL_N"):
             self.handle_history(1)
             return
         if key == "PGUP":
-            self.emit_input_msg({"kind": "pgup"})
+            now = time.monotonic()
+            if now >= self.pending_pgup_until:
+                self.pending_pgup_until = now + 1.5
+                self.temp_notice = "正在打开会话历史…"
+                self.temp_notice_until = now + 1.5
+                self.draw_status_if_dirty()
+                self.emit_input_msg({"kind": "pgup"})
             return
         if key == "CTRL_O":
             self.emit_input_msg({"kind": "expand"})
             return
-        if key == "PGDN":
+        if key in ("PGDN", "WHEEL_UP", "WHEEL_DOWN", "CTRL_B", "CTRL_F", "CTRL_Y"):
             return
         if key == "LEFT":
             self.cancel_completion(restore=False)
@@ -1541,7 +1660,7 @@ class TtyHost:
         finally:
             try:
                 if self.mode == "detail":
-                    write_all(self.out_fd, b"\x1b[?1049l")
+                    write_all(self.out_fd, b"\x1b[?1006l\x1b[?1000l\x1b[?1049l")
                     self.mode = "main"
                     if self.pending_appends:
                         body = "".join(self.pending_appends).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
@@ -1552,7 +1671,7 @@ class TtyHost:
                         write_all(self.out_fd, b"\r\x1b[J")
                 elif self.dock_drawn:
                     write_all(self.out_fd, b"\r\x1b[J")
-                write_all(self.out_fd, b"\x1b[?2004l\x1b[?7h\x1b[?25h")
+                write_all(self.out_fd, b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?7h\x1b[?25h")
             except OSError:
                 pass
             if self.old_termios is not None and self.is_foreground():
