@@ -535,6 +535,25 @@ def run_tests(rbm: str, parent=None) -> int:
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--dev"]:
+        if len(sys.argv) != 3:
+            sys.exit("Usage: v2_pty.py --dev /absolute/path/to/jx")
+        jx = os.path.abspath(sys.argv[2])
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory(prefix="rbm-v2-dev-") as tmp:
+            rbm = os.path.join(tmp, "rbm")
+            with open(rbm, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/bin/sh\nset -eu\n"
+                    f'export RBM_JX="{jx}"\n'
+                    f'export RBM_MAIN="{root}/src/main.jx"\n'
+                    'if [ $# -eq 0 ]; then exec "$RBM_JX" run "$RBM_MAIN" -- v2; fi\n'
+                    'if [ "${1:-}" = "--home" ] && [ $# -eq 2 ]; then exec "$RBM_JX" run "$RBM_MAIN" -- --home "$2" v2; fi\n'
+                    'exec "$RBM_JX" run "$RBM_MAIN" -- "$@"\n'
+                )
+            os.chmod(rbm, 0o755)
+            os.environ.update(JX=jx, HOME=tmp, XDG_CACHE_HOME=os.path.join(tmp, "cache"))
+            return run_tests(rbm, tmp)
     if sys.argv[1:2] != ["--build"]:
         return run_tests(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "dist/rbm"))
     if len(sys.argv) != 3:
